@@ -16,7 +16,7 @@ Related documentation:
 python -m agent_ssas.core.modes.http.server
 ```
 
-Uses the `AgentSSASConfig()` defaults and listens on `127.0.0.1:8443`. The listen address, port, and storage root can be overridden via environment variables (a non-loopback address requires `SSAS_HTTP_TOKEN`):
+Uses the `AgentSSASConfig()` defaults and listens on `localhost:8443`. The listen address, port, and storage root can be overridden via environment variables (a non-loopback address requires `SSAS_HTTP_TOKEN`):
 
 ```bash
 SSAS_HTTP_HOST=0.0.0.0
@@ -34,7 +34,7 @@ cd agent-security/agent_ssas
 uv run --extra http python examples/http_server_demo/start_server.py
 ```
 
-The demo script listens on `http://127.0.0.1:8443` (local access only); environment variables can still override it. The companion client example `examples/http_server_demo/client.py` demonstrates the complete flow of health checks and event reporting.
+The demo script listens on `http://localhost:8443` (local access only); environment variables can still override it. The companion client example `examples/http_server_demo/client.py` demonstrates the complete flow of health checks and event reporting.
 
 ### Server Information
 

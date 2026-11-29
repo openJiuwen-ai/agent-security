@@ -32,7 +32,7 @@ class AgentSSASMode(str, Enum):
 
 
 # 默认只绑定回环地址,避免未认证的管理端点暴露到网络。
-_DEFAULT_HTTP_HOST = "127.0.0.1"
+_DEFAULT_HTTP_HOST = "localhost"
 
 
 @dataclass

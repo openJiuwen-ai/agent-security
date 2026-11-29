@@ -16,7 +16,7 @@ HTTP 服务模式（`mode: http`）下，AgentSSASCore 以独立 FastAPI 服务�
 python -m agent_ssas.core.modes.http.server
 ```
 
-使用 `AgentSSASConfig()` 默认配置，监听 `127.0.0.1:8443`。可通过环境变量覆盖监听地址、端口与存储根目录（绑定非回环地址时必须同时配置 `SSAS_HTTP_TOKEN`）：
+使用 `AgentSSASConfig()` 默认配置，监听 `localhost:8443`。可通过环境变量覆盖监听地址、端口与存储根目录（绑定非回环地址时必须同时配置 `SSAS_HTTP_TOKEN`）：
 
 ```bash
 SSAS_HTTP_HOST=0.0.0.0
@@ -34,7 +34,7 @@ cd agent-security/agent_ssas
 uv run --extra http python examples/http_server_demo/start_server.py
 ```
 
-demo 脚本固定监听 `http://127.0.0.1:8443`（仅本机访问），环境变量仍可覆盖。配套客户端示例 `examples/http_server_demo/client.py` 演示了健康检查与事件上报的完整流程。
+demo 脚本固定监听 `http://localhost:8443`（仅本机访问），环境变量仍可覆盖。配套客户端示例 `examples/http_server_demo/client.py` 演示了健康检查与事件上报的完整流程。
 
 ### 服务端信息
 

@@ -663,7 +663,7 @@ ssas:
   http_endpoint: "http://localhost:8443"
   http_timeout: 5.0
   http_token:                    # Bearer token 认证（不配置/None 时无认证；配置后必须非空）
-  http_host: "127.0.0.1"         # 非回环地址必须同时配置 http_token
+  http_host: "localhost"         # 非回环地址必须同时配置 http_token
   http_port: 8443
 ```
 

@@ -232,7 +232,7 @@ AgentSSASCore 子系统的插件化架构支持两类生态参与者：
 | 运行模式 | `mode` | AgentSSASMode | `INPROCESS` | `inprocess`（进程内库模式）或 `http`（独立 HTTP 服务模式） |
 | HTTP 模式 | `http_endpoint` | str | `http://localhost:8443` | AgentSSASRemoteBackend 连接的服务端地址 |
 | HTTP 模式 | `http_token` | str \| None | `None` | HTTP 模式客户端认证令牌（非空才启用认证） |
-| HTTP 模式 | `http_host` | str | `127.0.0.1` | FastAPI 服务端监听地址（非回环地址必须配置 `http_token`） |
+| HTTP 模式 | `http_host` | str | `localhost` | FastAPI 服务端监听地址（非回环地址必须配置 `http_token`） |
 | HTTP 模式 | `http_port` | int | `8443` | FastAPI 服务端监听端口 |
 | HTTP 模式 | `http_timeout` | float | `5.0` | HTTP 调用超时秒数，超时后 fail-open |
 | 存储 | `ssas_home` | str \| None | `None` | 存储根目录，`None` 时按 `SSAS_HOME` → `JIUWENSWARM_DATA_DIR` → `JIUWENSWARM_HOME` → `~/.jiuwenswarm` 顺序解析 |
@@ -307,7 +307,7 @@ AgentSSASCore 子系统的插件化架构支持两类生态参与者：
 | `http_endpoint` | str | `"http://localhost:8443"` | HTTP 模式服务端地址 |
 | `http_timeout` | float | `5.0` | HTTP 请求超时（秒） |
 | `http_token` | str \| None | `None` | HTTP 认证 token（非空才启用认证） |
-| `http_host` | str | `"127.0.0.1"` | HTTP 服务监听地址（非回环地址必须配置 `http_token`） |
+| `http_host` | str | `"localhost"` | HTTP 服务监听地址（非回环地址必须配置 `http_token`） |
 | `http_port` | int | `8443` | HTTP 服务监听端口 |
 | `ssas_home` | str \| None | `None` | 存储根目录，None → 自动解析 `SSAS_HOME` / `JIUWENSWARM_DATA_DIR` / `JIUWENSWARM_HOME` / `~/.jiuwenswarm` |
 | `storage_backend` | str | `"sqlite"` | 存储后端类型（预留字段，当前版本未生效，无消费代码；实际后端固定为 SQLiteStore。`from_dict` 传入非 `sqlite` 值时记 warning，不抛错，值按传入记录） |

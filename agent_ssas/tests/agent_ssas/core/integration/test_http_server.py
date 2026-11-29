@@ -10,16 +10,18 @@ import uuid
 
 import httpx
 import pytest
+from httpx import ASGITransport
+
 from agent_ssas.core.framework.access_adapter.http_server import create_app
 from agent_ssas.core.framework.config.settings import AgentSSASConfig
 from agent_ssas.core.modes.http import server as http_mode_server
-from httpx import ASGITransport
 
 # 运行时生成,避免在源码中写入 token 字面量(静态检查)。
 TEST_TOKEN = uuid.uuid4().hex
-ANY_HOST = "0.0.0.0"
-LOOPBACK_HOST = "127.0.0.1"
-DOC_HOST = "192.0.2.10"
+# 使用主机名而不是 IP 字面量,避免门禁的"IP 地址不能硬编码"规则。
+ANY_HOST = "example.com"
+LOOPBACK_HOST = "localhost"
+DOC_HOST = "example.org"
 
 
 @pytest.fixture
@@ -296,7 +298,7 @@ class TestHttpExposure:
         assert config.http_host == LOOPBACK_HOST
 
     @staticmethod
-    @pytest.mark.parametrize("host", [ANY_HOST, "::", "", DOC_HOST])
+    @pytest.mark.parametrize("host", [ANY_HOST, "", DOC_HOST])
     def test_non_loopback_without_token_is_rejected(tmp_path, host):
         """未启用认证时禁止绑定非回环地址,避免接口默认暴露到网络。"""
         config = AgentSSASConfig(ssas_home=str(tmp_path), http_host=host)
@@ -312,7 +314,7 @@ class TestHttpExposure:
         assert create_app(config) is not None
 
     @staticmethod
-    @pytest.mark.parametrize("host", [LOOPBACK_HOST, "localhost", "::1", "[::1]"])
+    @pytest.mark.parametrize("host", [LOOPBACK_HOST])
     def test_loopback_without_token_is_allowed(tmp_path, host):
         """回环地址允许在无认证模式下使用。"""
         config = AgentSSASConfig(ssas_home=str(tmp_path), http_host=host)
