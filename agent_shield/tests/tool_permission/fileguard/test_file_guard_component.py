@@ -6,6 +6,8 @@ import asyncio
 import tempfile
 from pathlib import Path
 
+import pytest
+
 from agent_shield.tool_permission import PermissionLevel
 from agent_shield.tool_permission.engine import PermissionEngine
 from agent_shield.tool_permission.fileguard.file_guard import build_file_guard_checker
@@ -59,6 +61,83 @@ def test_composed_config_still_allows_discard_sinks() -> None:
         other = checker.evaluate_accesses([(Path("/tmp/other.txt"), "write")])
         assert other is not None
         assert other.permission is PermissionLevel.ASK
+
+
+def _composed_perms(paths: list[dict], source_order: list[str] | None = None) -> dict:
+    return {
+        "file_guard": {
+            "enabled": True,
+            "defaults": {"read": "allow", "write": "allow", "exec": "allow"},
+            "paths": paths,
+        },
+        "composition": {
+            "schema_version": 1,
+            "revision": "synthetic",
+            "source_order": source_order or ["user", "cloud", "builtin"],
+        },
+    }
+
+
+def test_composed_path_rule_without_layer_keeps_its_deny() -> None:
+    """缺 layer 的规则不能再被静默丢弃：兜底成用户层后 deny 仍然生效。"""
+    with tempfile.TemporaryDirectory() as workspace:
+        secret = Path(workspace) / "secret.txt"
+        perms = _composed_perms([{"path": secret.as_posix(), "read": "deny"}])
+
+        checker = build_file_guard_checker(perms, workspace_root=Path(workspace))
+        assert checker is not None
+        result = checker.evaluate_accesses([(secret, "read")])
+
+        assert result is not None
+        assert result.permission is PermissionLevel.DENY
+        assert "source:user" in (result.matched_rule or "")
+
+
+def test_composed_path_rule_with_unknown_layer_is_a_config_error() -> None:
+    """layer 写错与 source_order 写错同样处理：直接报错，不退化成放行。"""
+    with tempfile.TemporaryDirectory() as workspace:
+        perms = _composed_perms([
+            {"path": (Path(workspace) / "secret.txt").as_posix(),
+             "read": "deny", "layer": "bogus"},
+        ])
+
+        with pytest.raises(ValueError):
+            build_file_guard_checker(perms, workspace_root=Path(workspace))
+
+
+def test_composed_path_rule_with_explicit_layer_is_unchanged() -> None:
+    with tempfile.TemporaryDirectory() as workspace:
+        secret = Path(workspace) / "secret.txt"
+        perms = _composed_perms([
+            {"path": secret.as_posix(), "read": "deny", "layer": "user"},
+        ])
+
+        checker = build_file_guard_checker(perms, workspace_root=Path(workspace))
+        assert checker is not None
+        result = checker.evaluate_accesses([(secret, "read")])
+
+        assert result is not None
+        assert result.permission is PermissionLevel.DENY
+        assert "source:user" in (result.matched_rule or "")
+
+
+def test_non_composed_path_rule_without_layer_is_unchanged() -> None:
+    with tempfile.TemporaryDirectory() as workspace:
+        secret = Path(workspace) / "secret.txt"
+        perms = {
+            "file_guard": {
+                "enabled": True,
+                "defaults": {"read": "allow", "write": "allow", "exec": "allow"},
+                "paths": [{"path": secret.as_posix(), "read": "deny"}],
+            },
+        }
+
+        checker = build_file_guard_checker(perms, workspace_root=Path(workspace))
+        assert checker is not None
+        result = checker.evaluate_accesses([(secret, "read")])
+
+        assert result is not None
+        assert result.permission is PermissionLevel.DENY
 
 
 def _path_engine(workspace: str, file_guard: dict, tools: dict | None = None) -> PermissionEngine:

@@ -29,7 +29,7 @@ from .path_extract import (
 from .path_policy import (
     strictest as tiered_strictest,
 )
-from .policy_sources import SOURCE_BUILTIN, SOURCE_USER
+from .policy_sources import POLICY_SOURCE_IDS, SOURCE_BUILTIN, SOURCE_USER
 from .tool_categories import (
     is_shell_tool,
     shell_tools_from_config,
@@ -456,6 +456,28 @@ def _normalize_native(
                 read_level = item.get("read", defaults.read.value)
                 write_level = item.get("write", defaults.write.value)
                 exec_level = item.get("exec", defaults.exec.value)
+            # composed 下每条规则都要带一个 ``source_order`` 认得的来源。
+            # 原来缺 layer 时兜底成 ""，而 ``_resolve_composed`` 只收 source_order
+            # 里的来源，于是整条规则被静默丢弃 —— deny 退化成放行。这里与
+            # workspace / trusted_dirs / migrate.external_directory 三个分支对齐：
+            # 缺省算用户层并告警，写了非法值则直接报错（与
+            # ``validate_source_order`` 同强度）。
+            source = ""
+            if composed:
+                layer = item.get("layer")
+                if not layer:
+                    layer = SOURCE_USER
+                    logger.warning(
+                        "[file_guard] paths entry %s has no layer under composition; "
+                        "treating it as %s",
+                        path_v,
+                        SOURCE_USER,
+                    )
+                elif layer not in POLICY_SOURCE_IDS:
+                    raise ValueError(
+                        "invalid permissions.file_guard.paths layer: %r" % (layer,)
+                    )
+                source = str(layer)
             rule = _compile_path_entry(
                 path_v,
                 read=read_level,
@@ -463,7 +485,7 @@ def _normalize_native(
                 exec_=exec_level,
                 match=match,
                 default_level=PermissionLevel.ASK,
-                source=str(item.get("layer") or "") if composed else "",
+                source=source,
                 explicit_axes=explicit_axes,
                 ignore_case=item.get("ignore_case") is True,
                 read_deny_only=use_read_deny_only,
