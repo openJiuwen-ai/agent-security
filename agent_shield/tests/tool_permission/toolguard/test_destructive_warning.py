@@ -84,7 +84,7 @@ def test_component_uses_route_dialect_and_first_matching_rule():
         ("bash", {"command": "echo safe"}),
         ("bash", {}),
         ("bash", {"command": 123}),
-        ("cmd", {"command": "git reset --hard"}),
+        ("cmd", {"command": "echo safe"}),
         ("read_file", {"path": "file.txt"}),
     ],
 )
@@ -118,7 +118,9 @@ def test_warning_component_has_no_route_interests():
         (CommandDialect.POSIX_SHELL, "sudo true", [
             "sudo may require a password in non-interactive mode; configure NOPASSWD or run as root"
         ]),
-        (CommandDialect.POSIX_SHELL, "Remove-Item -Force data", []),
+        # 跨方言：PS cmdlet 经 bash 入口到达同样是递归删除，不能再静默。
+        (CommandDialect.POSIX_SHELL, "Remove-Item -Force data",
+         ["May permanently remove files or directories"]),
         (CommandDialect.POWERSHELL, "Remove-Item -Force data",
          ["May permanently remove files or directories"]),
         (CommandDialect.POWERSHELL, "Remove-Item -Recurse data",
@@ -130,7 +132,17 @@ def test_warning_component_has_no_route_interests():
         (CommandDialect.POWERSHELL, "git reset --hard", ["May discard uncommitted changes"]),
         (CommandDialect.POWERSHELL, "git push -f", ["May overwrite remote history"]),
         (CommandDialect.POWERSHELL, "git commit --amend", ["May rewrite the last commit"]),
-        (CommandDialect.POWERSHELL, "terraform destroy", []),
+        # 反向也补：bash 表里独有的 terraform / kubectl 在 PS 入口不再漏。
+        (CommandDialect.POWERSHELL, "terraform destroy",
+         ["May destroy Terraform infrastructure"]),
+        (CommandDialect.POWERSHELL, "kubectl delete pod demo",
+         ["May delete Kubernetes resources"]),
+        (CommandDialect.CMD, "git reset --hard", ["May discard uncommitted changes"]),
+        (CommandDialect.CMD, "Remove-Item -Recurse -Force C:\\data",
+         ["May permanently remove files or directories"]),
+        (CommandDialect.UNKNOWN, "git reset --hard", ["May discard uncommitted changes"]),
+        (CommandDialect.UNKNOWN, "Remove-Item -Recurse -Force C:\\data",
+         ["May permanently remove files or directories"]),
     ],
 )
 def test_migrated_rule_behavior(dialect, command, expected):
@@ -148,16 +160,6 @@ def test_migrated_rule_behavior(dialect, command, expected):
 @pytest.mark.parametrize("route", [
     None,
     RouteContext(kind=CandidateKind.ORIGINAL, is_shell=False),
-    RouteContext(
-        kind=CandidateKind.ORIGINAL,
-        command_dialect=CommandDialect.CMD,
-        is_shell=True,
-    ),
-    RouteContext(
-        kind=CandidateKind.ORIGINAL,
-        command_dialect=CommandDialect.UNKNOWN,
-        is_shell=True,
-    ),
 ])
 def test_unsupported_route_does_not_contribute_a_result(route):
     result = run(DestructiveWarningComponent().evaluate(
@@ -167,7 +169,43 @@ def test_unsupported_route_does_not_contribute_a_result(route):
     assert result is None
 
 
-def test_generic_command_tool_uses_explicit_dialect():
+@pytest.mark.parametrize("dialect", [CommandDialect.CMD, CommandDialect.UNKNOWN])
+def test_cmd_and_unknown_entries_are_still_warned(dialect):
+    result = run(DestructiveWarningComponent().evaluate(
+        "bash", {"command": "git reset --hard"}, route=_shell_route(dialect),
+    ))
+
+    assert result == PermissionResult(warnings=["May discard uncommitted changes"])
+
+
+@pytest.mark.parametrize("dialect, command", [
+    (CommandDialect.POSIX_SHELL, "grep Remove-Item notes.txt"),
+    (CommandDialect.CMD, 'findstr /c:"Remove-Item" notes.txt'),
+    (CommandDialect.POSIX_SHELL, 'echo "Remove-Item -Recurse -Force"'),
+])
+def test_cmdlet_name_used_as_an_argument_is_not_warned(dialect, command):
+    """命令位锚定：cmdlet 名当普通参数时不能误报。"""
+    result = run(DestructiveWarningComponent().evaluate(
+        "bash", {"command": command}, route=_shell_route(dialect),
+    ))
+
+    assert result == PermissionResult()
+
+
+def test_nested_powershell_payload_from_a_bash_entry_is_warned():
+    result = run(DestructiveWarningComponent().evaluate(
+        "bash",
+        {"command": 'powershell -Command "Remove-Item -Recurse -Force C:\\data"'},
+        route=_shell_route(CommandDialect.POSIX_SHELL),
+    ))
+
+    assert result == PermissionResult(
+        warnings=["May permanently remove files or directories"]
+    )
+
+
+def test_generic_command_tool_warns_with_or_without_a_declared_shell():
+    """未声明 shell 时按 UNKNOWN 处理，破坏性命令仍然要告警。"""
     engine = PermissionEngine({"shell_allowlist": None})
 
     unknown = run(engine.check_permission("mcp_exec_command", {"command": "git reset --hard"}))
@@ -175,7 +213,7 @@ def test_generic_command_tool_uses_explicit_dialect():
         "command": "git reset --hard", "shell": "bash",
     }))
 
-    assert unknown.warnings == []
+    assert unknown.warnings == ["May discard uncommitted changes"]
     assert known.warnings == ["May discard uncommitted changes"]
 
 
