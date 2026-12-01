@@ -1,4 +1,3 @@
-# pylint: disable=all
 """Contract tests for the SSE audit stream endpoint.
 
 Tests ``GET /scans/{scan_id}/audit/stream`` which returns a

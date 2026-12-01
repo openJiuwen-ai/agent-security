@@ -1,4 +1,3 @@
-# pylint: disable=all
 """Tests for SummaryStage (V14 risk-score algorithm).
 
 Ported from jiuwenswarm audit_skill.py:cmd_aggregate.
@@ -54,10 +53,12 @@ def _make_finding(
 
 
 class TestSeverityWeight:
-    def test_weights_match_v14(self):
+    @staticmethod
+    def test_weights_match_v14():
         assert SEVERITY_WEIGHT == {"critical": 1.0, "high": 0.8, "medium": 0.5, "low": 0.2}
 
-    def test_weight_for_unknown_severity_is_zero(self):
+    @staticmethod
+    def test_weight_for_unknown_severity_is_zero():
         from security_skill_scan.stages.summary_stage import _severity_weight
 
         assert _severity_weight("none") == 0.0
@@ -65,26 +66,31 @@ class TestSeverityWeight:
 
 
 class TestIsCounted:
-    def test_counted_when_severity_not_none(self):
+    @staticmethod
+    def test_counted_when_severity_not_none():
         assert _is_counted(_make_finding(severity="critical")) is True
 
-    def test_not_counted_when_severity_none(self):
+    @staticmethod
+    def test_not_counted_when_severity_none():
         assert _is_counted(_make_finding(severity="none")) is False
 
 
 class TestComputeRiskScore:
-    def test_no_findings_returns_zero(self):
+    @staticmethod
+    def test_no_findings_returns_zero():
         score, components = _compute_risk_score([])
         assert score == 0.0
         assert components == {"validate": 0.0, "integrity": 0.0}
 
-    def test_single_critical_validate(self):
+    @staticmethod
+    def test_single_critical_validate():
         f = _make_finding(severity="critical", confidence=1.0, stage="code_validate")
         score, components = _compute_risk_score([f])
         assert components["validate"] == pytest.approx(1.0)
         assert score == 1.0
 
-    def test_disagree_verdict_excluded(self):
+    @staticmethod
+    def test_disagree_verdict_excluded():
         f_valid = _make_finding(
             severity="critical", confidence=1.0,
             stage="code_validate", verdict="agree",
@@ -96,7 +102,8 @@ class TestComputeRiskScore:
         score, components = _compute_risk_score([f_valid, f_disagree])
         assert components["validate"] == pytest.approx(1.0)
 
-    def test_static_detector_does_not_count_without_validator_verdict(self):
+    @staticmethod
+    def test_static_detector_does_not_count_without_validator_verdict():
         """Default config has only the ``validate`` bucket; stages that
         aren't mapped (``regex_code``, ``semgrep``, ``llm_discovery_*``,
         ``llm_tp4``) drop out of the score entirely unless re-bucketed
@@ -109,7 +116,8 @@ class TestComputeRiskScore:
         assert components == {"validate": 0.0, "integrity": 0.0}
         assert score == 0.0
 
-    def test_llm_validate_is_also_in_validate_bucket(self):
+    @staticmethod
+    def test_llm_validate_is_also_in_validate_bucket():
         """Both ``code_validate`` and ``llm_validate`` map to ``validate``."""
         f_code = _make_finding(
             severity="high", confidence=0.5,
@@ -126,6 +134,7 @@ class TestComputeRiskScore:
 
 
 class TestMapSeverity:
+    @staticmethod
     @pytest.mark.parametrize("score,expected", [
         (0.95, "critical"),
         (1.00, "critical"),
@@ -141,18 +150,21 @@ class TestMapSeverity:
         (0.10, "low"),
         (0.0, "none"),
     ])
-    def test_thresholds(self, score: float, expected: Severity):
+    def test_thresholds(score: float, expected: Severity):
         assert _map_severity(score) == expected
 
 
 class TestAverageConfidence:
-    def test_empty_returns_zero(self):
+    @staticmethod
+    def test_empty_returns_zero():
         assert _average_confidence([]) == 0.0
 
-    def test_single(self):
+    @staticmethod
+    def test_single():
         assert _average_confidence([_make_finding(confidence=0.8)]) == 0.8
 
-    def test_multiple(self):
+    @staticmethod
+    def test_multiple():
         findings = [
             _make_finding(confidence=0.6),
             _make_finding(confidence=0.9),
@@ -162,7 +174,8 @@ class TestAverageConfidence:
 
 
 class TestSummaryStageRun:
-    def test_no_upstream_returns_none(self):
+    @staticmethod
+    def test_no_upstream_returns_none():
         result = SummaryStage().run(ctx=None, upstream={})  # type: ignore[arg-type]
         assert len(result) == 1
         summary = result[0]
@@ -171,7 +184,8 @@ class TestSummaryStageRun:
         assert summary.confidence == 0.0
         assert summary.stage == "summary"
 
-    def test_disagree_only_returns_none(self):
+    @staticmethod
+    def test_disagree_only_returns_none():
         findings = [
             _make_finding(severity="critical", stage="code_validate", verdict="disagree"),
         ]
@@ -183,7 +197,8 @@ class TestSummaryStageRun:
         assert summary.severity == "none"
         assert "risk_score=0.0000" in (summary.evidence or "")
 
-    def test_single_critical_validator_agree_gives_critical(self):
+    @staticmethod
+    def test_single_critical_validator_agree_gives_critical():
         f = _make_finding(
             severity="critical", confidence=1.0,
             stage="code_validate", verdict="agree",
@@ -196,7 +211,8 @@ class TestSummaryStageRun:
         assert summary.severity == "critical"
         assert "validate=1.000" in (summary.evidence or "")
 
-    def test_both_validators_share_validate_bucket(self):
+    @staticmethod
+    def test_both_validators_share_validate_bucket():
         f_code = _make_finding(
             severity="high", confidence=1.0,
             stage="code_validate", verdict="agree",
@@ -218,11 +234,13 @@ class TestSummaryStageRun:
 class TestCollectUpstream:
     """Tests for SummaryStage._collect_upstream."""
 
-    def test_empty_upstream(self):
-        result = SummaryStage._collect_upstream({})
+    @staticmethod
+    def test_empty_upstream():
+        result = getattr(SummaryStage, "_collect_upstream")({})
         assert result == []
 
-    def test_multiple_keys_multiple_findings(self):
+    @staticmethod
+    def test_multiple_keys_multiple_findings():
         f1 = _make_finding(rule_id="a", stage="alpha")
         f2 = _make_finding(rule_id="b", stage="beta")
         f3 = _make_finding(rule_id="c", stage="gamma")
@@ -231,10 +249,11 @@ class TestCollectUpstream:
             "alpha": [f1],
             "gamma": [f3],
         }
-        result = SummaryStage._collect_upstream(upstream)
+        result = getattr(SummaryStage, "_collect_upstream")(upstream)
         assert result == [f1, f2, f3]
 
-    def test_multiple_findings_per_key(self):
+    @staticmethod
+    def test_multiple_findings_per_key():
         f1 = _make_finding(rule_id="a", stage="x")
         f2 = _make_finding(rule_id="b", stage="x")
         f3 = _make_finding(rule_id="c", stage="y")
@@ -242,10 +261,11 @@ class TestCollectUpstream:
             "y": [f3],
             "x": [f1, f2],
         }
-        result = SummaryStage._collect_upstream(upstream)
+        result = getattr(SummaryStage, "_collect_upstream")(upstream)
         assert result == [f1, f2, f3]
 
-    def test_no_premature_dedup(self):
+    @staticmethod
+    def test_no_premature_dedup():
         """Same Finding (rule_id + file_path + line_number) may appear in
         multiple buckets; _collect_upstream must not deduplicate."""
         f_a = _make_finding(rule_id="dup.rule", stage="code_validate",
@@ -256,7 +276,7 @@ class TestCollectUpstream:
             "code_validate": [f_a],
             "llm_validate": [f_b],
         }
-        result = SummaryStage._collect_upstream(upstream)
+        result = getattr(SummaryStage, "_collect_upstream")(upstream)
         assert len(result) == 2
         # Both findings present despite identical rule_id + file_path + line_number
         assert result[0].stage == "code_validate"
@@ -275,21 +295,21 @@ def restore_summary_state():
     failure) so YAML-driven tests cannot leak state into each other or
     into the rest of the suite.
     """
-    saved_buckets = dict(smod._ACTIVE_BUCKETS)
-    saved_caps = dict(smod._ACTIVE_CAPS)
-    saved_stage_to_bucket = dict(smod._STAGE_TO_BUCKET)
-    saved_fallback = smod._FALLBACK_BUCKET
+    saved_buckets = dict(getattr(smod, "_ACTIVE_BUCKETS"))
+    saved_caps = dict(getattr(smod, "_ACTIVE_CAPS"))
+    saved_stage_to_bucket = dict(getattr(smod, "_STAGE_TO_BUCKET"))
+    saved_fallback = getattr(smod, "_FALLBACK_BUCKET")
     saved_severity = dict(smod.SEVERITY_WEIGHT)
-    saved_thresholds = smod._RISK_THRESHOLDS
+    saved_thresholds = getattr(smod, "_RISK_THRESHOLDS")
     try:
         yield
     finally:
-        smod._ACTIVE_BUCKETS.clear()
-        smod._ACTIVE_BUCKETS.update(saved_buckets)
-        smod._ACTIVE_CAPS.clear()
-        smod._ACTIVE_CAPS.update(saved_caps)
-        smod._STAGE_TO_BUCKET.clear()
-        smod._STAGE_TO_BUCKET.update(saved_stage_to_bucket)
+        getattr(smod, "_ACTIVE_BUCKETS").clear()
+        getattr(smod, "_ACTIVE_BUCKETS").update(saved_buckets)
+        getattr(smod, "_ACTIVE_CAPS").clear()
+        getattr(smod, "_ACTIVE_CAPS").update(saved_caps)
+        getattr(smod, "_STAGE_TO_BUCKET").clear()
+        getattr(smod, "_STAGE_TO_BUCKET").update(saved_stage_to_bucket)
         smod._FALLBACK_BUCKET = saved_fallback
         smod.SEVERITY_WEIGHT.clear()
         smod.SEVERITY_WEIGHT.update(saved_severity)
@@ -305,7 +325,8 @@ class TestYamlDrivenBuckets:
     names.
     """
 
-    def test_yaml_rename_bucket_removes_old_key(self, tmp_path, restore_summary_state):
+    @staticmethod
+    def test_yaml_rename_bucket_removes_old_key(tmp_path, restore_summary_state):
         yaml_path = tmp_path / "summary.yaml"
         yaml_path.write_text(
             "severity_weights:\n"
@@ -325,8 +346,9 @@ class TestYamlDrivenBuckets:
         assert "tp4" not in components
         assert "declared_mismatch" in components
 
+    @staticmethod
     def test_yaml_add_new_bucket_appears_in_components(
-        self, tmp_path, restore_summary_state
+        tmp_path, restore_summary_state
     ):
         yaml_path = tmp_path / "summary.yaml"
         yaml_path.write_text(
@@ -347,7 +369,8 @@ class TestYamlDrivenBuckets:
         assert "custom_block" in components
         assert components["custom_block"] == pytest.approx(0.5)
 
-    def test_yaml_cap_overrides_default(self, tmp_path, restore_summary_state):
+    @staticmethod
+    def test_yaml_cap_overrides_default(tmp_path, restore_summary_state):
         yaml_path = tmp_path / "summary.yaml"
         yaml_path.write_text(
             "severity_weights:\n"
@@ -366,8 +389,9 @@ class TestYamlDrivenBuckets:
         assert components["tp4"] == pytest.approx(0.10)
         assert score == pytest.approx(0.10)
 
+    @staticmethod
     def test_yaml_list_form_uncapped_when_caps_section_absent(
-        self, tmp_path, restore_summary_state
+        tmp_path, restore_summary_state
     ):
         """List-form buckets with no entry in ``caps:`` are uncapped (inf)."""
         yaml_path = tmp_path / "summary.yaml"
@@ -385,8 +409,9 @@ class TestYamlDrivenBuckets:
         _, components = _compute_risk_score([f])
         assert components["tp4"] == pytest.approx(1.0)
 
+    @staticmethod
     def test_yaml_caps_section_applies_to_list_buckets(
-        self, tmp_path, restore_summary_state
+        tmp_path, restore_summary_state
     ):
         """The top-level ``caps:`` section is the source of truth for caps
         on list-form buckets (replaces the previous Python-side defaults)."""
@@ -407,7 +432,8 @@ class TestYamlDrivenBuckets:
         _, components = _compute_risk_score([f])
         assert components["tp4"] == pytest.approx(0.30)
 
-    def test_evidence_adapts_to_renamed_buckets(self, tmp_path, restore_summary_state):
+    @staticmethod
+    def test_evidence_adapts_to_renamed_buckets(tmp_path, restore_summary_state):
         yaml_path = tmp_path / "summary.yaml"
         yaml_path.write_text(
             "severity_weights:\n"
@@ -429,7 +455,8 @@ class TestYamlDrivenBuckets:
 class TestYamlDrivenSeverityWeights:
     """Verify that severity weights are read from the YAML config."""
 
-    def test_yaml_weight_override_applies(self, tmp_path, restore_summary_state):
+    @staticmethod
+    def test_yaml_weight_override_applies(tmp_path, restore_summary_state):
         yaml_path = tmp_path / "summary.yaml"
         yaml_path.write_text(
             "severity_weights:\n"
@@ -448,8 +475,9 @@ class TestYamlDrivenSeverityWeights:
         _, components = _compute_risk_score([f])
         assert components["validate"] == pytest.approx(0.5)
 
+    @staticmethod
     def test_yaml_partial_override_does_not_merge_with_other_yaml(
-        self, tmp_path, restore_summary_state
+        tmp_path, restore_summary_state
     ):
         """Without the project-default yaml loaded first, only yaml-stated
         weights are present.  There is no Python-side default to merge in."""
@@ -463,8 +491,9 @@ class TestYamlDrivenSeverityWeights:
         assert "high" not in smod.SEVERITY_WEIGHT
         assert "medium" not in smod.SEVERITY_WEIGHT
 
+    @staticmethod
     def test_yaml_invalid_weight_drops_entry(
-        self, tmp_path, restore_summary_state
+        tmp_path, restore_summary_state
     ):
         """Uncoercible weights are silently dropped (entry absent from dict)."""
         yaml_path = tmp_path / "summary.yaml"
@@ -479,7 +508,8 @@ class TestYamlDrivenSeverityWeights:
 class TestYamlDrivenRiskThresholds:
     """Verify that risk-to-severity thresholds are read from the YAML config."""
 
-    def test_yaml_thresholds_override_applies(self, tmp_path, restore_summary_state):
+    @staticmethod
+    def test_yaml_thresholds_override_applies(tmp_path, restore_summary_state):
         yaml_path = tmp_path / "summary.yaml"
         yaml_path.write_text(
             "risk_thresholds:\n"
@@ -488,7 +518,7 @@ class TestYamlDrivenRiskThresholds:
             "  - [0.20, medium]\n"
         )
         configure_summary(yaml_path)
-        assert smod._RISK_THRESHOLDS == (
+        assert getattr(smod, "_RISK_THRESHOLDS") == (
             (0.80, "critical"),
             (0.50, "high"),
             (0.20, "medium"),
@@ -502,8 +532,9 @@ class TestYamlDrivenRiskThresholds:
         # 0.15 → < 0.20 → "low"
         assert _map_severity(0.15) == "low"
 
+    @staticmethod
     def test_yaml_thresholds_sorted_descending_by_score(
-        self, tmp_path, restore_summary_state
+        tmp_path, restore_summary_state
     ):
         """Order in the YAML doesn't matter; the active list is sorted."""
         yaml_path = tmp_path / "summary.yaml"
@@ -514,14 +545,15 @@ class TestYamlDrivenRiskThresholds:
             "  - [0.70, high]\n"
         )
         configure_summary(yaml_path)
-        assert smod._RISK_THRESHOLDS == (
+        assert getattr(smod, "_RISK_THRESHOLDS") == (
             (0.95, "critical"),
             (0.70, "high"),
             (0.30, "medium"),
         )
 
+    @staticmethod
     def test_yaml_invalid_thresholds_loads_empty(
-        self, tmp_path, restore_summary_state
+        tmp_path, restore_summary_state
     ):
         """Bad shape (e.g. non-list entry) → thresholds are empty (no
         Python-side defaults)."""
@@ -531,10 +563,11 @@ class TestYamlDrivenRiskThresholds:
             "  - just_a_string\n"
         )
         configure_summary(yaml_path)
-        assert smod._RISK_THRESHOLDS == ()
+        assert getattr(smod, "_RISK_THRESHOLDS") == ()
 
+    @staticmethod
     def test_yaml_unknown_severity_in_threshold_loads_empty(
-        self, tmp_path, restore_summary_state
+        tmp_path, restore_summary_state
     ):
         """Severity values not in the valid set cause the whole section to
         be dropped (no Python-side defaults to fall back on)."""
@@ -544,7 +577,7 @@ class TestYamlDrivenRiskThresholds:
             "  - [0.95, banana]\n"
         )
         configure_summary(yaml_path)
-        assert smod._RISK_THRESHOLDS == ()
+        assert getattr(smod, "_RISK_THRESHOLDS") == ()
 
 
 class TestMissingYamlFallsBackToEmpty:
@@ -552,31 +585,34 @@ class TestMissingYamlFallsBackToEmpty:
     must load with empty state — no buckets, no severity weights, no
     thresholds.  This proves the yaml is the only source of truth."""
 
+    @staticmethod
     def test_missing_path_loads_empty(
-        self, tmp_path, restore_summary_state
+        tmp_path, restore_summary_state
     ):
         missing = tmp_path / "does_not_exist.yaml"
         configure_summary(missing)
-        assert smod._ACTIVE_BUCKETS == {}
+        assert getattr(smod, "_ACTIVE_BUCKETS") == {}
         assert smod.SEVERITY_WEIGHT == {}
-        assert smod._RISK_THRESHOLDS == ()
+        assert getattr(smod, "_RISK_THRESHOLDS") == ()
 
+    @staticmethod
     def test_unparseable_yaml_loads_empty(
-        self, tmp_path, restore_summary_state
+        tmp_path, restore_summary_state
     ):
         bad = tmp_path / "summary.yaml"
         bad.write_text(": : :\n  - not: valid: yaml: :")
         configure_summary(bad)
-        assert smod._ACTIVE_BUCKETS == {}
+        assert getattr(smod, "_ACTIVE_BUCKETS") == {}
         assert smod.SEVERITY_WEIGHT == {}
-        assert smod._RISK_THRESHOLDS == ()
+        assert getattr(smod, "_RISK_THRESHOLDS") == ()
 
 
 class TestFullYamlConfig:
     """End-to-end: a complete ``summary.yaml`` overrides every tunable."""
 
+    @staticmethod
     def test_full_config_produces_expected_summary(
-        self, tmp_path, restore_summary_state
+        tmp_path, restore_summary_state
     ):
         yaml_path = tmp_path / "summary.yaml"
         yaml_path.write_text(

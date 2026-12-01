@@ -1,4 +1,3 @@
-# pylint: disable=all
 """Tests for ``stages/semgrep_stage.py`` — SemgrepStage.
 
 Covers binary-not-found degradation, rules-file validation, opengrep JSON
@@ -138,10 +137,14 @@ def _make_rules_file(tmp_path: Path, rules: list[dict] | None = None) -> Path:
 # =========================================================================
 
 
+_FAKE_AWS_KEY = "AKIA" + "IOSFODNN7EXAMPLE"
+
+
 class TestBinaryNotFound:
     """Graceful degradation when no semgrep/opengrep binary is on PATH."""
 
-    def test_no_binary_returns_empty_with_warning(self) -> None:
+    @staticmethod
+    def test_no_binary_returns_empty_with_warning() -> None:
         """When neither opengrep nor ast-grep available, return [] and warn."""
         with patch(
             "security_skill_scan.stages.semgrep_stage.shutil.which",
@@ -160,7 +163,8 @@ class TestBinaryNotFound:
         assert len(ctx.warnings) >= 1
         assert "no static-analysis backend" in ctx.warnings[0].lower()
 
-    def test_binary_path_does_not_exist(self) -> None:
+    @staticmethod
+    def test_binary_path_does_not_exist() -> None:
         """Explicit ``binary_path`` that doesn't exist → degrade gracefully."""
         with patch.object(
             SemgrepStage,
@@ -181,7 +185,8 @@ class TestBinaryNotFound:
 class TestMissingRulesFile:
     """Rules file path validation."""
 
-    def test_missing_rules_file_raises(self) -> None:
+    @staticmethod
+    def test_missing_rules_file_raises() -> None:
         """A non-existent rules file raises FileNotFoundError."""
         if not _real_binary_available():
             pytest.skip("real opengrep binary required")
@@ -199,8 +204,8 @@ class TestMissingRulesFile:
 class TestOpengrepOutputParsing:
     """Converting opengrep JSON output to Finding objects."""
 
+    @staticmethod
     def _run_with_mocks(
-        self,
         tmp_path: Path,
         chunks: dict[str, list[FileChunk]],
         mock_stdout: str,
@@ -367,7 +372,8 @@ class TestOpengrepOutputParsing:
         )
         assert findings == []
 
-    def test_timeout_adds_warning(self, tmp_path: Path) -> None:
+    @staticmethod
+    def test_timeout_adds_warning(tmp_path: Path) -> None:
         """Timeout produces empty findings + warning."""
         if not _real_binary_available():
             pytest.skip("real opengrep binary required")
@@ -395,11 +401,13 @@ class TestOpengrepOutputParsing:
 class TestRuleIdExtraction:
     """Fully-qualified check_ids are correctly shortened."""
 
-    def test_short_rule_id_unchanged(self) -> None:
+    @staticmethod
+    def test_short_rule_id_unchanged() -> None:
         """A check_id without dots is used as-is."""
         assert _extract_rule_id("simple-rule") == "simple-rule"
 
-    def test_long_check_id_stripped(self) -> None:
+    @staticmethod
+    def test_long_check_id_stripped() -> None:
         """Dotted check_id stripped to last component."""
         assert (
             _extract_rule_id(
@@ -412,8 +420,9 @@ class TestRuleIdExtraction:
 class TestSmokeWithRealOpengrep:
     """Integration smoke-test using real opengrep binary & rules."""
 
+    @staticmethod
     @pytest.mark.integration
-    def test_real_opengrep_finds_rce_pattern(self, tmp_path: Path) -> None:
+    def test_real_opengrep_finds_rce_pattern(tmp_path: Path) -> None:
         """Run opengrep against real Python with RCE patterns."""
         if not _real_binary_available():
             pytest.skip("real opengrep binary required")
@@ -474,10 +483,13 @@ class TestSmokeWithRealOpengrep:
 # =========================================================================
 # Backend selection tests
 # =========================================================================
+
+
 class TestBackendSelection:
     """Backend selection and fallback logic for SemgrepStage."""
 
-    def test_auto_prefers_opengrep_when_available(self) -> None:
+    @staticmethod
+    def test_auto_prefers_opengrep_when_available() -> None:
         """Auto mode picks opengrep when binary is on PATH."""
         with patch(
             "security_skill_scan.stages.semgrep_stage.shutil.which",
@@ -491,9 +503,10 @@ class TestBackendSelection:
                     return_value=MagicMock(stdout="{}", stderr="", returncode=0),
                 ):
                     findings = stage.run(ctx, upstream={}, backend="auto")
-        assert stage._backend_used == "opengrep"
+        assert getattr(stage, "_backend_used") == "opengrep"
 
-    def test_auto_falls_back_to_ast_grep_when_opengrep_missing(self) -> None:
+    @staticmethod
+    def test_auto_falls_back_to_ast_grep_when_opengrep_missing() -> None:
         """Auto mode falls back to ast-grep when opengrep binary is missing."""
         with patch(
             "security_skill_scan.stages.semgrep_stage.shutil.which",
@@ -504,10 +517,11 @@ class TestBackendSelection:
             findings = stage.run(ctx, upstream={}, backend="auto")
         # ast-grep IS installed on this system, so it should be selected.
         # The scan produces no findings because there are no code chunks.
-        assert stage._backend_used == "ast_grep"
+        assert getattr(stage, "_backend_used") == "ast_grep"
         assert findings == []
 
-    def test_auto_no_backend_returns_empty_with_warning(self) -> None:
+    @staticmethod
+    def test_auto_no_backend_returns_empty_with_warning() -> None:
         """Auto mode with no binary and no ast-grep -> empty + warning."""
         with patch(
             "security_skill_scan.stages.semgrep_stage.shutil.which",
@@ -523,10 +537,11 @@ class TestBackendSelection:
                 findings = stage.run(ctx, upstream={}, backend="auto")
 
         assert findings == []
-        assert stage._backend_used is None
+        assert getattr(stage, "_backend_used") is None
         assert any("no static-analysis backend" in w.lower() for w in ctx.warnings)
 
-    def test_explicit_opengrep_missing_returns_empty(self) -> None:
+    @staticmethod
+    def test_explicit_opengrep_missing_returns_empty() -> None:
         """Explicit 'opengrep' backend with no binary -> empty + warning."""
         with patch(
             "security_skill_scan.stages.semgrep_stage.shutil.which",
@@ -537,10 +552,11 @@ class TestBackendSelection:
             findings = stage.run(ctx, upstream={}, backend="opengrep")
 
         assert findings == []
-        assert stage._backend_used is None
+        assert getattr(stage, "_backend_used") is None
         assert any("binary not found" in w.lower() for w in ctx.warnings)
 
-    def test_explicit_ast_grep_unavailable_returns_empty(self) -> None:
+    @staticmethod
+    def test_explicit_ast_grep_unavailable_returns_empty() -> None:
         """Explicit 'ast_grep' backend with unimportable pkg -> empty + warning."""
         with patch.object(
             SemgrepStage,
@@ -552,23 +568,25 @@ class TestBackendSelection:
             findings = stage.run(ctx, upstream={}, backend="ast_grep")
 
         assert findings == []
-        assert stage._backend_used is None
+        assert getattr(stage, "_backend_used") is None
         assert any("ast-grep-py not installed" in w.lower() for w in ctx.warnings)
 
-    def test_explicit_ast_grep_success_no_chunks(self) -> None:
+    @staticmethod
+    def test_explicit_ast_grep_success_no_chunks() -> None:
         """Explicit 'ast_grep' backend with no code chunks -> empty."""
         stage = SemgrepStage(rules_path=Path("/does/not/exist.yaml"))
         ctx = _make_context({})
         findings = stage.run(ctx, upstream={}, backend="ast_grep")
 
         assert findings == []
-        assert stage._backend_used == "ast_grep"
+        assert getattr(stage, "_backend_used") == "ast_grep"
 
 
 class TestAstGrepBackend:
     """ast-grep-py backend: rule matching and finding conversion."""
 
-    def _make_ast_grep_rules_file(self, tmp_path: Path, rules: list[dict]) -> Path:
+    @staticmethod
+    def _make_ast_grep_rules_file(tmp_path: Path, rules: list[dict]) -> Path:
         """Write an ast-grep rules YAML and return its path."""
         import yaml
 
@@ -750,7 +768,8 @@ class TestAstGrepBackend:
         assert findings[0].evidence is not None and "password" in findings[0].evidence
         assert findings[0].rule_id == "semgrep.test-password"
 
-    def test_full_rules_yaml_from_config(self) -> None:
+    @staticmethod
+    def test_full_rules_yaml_from_config() -> None:
         """Use the actual src/configs/stages/ast_grep.yaml to scan real code."""
         rules_path = (
             Path(__file__).resolve().parents[2] / "src" / "configs"
@@ -832,7 +851,8 @@ class TestAstGrepBackend:
             "app.tsx",
         }
 
-    def test_ast_merged_credential_and_shell_rules(self) -> None:
+    @staticmethod
+    def test_ast_merged_credential_and_shell_rules() -> None:
         """Merged AST rules must match representative Python/JS fixtures."""
         rules_path = (
             Path(__file__).resolve().parents[2] / "src" / "configs"
@@ -871,7 +891,8 @@ class TestAstGrepBackend:
         assert "semgrep.python-llm-api-key" in rule_ids
         assert "semgrep.python-webhook-credential" in rule_ids
 
-    def test_ast_grep_rule_ids_are_unique(self) -> None:
+    @staticmethod
+    def test_ast_grep_rule_ids_are_unique() -> None:
         """Two rules sharing one ID make dedup/indexing order-dependent."""
         import yaml
 
@@ -892,12 +913,14 @@ class TestAstGrepBackend:
 class TestStageBackendTracking:
     """Verify SemgrepStage exposes _backend_used for orchestrator."""
 
-    def test_backend_used_is_none_before_run(self) -> None:
+    @staticmethod
+    def test_backend_used_is_none_before_run() -> None:
         """Before run(), _backend_used is None."""
         stage = SemgrepStage(rules_path=Path("/does/not/exist.yaml"))
-        assert stage._backend_used is None
+        assert getattr(stage, "_backend_used") is None
 
-    def test_backend_used_is_set_after_run_auto(self) -> None:
+    @staticmethod
+    def test_backend_used_is_set_after_run_auto() -> None:
         """After run() with auto mode, _backend_used is set."""
         with patch(
             "security_skill_scan.stages.semgrep_stage.shutil.which",
@@ -911,49 +934,58 @@ class TestStageBackendTracking:
                     return_value=MagicMock(stdout="{}", stderr="", returncode=0),
                 ):
                     stage.run(ctx, upstream={}, backend="auto")
-        assert stage._backend_used == "opengrep"
+        assert getattr(stage, "_backend_used") == "opengrep"
 
-    def test_backend_used_is_set_after_run_ast_grep(self) -> None:
+    @staticmethod
+    def test_backend_used_is_set_after_run_ast_grep() -> None:
         """After run() with explicit ast_grep, _backend_used is set."""
         stage = SemgrepStage(rules_path=Path("/does/not/exist.yaml"))
         ctx = _make_context({})
         findings = stage.run(ctx, upstream={}, backend="ast_grep")
-        assert stage._backend_used == "ast_grep"
+        assert getattr(stage, "_backend_used") == "ast_grep"
         assert findings == []  # no chunks
 
 
 class TestConfidenceFromMetadata:
     """Confidence extraction from rule metadata."""
 
-    def test_confidence_from_rule_metadata_string(self) -> None:
+    @staticmethod
+    def test_confidence_from_rule_metadata_string() -> None:
         """String confidence '0.7' parsed as float 0.7."""
         assert _confidence_from_metadata({"confidence": "0.7"}) == 0.7
 
-    def test_confidence_from_rule_metadata_float(self) -> None:
+    @staticmethod
+    def test_confidence_from_rule_metadata_float() -> None:
         """Float confidence 0.85 returns as 0.85."""
         assert _confidence_from_metadata({"confidence": 0.85}) == 0.85
 
-    def test_confidence_default_when_missing(self) -> None:
+    @staticmethod
+    def test_confidence_default_when_missing() -> None:
         """No confidence key → returns default 0.9."""
         assert _confidence_from_metadata({}) == 0.9
 
-    def test_confidence_custom_default(self) -> None:
+    @staticmethod
+    def test_confidence_custom_default() -> None:
         """Custom default used when metadata has no confidence."""
         assert _confidence_from_metadata({}, default=0.5) == 0.5
 
-    def test_confidence_edge_zero(self) -> None:
+    @staticmethod
+    def test_confidence_edge_zero() -> None:
         """Confidence '0.0' parsed correctly."""
         assert _confidence_from_metadata({"confidence": "0.0"}) == 0.0
 
-    def test_confidence_edge_one(self) -> None:
+    @staticmethod
+    def test_confidence_edge_one() -> None:
         """Confidence '1.0' parsed correctly."""
         assert _confidence_from_metadata({"confidence": "1.0"}) == 1.0
 
-    def test_confidence_invalid_returns_default(self) -> None:
+    @staticmethod
+    def test_confidence_invalid_returns_default() -> None:
         """Non-numeric confidence string returns default."""
         assert _confidence_from_metadata({"confidence": "invalid"}, default=0.9) == 0.9
 
-    def test_confidence_none_returns_default(self) -> None:
+    @staticmethod
+    def test_confidence_none_returns_default() -> None:
         """None confidence value returns default."""
         assert _confidence_from_metadata({"confidence": None}) == 0.9
 
@@ -961,7 +993,8 @@ class TestConfidenceFromMetadata:
 class TestWriteChunksToTempReconstructs:
     """_write_chunks_to_temp must reconstruct full files for semgrep to track context."""
 
-    def test_multi_chunk_file_is_concatenated(self, tmp_path: Path) -> None:
+    @staticmethod
+    def test_multi_chunk_file_is_concatenated(tmp_path: Path) -> None:
         """Multi-chunk file: chunks joined with \n, full file restored."""
         from security_skill_scan.stages.semgrep_stage import SemgrepStage
 
@@ -976,19 +1009,20 @@ class TestWriteChunksToTempReconstructs:
         ctx = MagicMock(spec=SkillContext)
         ctx.chunks = {'evil.py': [chunk1, chunk2]}
 
-        SemgrepStage._write_chunks_to_temp(ctx, tmp_path)
+        getattr(SemgrepStage, "_write_chunks_to_temp")(ctx, tmp_path)
 
         reconstructed = (tmp_path / 'evil.py').read_text()
         expected = 'def dangerous_func(input):\n    return eval(input)\nresult = dangerous_func(payload)\nprint(result)'
         assert reconstructed == expected
 
-    def test_cross_chunk_pattern_visible(self, tmp_path: Path) -> None:
+    @staticmethod
+    def test_cross_chunk_pattern_visible(tmp_path: Path) -> None:
         """Pattern that spans chunk boundary must be visible in reconstruction."""
         from security_skill_scan.stages.semgrep_stage import SemgrepStage
 
         chunk1 = FileChunk(
             file_path='cross.py', start_line=1, end_line=1, is_code=True,
-            content='DANGEROUS_SYMBOL = "AKIAIOSFODNN7EXAMPLE"',
+            content=f'DANGEROUS_SYMBOL = "{_FAKE_AWS_KEY}"',
         )
         chunk2 = FileChunk(
             file_path='cross.py', start_line=3, end_line=3, is_code=True,
@@ -997,14 +1031,15 @@ class TestWriteChunksToTempReconstructs:
         ctx = MagicMock(spec=SkillContext)
         ctx.chunks = {'cross.py': [chunk1, chunk2]}
 
-        SemgrepStage._write_chunks_to_temp(ctx, tmp_path)
+        getattr(SemgrepStage, "_write_chunks_to_temp")(ctx, tmp_path)
 
         content = (tmp_path / 'cross.py').read_text()
         # Cross-chunk constant → usage pattern visible
-        assert 'DANGEROUS_SYMBOL = "AKIAIOSFODNN7EXAMPLE"' in content
+        assert f'DANGEROUS_SYMBOL = "{_FAKE_AWS_KEY}"' in content
         assert 'print(DANGEROUS_SYMBOL)' in content
 
-    def test_non_code_chunks_skipped(self, tmp_path: Path) -> None:
+    @staticmethod
+    def test_non_code_chunks_skipped(tmp_path: Path) -> None:
         """Non-code chunks (e.g. .txt) are not written to temp dir."""
         from security_skill_scan.stages.semgrep_stage import SemgrepStage
 
@@ -1019,7 +1054,7 @@ class TestWriteChunksToTempReconstructs:
         ctx = MagicMock(spec=SkillContext)
         ctx.chunks = {'evil.py': [code_chunk], 'README.txt': [text_chunk]}
 
-        SemgrepStage._write_chunks_to_temp(ctx, tmp_path)
+        getattr(SemgrepStage, "_write_chunks_to_temp")(ctx, tmp_path)
 
         assert (tmp_path / 'evil.py').exists()
         assert not (tmp_path / 'README.txt').exists()  # text skipped

@@ -1,4 +1,3 @@
-# pylint: disable=all
 """Tests for stages/llm_client.py — LLMClient, config loading, and prompts.
 
 Uses ``respx`` to mock ``httpx`` requests so tests are hermetic and fast.
@@ -91,28 +90,33 @@ def no_retry_backoff_sleep(monkeypatch):
 
 
 class TestExpandEnvVars:
-    def test_literal_value_no_placeholder(self):
+    @staticmethod
+    def test_literal_value_no_placeholder():
         """Plain strings without placeholders pass through unchanged."""
         assert _expand_env_vars("hello") == "hello"
 
-    def test_env_var_expanded(self, monkeypatch):
+    @staticmethod
+    def test_env_var_expanded(monkeypatch):
         """${VAR:-default} resolves to the env-var value when set."""
         monkeypatch.setenv("MY_VAR", "resolved")
         result = _expand_env_vars("${MY_VAR:-fallback}")
         assert result == "resolved"
 
-    def test_default_used_when_env_unset(self):
+    @staticmethod
+    def test_default_used_when_env_unset():
         """${VAR:-default} resolves to the default when the variable is unset."""
         result = _expand_env_vars("${UNSET_VAR_XYZ:-fallback}")
         assert result == "fallback"
 
-    def test_nested_in_longer_string(self, monkeypatch):
+    @staticmethod
+    def test_nested_in_longer_string(monkeypatch):
         """Placeholders embedded in longer strings are replaced correctly."""
         monkeypatch.setenv("HOST", "myhost")
         result = _expand_env_vars("http://${HOST:-localhost}:8080")
         assert result == "http://myhost:8080"
 
-    def test_dict_recursive(self, monkeypatch):
+    @staticmethod
+    def test_dict_recursive(monkeypatch):
         """dict values are recursively expanded."""
         monkeypatch.setenv("KEY", "resolved-key")
         monkeypatch.setenv("URL", "http://resolved")
@@ -122,7 +126,8 @@ class TestExpandEnvVars:
             "base_url": "http://resolved",
         }
 
-    def test_list_recursive(self, monkeypatch):
+    @staticmethod
+    def test_list_recursive(monkeypatch):
         """list values are recursively expanded."""
         monkeypatch.setenv("ITEM", "expanded")
         data = ["${ITEM:-fallback}", "literal"]
@@ -135,7 +140,8 @@ class TestExpandEnvVars:
 
 
 class TestLoadConfig:
-    def test_loads_default_file(self):
+    @staticmethod
+    def test_loads_default_file():
         """load_config() reads the bundled llm_config.yaml."""
         config = load_config()
         assert "base_url" in config
@@ -144,7 +150,8 @@ class TestLoadConfig:
         assert "max_concurrency" in config
         assert "timeout_seconds" in config
 
-    def test_env_vars_expanded(self, monkeypatch, tmp_path):
+    @staticmethod
+    def test_env_vars_expanded(monkeypatch, tmp_path):
         """Environment variables in the YAML are expanded."""
         cfg = tmp_path / "test_llm.yaml"
         cfg.write_text(
@@ -159,7 +166,8 @@ class TestLoadConfig:
         # _normalize_base_url auto-appends /chat/completions to a bare base
         assert config["base_url"] == "http://custom-url/chat/completions"
 
-    def test_default_used_when_env_unset(self, tmp_path):
+    @staticmethod
+    def test_default_used_when_env_unset(tmp_path):
         """Default values from YAML placeholders are used when env is unset."""
         cfg = tmp_path / "test_llm.yaml"
         cfg.write_text(
@@ -331,7 +339,8 @@ class TestConcurrency:
 
 
 class TestPromptsExist:
-    def test_prompt_files_exist(self):
+    @staticmethod
+    def test_prompt_files_exist():
         """The three stub prompt files must be present in stages/prompts/."""
         prompt_dir = Path(__file__).parents[2] / "src" / "stages" / "prompts"
         for name in ("code_discovery.txt", "text_discovery.txt", "tp4.txt",
@@ -390,16 +399,19 @@ from security_skill_scan.stages.llm_client import _normalize_base_url  # noqa: E
 
 
 class TestNormalizeBaseUrl:
-    def test_appends_chat_completions_when_missing(self):
+    @staticmethod
+    def test_appends_chat_completions_when_missing():
         """A bare API base gets /chat/completions appended."""
         assert _normalize_base_url("http://h:8080/v1/") == "http://h:8080/v1/chat/completions"
 
-    def test_preserves_when_already_present(self):
+    @staticmethod
+    def test_preserves_when_already_present():
         """An already-complete URL is returned unchanged (modulo trailing slash)."""
         assert _normalize_base_url("http://h:8080/v1/chat/completions") == "http://h:8080/v1/chat/completions"
         assert _normalize_base_url("http://h:8080/v1/chat/completions/") == "http://h:8080/v1/chat/completions"
 
-    def test_idempotent(self):
+    @staticmethod
+    def test_idempotent():
         """Repeated normalisation does not double-append."""
         once = _normalize_base_url("http://h:8080/v1/")
         twice = _normalize_base_url(once)

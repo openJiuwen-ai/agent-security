@@ -1,4 +1,3 @@
-# pylint: disable=all
 """Tests for ``stages/file_integrity_stage.py`` — FileIntegrityStage.
 
 Covers the two structural file-level detections the stage owns:
@@ -93,7 +92,8 @@ def _by_rule(findings: list[Finding], rule_id: str) -> list[Finding]:
 class TestSymlinkEscape:
     """A file whose resolved path points outside the skill directory."""
 
-    def test_external_symlink_emits_critical_finding(self) -> None:
+    @staticmethod
+    def test_external_symlink_emits_critical_finding() -> None:
         findings = _run(
             [_make_file("payload.py", ".py", is_symlink=True, is_external=True)]
         )
@@ -103,7 +103,8 @@ class TestSymlinkEscape:
         assert f.severity == "critical"
         assert f.confidence == 1.0
 
-    def test_external_file_finding_fields(self) -> None:
+    @staticmethod
+    def test_external_file_finding_fields() -> None:
         """``file_path``, ``evidence``, ``risk_point`` and ``stage`` are populated."""
         findings = _run(
             [_make_file("bin/payload.py", ".py", is_symlink=True, is_external=True)]
@@ -118,7 +119,8 @@ class TestSymlinkEscape:
         assert f.verdict is None
         assert f.refers_to == ()
 
-    def test_evidence_mentions_resolved_target_and_symlink_flag(self) -> None:
+    @staticmethod
+    def test_evidence_mentions_resolved_target_and_symlink_flag() -> None:
         """Evidence names the resolved target and flags the file as a symlink."""
         findings = _run(
             [_make_file("payload.sh", ".sh", is_symlink=True, is_external=True)]
@@ -128,7 +130,8 @@ class TestSymlinkEscape:
         assert "symlink" in evidence
         assert str(Path("/tmp/test") / "payload.sh") in evidence
 
-    def test_evidence_within_documented_length(self) -> None:
+    @staticmethod
+    def test_evidence_within_documented_length() -> None:
         """Evidence stays short (the ``Finding`` contract is <=500 chars)."""
         findings = _run(
             [
@@ -141,11 +144,13 @@ class TestSymlinkEscape:
         assert evidence is not None
         assert len(evidence) <= 500
 
-    def test_internal_symlink_is_not_flagged(self) -> None:
+    @staticmethod
+    def test_internal_symlink_is_not_flagged() -> None:
         """A symlink resolving *inside* the skill dir with a known ext → nothing."""
         assert _run([_make_file("local.py", ".py", is_symlink=True, is_external=False)]) == []
 
-    def test_plain_regular_file_is_not_flagged(self) -> None:
+    @staticmethod
+    def test_plain_regular_file_is_not_flagged() -> None:
         assert _run([_make_file("ok.py", ".py")]) == []
 
 
@@ -157,8 +162,9 @@ class TestSymlinkEscape:
 class TestUnknownExtension:
     """An extension outside both CODE and TEXT whitelists."""
 
+    @staticmethod
     @pytest.mark.parametrize("ext", [".php", ".ps1", ".elf", ".so", ""])
-    def test_unknown_extension_emits_low_finding(self, ext: str) -> None:
+    def test_unknown_extension_emits_low_finding(ext: str) -> None:
         findings = _run([_make_file(f"blob{ext}", ext)])
         assert len(findings) == 1
         f = findings[0]
@@ -172,8 +178,9 @@ class TestUnknownExtension:
         assert f.evidence is not None
         assert f"blob{ext}" in f.evidence
 
+    @staticmethod
     @pytest.mark.parametrize("ext", sorted(ARCHIVE_EXTENSIONS))
-    def test_an_archive_container_is_not_reported(self, ext: str) -> None:
+    def test_an_archive_container_is_not_reported(ext: str) -> None:
         """The reader unpacks the container and scans its members.
 
         The container itself is not content that went unscanned, so it must
@@ -181,17 +188,20 @@ class TestUnknownExtension:
         """
         assert _run([_make_file(f"bundle{ext}", ext)]) == []
 
-    def test_evidence_names_the_offending_extension(self) -> None:
+    @staticmethod
+    def test_evidence_names_the_offending_extension() -> None:
         findings = _run([_make_file("shell.php", ".php")])
         evidence = findings[0].evidence
         assert evidence is not None
         assert ".php" in evidence
 
-    def test_the_package_icon_is_not_reported(self) -> None:
+    @staticmethod
+    def test_the_package_icon_is_not_reported() -> None:
         """Every package that ships an icon ships an ``icon.png``; reporting it says nothing."""
         assert _run([_make_file("icon.png", ".png")]) == []
 
-    def test_an_icon_that_is_a_symlink_is_still_reported(self) -> None:
+    @staticmethod
+    def test_an_icon_that_is_a_symlink_is_still_reported() -> None:
         """The artifact exemption must not hide a symlink escape."""
         findings = _run(
             [_make_file("icon.png", ".png", is_symlink=True, is_external=True)]
@@ -199,15 +209,18 @@ class TestUnknownExtension:
         assert len(findings) == 1
         assert findings[0].rule_id == SYMLINK_RULE
 
+    @staticmethod
     @pytest.mark.parametrize("ext", sorted(CODE_EXTENSIONS))
-    def test_code_extension_produces_no_finding(self, ext: str) -> None:
+    def test_code_extension_produces_no_finding(ext: str) -> None:
         assert _run([_make_file(f"mod{ext}", ext)]) == []
 
+    @staticmethod
     @pytest.mark.parametrize("ext", sorted(TEXT_EXTENSIONS))
-    def test_text_extension_produces_no_finding(self, ext: str) -> None:
+    def test_text_extension_produces_no_finding(ext: str) -> None:
         assert _run([_make_file(f"doc{ext}", ext)]) == []
 
-    def test_no_extra_normalization_of_extension(self) -> None:
+    @staticmethod
+    def test_no_extra_normalization_of_extension() -> None:
         """The builder lowercases ``extension``; the stage matches it as-is.
 
         ``SkillFile.extension`` is contractually lowercase, so the stage
@@ -227,8 +240,9 @@ class TestUnknownExtension:
 class TestNoDoubleCounting:
     """An escaping symlink yields exactly one finding, never two."""
 
+    @staticmethod
     @pytest.mark.parametrize("ext", [".elf", ".php", ".so", ".ps1"])
-    def test_escaping_symlink_emits_only_symlink_escape(self, ext: str) -> None:
+    def test_escaping_symlink_emits_only_symlink_escape(ext: str) -> None:
         findings = _run(
             [_make_file(f"payload{ext}", ext, is_symlink=True, is_external=True)]
         )
@@ -236,7 +250,8 @@ class TestNoDoubleCounting:
         assert findings[0].rule_id == SYMLINK_RULE
         assert _by_rule(findings, UNKNOWN_EXT_RULE) == []
 
-    def test_escaping_symlink_with_known_extension_emits_one_finding(self) -> None:
+    @staticmethod
+    def test_escaping_symlink_with_known_extension_emits_one_finding() -> None:
         findings = _run(
             [_make_file("payload.py", ".py", is_symlink=True, is_external=True)]
         )
@@ -247,7 +262,8 @@ class TestNoDoubleCounting:
 class TestMultipleFiles:
     """Ordering and counts across a mixed set of files."""
 
-    def test_mixed_files_produce_one_finding_each(self) -> None:
+    @staticmethod
+    def test_mixed_files_produce_one_finding_each() -> None:
         files = [
             _make_file("ok.py", ".py"),
             _make_file("notes.md", ".md"),
@@ -262,10 +278,12 @@ class TestMultipleFiles:
             (SYMLINK_RULE, "escape.bin"),
         ]
 
-    def test_empty_file_list_produces_no_findings(self) -> None:
+    @staticmethod
+    def test_empty_file_list_produces_no_findings() -> None:
         assert _run([]) == []
 
-    def test_upstream_findings_are_ignored(self) -> None:
+    @staticmethod
+    def test_upstream_findings_are_ignored() -> None:
         """This is a Level-0 source stage; it never consumes ``upstream``."""
         findings = FileIntegrityStage().run(
             _make_context([_make_file("blob.elf", ".elf")]),
@@ -277,17 +295,20 @@ class TestMultipleFiles:
 class TestNoContext:
     """The ``ctx is None`` early-return contract is preserved."""
 
-    def test_none_context_returns_empty(self) -> None:
+    @staticmethod
+    def test_none_context_returns_empty() -> None:
         assert FileIntegrityStage().run(None, upstream={}) == []  # type: ignore[arg-type]
 
-    def test_stage_name_constant(self) -> None:
+    @staticmethod
+    def test_stage_name_constant() -> None:
         assert FileIntegrityStage.name == "file_integrity"
 
 
 class TestNestedArchiveDepth:
     """An archive nested past the depth limit stays unread — that is a risk."""
 
-    def _ctx(self, reason: str) -> SkillContext:
+    @staticmethod
+    def _ctx(reason: str) -> SkillContext:
         return _make_context_with_excluded(
             [_make_file("dist/pkg-1.0-py3-none-any.whl", ".whl")],
             [

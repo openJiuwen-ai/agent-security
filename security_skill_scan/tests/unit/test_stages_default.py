@@ -1,4 +1,3 @@
-# pylint: disable=all
 """Tests for the default stage implementations.
 
 Verifies per-stage:
@@ -39,13 +38,16 @@ from security_skill_scan.stages import (
 class TestRegexStage:
     """RegexStage — sync, source stage."""
 
-    def test_name(self):
+    @staticmethod
+    def test_name():
         assert RegexStage.name == "regex"
 
-    def test_run_is_sync(self):
+    @staticmethod
+    def test_run_is_sync():
         assert not inspect.iscoroutinefunction(RegexStage.run)
 
-    def test_run_returns_list_of_finding(self):
+    @staticmethod
+    def test_run_returns_list_of_finding():
         result = RegexStage().run(ctx=None, upstream={})  # type: ignore[arg-type]
         assert isinstance(result, list)
         for f in result:
@@ -55,13 +57,16 @@ class TestRegexStage:
 class TestSemgrepStage:
     """SemgrepStage — sync, source stage."""
 
-    def test_name(self):
+    @staticmethod
+    def test_name():
         assert SemgrepStage.name == "semgrep"
 
-    def test_run_is_sync(self):
+    @staticmethod
+    def test_run_is_sync():
         assert not inspect.iscoroutinefunction(SemgrepStage.run)
 
-    def test_run_returns_list_of_finding(self):
+    @staticmethod
+    def test_run_returns_list_of_finding():
         result = SemgrepStage().run(ctx=None, upstream={})  # type: ignore[arg-type]
         assert isinstance(result, list)
 
@@ -69,10 +74,12 @@ class TestSemgrepStage:
 class TestLLMDiscoveryCodeStage:
     """LLMDiscoveryCodeStage — async, source stage (code chunks only)."""
 
-    def test_name(self):
+    @staticmethod
+    def test_name():
         assert LLMDiscoveryCodeStage.name == "llm_discovery_code"
 
-    def test_run_is_async(self):
+    @staticmethod
+    def test_run_is_async():
         assert inspect.iscoroutinefunction(LLMDiscoveryCodeStage.run)
 
     async def test_run_returns_list_of_finding(self):
@@ -83,10 +90,12 @@ class TestLLMDiscoveryCodeStage:
 class TestLLMDiscoveryTextStage:
     """LLMDiscoveryTextStage — async, source stage (text chunks only)."""
 
-    def test_name(self):
+    @staticmethod
+    def test_name():
         assert LLMDiscoveryTextStage.name == "llm_discovery_text"
 
-    def test_run_is_async(self):
+    @staticmethod
+    def test_run_is_async():
         assert inspect.iscoroutinefunction(LLMDiscoveryTextStage.run)
 
     async def test_run_returns_list_of_finding(self):
@@ -97,10 +106,12 @@ class TestLLMDiscoveryTextStage:
 class TestCodeValidateStage:
     """CodeValidateStage — async, validator (regex + semgrep)."""
 
-    def test_name(self):
+    @staticmethod
+    def test_name():
         assert CodeValidateStage.name == "code_validate"
 
-    def test_run_is_async(self):
+    @staticmethod
+    def test_run_is_async():
         assert inspect.iscoroutinefunction(CodeValidateStage.run)
 
     async def test_run_returns_list_of_finding(self):
@@ -112,10 +123,12 @@ class TestCodeValidateStage:
 class TestLLMTP4Stage:
     """LLMTP4Stage — async, validator (llm_discovery_code + llm_discovery_text)."""
 
-    def test_name(self):
+    @staticmethod
+    def test_name():
         assert LLMTP4Stage.name == "llm_tp4"
 
-    def test_run_is_async(self):
+    @staticmethod
+    def test_run_is_async():
         assert inspect.iscoroutinefunction(LLMTP4Stage.run)
 
     async def test_run_returns_list_of_finding(self):
@@ -127,10 +140,12 @@ class TestLLMTP4Stage:
 class TestLLMValidateStage:
     """LLMValidateStage — async, validator (llm_tp4 + regex_txt)."""
 
-    def test_name(self):
+    @staticmethod
+    def test_name():
         assert LLMValidateStage.name == "llm_validate"
 
-    def test_run_is_async(self):
+    @staticmethod
+    def test_run_is_async():
         assert inspect.iscoroutinefunction(LLMValidateStage.run)
 
     async def test_run_returns_list_of_finding(self):
@@ -143,13 +158,16 @@ class TestLLMValidateStage:
 class TestSummaryStage:
     """SummaryStage — sync, aggregator (code_validate + llm_validate)."""
 
-    def test_name(self):
+    @staticmethod
+    def test_name():
         assert SummaryStage.name == "summary"
 
-    def test_run_is_sync(self):
+    @staticmethod
+    def test_run_is_sync():
         assert not inspect.iscoroutinefunction(SummaryStage.run)
 
-    def test_run_returns_summary_finding(self):
+    @staticmethod
+    def test_run_returns_summary_finding():
         upstream = {"code_validate": [], "llm_validate": []}
         result = SummaryStage().run(ctx=None, upstream=upstream)  # type: ignore[arg-type]
         assert isinstance(result, list)
@@ -168,7 +186,8 @@ class TestSummaryStage:
 class TestDefaultStageRegistry:
     """Collective registration + retrieval of all default stages."""
 
-    def _full_registry(self) -> StageRegistry:
+    @staticmethod
+    def _full_registry() -> StageRegistry:
         registry = StageRegistry()
         registry.register(RegexCodeStage)
         registry.register(RegexTxtStage)
@@ -198,7 +217,8 @@ class TestDefaultStageRegistry:
         ):
             assert registry.has(name), f"Stage '{name}' not registered"
 
-    def test_default_stage_names_contents(self):
+    @staticmethod
+    def test_default_stage_names_contents():
         expected = [
             "regex_code",
             "regex_txt",
@@ -221,7 +241,8 @@ class TestDefaultStageRegistry:
             assert instance is not None
             assert instance.name == name
 
-    def test_default_stage_names_length(self):
+    @staticmethod
+    def test_default_stage_names_length():
         registry = StageRegistry()
         assert len(registry.default_stage_names) == 10
 

@@ -1,4 +1,3 @@
-# pylint: disable=all
 """The flow picks the TP4 prompt; the stage does not know the target kind.
 
 ``llm_tp4`` audits a target's declared purpose against what its code does.
@@ -56,13 +55,16 @@ def _make_package(root: Path) -> Path:
 class TestFlowDeclaresThePrompt:
     """Each bundled flow names the prompt its target kind is audited with."""
 
-    def test_skill_flow_uses_the_skill_prompt(self) -> None:
+    @staticmethod
+    def test_skill_flow_uses_the_skill_prompt() -> None:
         assert _tp4_params(DEFAULT_FLOW_PATH) == {"prompt": "tp4.txt"}
 
-    def test_package_flow_uses_the_package_prompt(self) -> None:
+    @staticmethod
+    def test_package_flow_uses_the_package_prompt() -> None:
         assert _tp4_params(PACKAGE_FLOW_PATH) == {"prompt": "tp4_package.txt"}
 
-    def test_both_prompts_exist(self) -> None:
+    @staticmethod
+    def test_both_prompts_exist() -> None:
         prompts = (
             Path(__file__).resolve().parents[2]
             / "src" / "stages"

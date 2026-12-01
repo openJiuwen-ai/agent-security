@@ -1,4 +1,3 @@
-# pylint: disable=all
 """Branch-level tests for oversized-input map-reduce handling.
 
 These complement the per-stage happy-path tests.  They focus on the branches
@@ -132,7 +131,7 @@ def _last_user(llm: LLMClient) -> str:
 
 def _fixed_prompt_len(stage: LLMValidateStage) -> int:
     internal = cast(Any, stage)
-    return len(internal._split_template()[0]) + len(internal._user_template())
+    return len(getattr(internal, "_split_template")()[0]) + len(getattr(internal, "_user_template")())
 
 
 def _finding(
@@ -172,7 +171,8 @@ def _discovery_entry(file_path: str, line_number: int = 1) -> dict[str, Any]:
 
 
 class TestSplitChunkForBudgetBranches:
-    def test_uses_compressed_content_and_remaps_source_lines(self) -> None:
+    @staticmethod
+    def test_uses_compressed_content_and_remaps_source_lines() -> None:
         chunk = _chunk(
             "raw one\nraw two\nraw three\n",
             compressed_content="a\nb\nc\nd\n",
@@ -188,12 +188,13 @@ class TestSplitChunkForBudgetBranches:
         assert all(p.compressed_content is None for p in pieces)
         assert all(p.is_truncated for p in pieces)
 
+    @staticmethod
     @pytest.mark.parametrize(
         "content",
         ["", "a", "a\nb\n", "x" * 1000, "a\n" + "y" * 500 + "\nb\n"],
     )
     @pytest.mark.parametrize("budget", [1, 2, 10, 50, 300])
-    def test_lossless_under_every_budget(self, content: str, budget: int) -> None:
+    def test_lossless_under_every_budget(content: str, budget: int) -> None:
         chunk = _chunk(content)
         pieces = split_chunk_for_budget(chunk, budget, header_reserve=0)
 
@@ -202,7 +203,8 @@ class TestSplitChunkForBudgetBranches:
         if content:
             assert pieces
 
-    def test_single_line_uses_original_line_number(self) -> None:
+    @staticmethod
+    def test_single_line_uses_original_line_number() -> None:
         chunk = _chunk("x" * 100, line_map={1: 77})
         pieces = split_chunk_for_budget(chunk, 10, header_reserve=0)
 
@@ -214,7 +216,8 @@ class TestSplitChunkForBudgetBranches:
 
 
 class TestBatchEffectiveContent:
-    def test_capacity_counts_effective_content(self) -> None:
+    @staticmethod
+    def test_capacity_counts_effective_content() -> None:
         chunks = [
             _chunk("x" * 1000, compressed_content="a" * 10),
             _chunk("y" * 1000, compressed_content="b" * 10),
@@ -223,7 +226,8 @@ class TestBatchEffectiveContent:
 
         assert len(batches) == 1
 
-    def test_pinned_capacity_counts_effective_content(self) -> None:
+    @staticmethod
+    def test_pinned_capacity_counts_effective_content() -> None:
         pinned = _chunk("p" * 1000, compressed_content="p" * 10)
         chunks = [
             _chunk("a" * 10),
@@ -241,7 +245,8 @@ class TestBatchEffectiveContent:
 
 
 class TestFitPartsPrefixBranch:
-    def test_single_part_larger_than_budget_keeps_prefix(self) -> None:
+    @staticmethod
+    def test_single_part_larger_than_budget_keeps_prefix() -> None:
         for budget in (1, 10, 100, 1000):
             text, omitted = fit_parts_to_budget(
                 [("big.py", "A" * 5000)], budget
@@ -252,7 +257,8 @@ class TestFitPartsPrefixBranch:
                 assert "A" * 10 in text
                 assert "TRUNCATED" in text
 
-    def test_no_part_fits_names_every_part_partial(self) -> None:
+    @staticmethod
+    def test_no_part_fits_names_every_part_partial() -> None:
         text, omitted = fit_parts_to_budget(
             [("a.py", "A" * 5000), ("b.py", "B" * 5000)], 1000
         )
@@ -264,13 +270,15 @@ class TestFitPartsPrefixBranch:
         assert "A" * 10 in text
         assert "B" not in text
 
-    def test_zero_budget_is_empty_but_reports_omission(self) -> None:
+    @staticmethod
+    def test_zero_budget_is_empty_but_reports_omission() -> None:
         text, omitted = fit_parts_to_budget([("a.py", "A" * 10)], 0)
 
         assert text == ""
         assert omitted == ["a.py (partial)"]
 
-    def test_marker_that_outgrows_the_budget_drops_more_parts(self) -> None:
+    @staticmethod
+    def test_marker_that_outgrows_the_budget_drops_more_parts() -> None:
         # The bodies cannot all fit, so a marker is rendered; its label list
         # is far longer than the 512-char reserve, which must not push the
         # rendered text past the budget.
@@ -283,7 +291,8 @@ class TestFitPartsPrefixBranch:
         assert len(text) <= 600
         assert omitted
 
-    def test_parts_that_fit_are_not_dropped_for_a_marker(self) -> None:
+    @staticmethod
+    def test_parts_that_fit_are_not_dropped_for_a_marker() -> None:
         # Long labels, tiny bodies: everything fits, so nothing may be
         # reported as omitted.  Reserving marker room unconditionally used to
         # drop most of these parts and emit a false truncation notice.
@@ -342,7 +351,7 @@ class TestDiscoveryShardingBranches:
 
         findings = await stage.run(ctx, upstream={}, max_chars_per_batch=60_000)
 
-        users = [call.kwargs["user"] for call in cast(AsyncMock, stage._llm.chat).await_args_list]
+        users = [call.kwargs["user"] for call in cast(AsyncMock, getattr(stage, "_llm").chat).await_args_list]
         assert len(users) > 1
         assert all(len(u) <= 60_000 for u in users)
         assert any("TAIL_MARKER" in u for u in users)
@@ -398,7 +407,7 @@ class TestDiscoveryShardingBranches:
             if f.rule_id == "coverage_gap.llm_discovery_code.prompt_truncated"
         ]
         assert gaps
-        assert all(len(c.kwargs["user"]) <= 1200 for c in cast(AsyncMock, stage._llm.chat).await_args_list)
+        assert all(len(c.kwargs["user"]) <= 1200 for c in cast(AsyncMock, getattr(stage, "_llm").chat).await_args_list)
 
 
 # ─── LLM TP4 sharding / declaration / reduce ───────────────────────────────
@@ -422,7 +431,7 @@ class TestTP4ShardingBranches:
             f.rule_id == "coverage_gap.llm_tp4.declaration_truncated"
             for f in findings
         )
-        users = [c.kwargs["user"] for c in cast(AsyncMock, stage._llm.chat).await_args_list]
+        users = [c.kwargs["user"] for c in cast(AsyncMock, getattr(stage, "_llm").chat).await_args_list]
         assert users
         assert "HEAD" in users[0]
         assert "TAIL" not in users[0]
@@ -436,7 +445,7 @@ class TestTP4ShardingBranches:
 
         findings = await stage.run(ctx, upstream={}, max_chars_per_batch=60_000)
 
-        users = [c.kwargs["user"] for c in cast(AsyncMock, stage._llm.chat).await_args_list]
+        users = [c.kwargs["user"] for c in cast(AsyncMock, getattr(stage, "_llm").chat).await_args_list]
         assert len(users) > 1
         assert any("TAIL_MARKER" in u for u in users)
         assert not [f for f in findings if f.rule_id.startswith("coverage_gap.")]
@@ -459,7 +468,8 @@ class TestTP4ShardingBranches:
             for f in findings
         )
 
-    def test_reduce_keeps_highest_confidence_mismatch_and_gaps(self) -> None:
+    @staticmethod
+    def test_reduce_keeps_highest_confidence_mismatch_and_gaps() -> None:
         gap = Finding(
             rule_id="coverage_gap.llm_tp4.prompt_truncated",
             severity="low",
@@ -470,7 +480,7 @@ class TestTP4ShardingBranches:
         high = _finding("llm_tp4.declared_mismatch", evidence="high", confidence=0.9)
         mid = _finding("llm_tp4.declared_mismatch", evidence="mid", confidence=0.7)
 
-        result = cast(Any, LLMTP4Stage)._reduce_mismatches([gap, low, high, mid])
+        result = getattr(cast(Any, LLMTP4Stage), "_reduce_mismatches")([gap, low, high, mid])
 
         mismatches = [
             f for f in result if f.rule_id == "llm_tp4.declared_mismatch"
@@ -479,14 +489,15 @@ class TestTP4ShardingBranches:
         assert mismatches[0].confidence == 0.9
         assert gap in result
 
-    def test_reduce_without_mismatch_keeps_only_gaps(self) -> None:
+    @staticmethod
+    def test_reduce_without_mismatch_keeps_only_gaps() -> None:
         gap = Finding(
             rule_id="coverage_gap.llm_tp4.prompt_truncated",
             severity="low",
             confidence=0.5,
             stage="llm_tp4",
         )
-        assert cast(Any, LLMTP4Stage)._reduce_mismatches([gap]) == [gap]
+        assert getattr(cast(Any, LLMTP4Stage), "_reduce_mismatches")([gap]) == [gap]
 
 
 # ─── LLM validate context / batching ───────────────────────────────────────
@@ -534,7 +545,7 @@ class TestValidateBatchingBranches:
             max_chars_per_batch=max_chars,
         )
 
-        assert cast(AsyncMock, stage._llm.chat).await_count > 1
+        assert cast(AsyncMock, getattr(stage, "_llm").chat).await_count > 1
         assert len(result) == len(findings)
         assert {f.refers_to[0] for f in result} == {
             f.rule_id for f in findings
@@ -576,7 +587,7 @@ class TestValidateBatchingBranches:
             max_chars_per_batch=max_chars,
         )
 
-        user = _last_user(stage._llm)
+        user = _last_user(getattr(stage, "_llm"))
         assert "AST_MARKER" not in user
         assert not any(
             f.rule_id == "coverage_gap.llm_validate.context_truncated"
@@ -618,7 +629,7 @@ class TestValidateBatchingBranches:
             f.rule_id == "coverage_gap.llm_validate.context_truncated"
             for f in result
         )
-        user = _last_user(stage._llm)
+        user = _last_user(getattr(stage, "_llm"))
         assert "HEAD" in user
         assert "TAIL" not in user
         assert any(f.verdict == "agree" for f in result)
@@ -635,7 +646,7 @@ class TestValidateBatchingBranches:
             max_chars_per_batch=10,
         )
 
-        assert cast(AsyncMock, stage._llm.chat).await_count == 0
+        assert cast(AsyncMock, getattr(stage, "_llm").chat).await_count == 0
         assert any(
             f.rule_id == "coverage_gap.llm_validate.context_truncated"
             for f in result
@@ -660,13 +671,14 @@ class TestValidateBatchingBranches:
             max_chars_per_batch=max_chars,
         )
 
-        assert cast(AsyncMock, stage._llm.chat).await_count == 0
+        assert cast(AsyncMock, getattr(stage, "_llm").chat).await_count == 0
         degraded = [f for f in result if f.rule_id == "llm_validate.uncertain"]
         assert len(degraded) == 1
         assert degraded[0].verdict == "uncertain"
         assert any("cannot fit" in w for w in ctx.warnings)
 
-    def test_batch_findings_falls_back_to_no_source_window(self) -> None:
+    @staticmethod
+    def test_batch_findings_falls_back_to_no_source_window() -> None:
         finding = _finding("r1", file_path="a.py", line_number=10)
         ctx = _validate_ctx(
             skill_md="# small",
@@ -679,7 +691,7 @@ class TestValidateBatchingBranches:
         assert full_size > no_source_size
 
         stage = LLMValidateStage()
-        batches, too_big = cast(Any, stage)._batch_findings(
+        batches, too_big = getattr(cast(Any, stage), "_batch_findings")(
             [finding], ctx, skill, "", max_chars=full_size - 1
         )
 

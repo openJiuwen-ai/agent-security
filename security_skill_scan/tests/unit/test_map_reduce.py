@@ -1,4 +1,3 @@
-# pylint: disable=all
 """Tests for stages/helpers/map_reduce.py — map-reduce helpers.
 
 Covers:

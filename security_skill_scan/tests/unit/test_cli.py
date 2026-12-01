@@ -1,4 +1,3 @@
-# pylint: disable=all
 """Unit tests for security_skill_scan.cli.
 
 Coverage:
@@ -150,15 +149,17 @@ def patched_scan(monkeypatch: pytest.MonkeyPatch):
 
 
 class TestBuildParser:
-    def test_subcommands_are_exposed(self):
+    @staticmethod
+    def test_subcommands_are_exposed():
         parser = _build_parser()
         actions = [
-            a for a in parser._actions if isinstance(a, argparse._SubParsersAction)
+            a for a in getattr(parser, "_actions") if isinstance(a, getattr(argparse, "_SubParsersAction"))
         ]
         assert actions, "parser has no subcommands"
         assert set(actions[0].choices) == {"skill", "package"}
 
-    def test_help_lists_both_subcommands(self, capsys: pytest.CaptureFixture[str]):
+    @staticmethod
+    def test_help_lists_both_subcommands(capsys: pytest.CaptureFixture[str]):
         with pytest.raises(_PYTEST_EXIT) as exc:
             _build_parser().parse_args(["--help"])
         assert exc.value.code == 0
@@ -167,7 +168,8 @@ class TestBuildParser:
         assert "package" in out
         assert "{skill,package}" in out
 
-    def test_skill_subcommand_minimal(self):
+    @staticmethod
+    def test_skill_subcommand_minimal():
         ns = _build_parser().parse_args(["skill", "/some/skill"])
         assert ns.target_kind == "skill"
         assert ns.skill_dir == Path("/some/skill")
@@ -176,7 +178,8 @@ class TestBuildParser:
         assert ns.json_output is False
         assert ns.fail_on is None
 
-    def test_package_subcommand_minimal(self):
+    @staticmethod
+    def test_package_subcommand_minimal():
         ns = _build_parser().parse_args(["package", "/some/pkg"])
         assert ns.target_kind == "package"
         assert ns.skill_dir == Path("/some/pkg")
@@ -185,8 +188,9 @@ class TestBuildParser:
         assert ns.json_output is False
         assert ns.fail_on is None
 
+    @staticmethod
     @pytest.mark.parametrize("sub", ["skill", "package"])
-    def test_all_flags(self, sub: str, tmp_path: Path):
+    def test_all_flags(sub: str, tmp_path: Path):
         flow = tmp_path / "flow.yaml"
         ns = _build_parser().parse_args(
             [
@@ -207,21 +211,25 @@ class TestBuildParser:
         assert ns.json_output is True
         assert ns.fail_on == "medium"
 
+    @staticmethod
     @pytest.mark.parametrize("sub", ["skill", "package"])
-    def test_fail_on_choices(self, sub: str):
+    def test_fail_on_choices(sub: str):
         with pytest.raises(_PYTEST_EXIT):
             _build_parser().parse_args([sub, "/s", "--fail-on", "bogus"])
 
+    @staticmethod
     @pytest.mark.parametrize("sub", ["skill", "package"])
-    def test_missing_positional_exits(self, sub: str):
+    def test_missing_positional_exits(sub: str):
         with pytest.raises(_PYTEST_EXIT):
             _build_parser().parse_args([sub])
 
-    def test_unknown_subcommand_exits(self):
+    @staticmethod
+    def test_unknown_subcommand_exits():
         with pytest.raises(_PYTEST_EXIT):
             _build_parser().parse_args(["manifest", "/s"])
 
-    def test_version_flag_exits(self, capsys: pytest.CaptureFixture[str]):
+    @staticmethod
+    def test_version_flag_exits(capsys: pytest.CaptureFixture[str]):
         with pytest.raises(_PYTEST_EXIT) as exc:
             _build_parser().parse_args(["--version"])
         assert exc.value.code == 0
@@ -229,7 +237,8 @@ class TestBuildParser:
         assert "security-skill-scan" in captured.out
         assert "0.1.0" in captured.out
 
-    def test_no_subcommand_exits(self):
+    @staticmethod
+    def test_no_subcommand_exits():
         with pytest.raises(_PYTEST_EXIT):
             _build_parser().parse_args([])
 
@@ -238,7 +247,8 @@ class TestBuildParser:
 
 
 class TestFormatFinding:
-    def test_minimal_finding(self):
+    @staticmethod
+    def test_minimal_finding():
         f = _finding()
         text = _format_finding(f)
         assert text.startswith("  [high    ] regex.cmd_injection (unknown)")
@@ -247,30 +257,35 @@ class TestFormatFinding:
         # No risk_point/evidence → single line
         assert text.count("\n") == 0
 
-    def test_with_file_path_and_line(self):
+    @staticmethod
+    def test_with_file_path_and_line():
         f = _finding(file_path="src/main.py", line_number=42)
         text = _format_finding(f)
         assert "(src/main.py:42)" in text
 
-    def test_file_path_without_line_number(self):
+    @staticmethod
+    def test_file_path_without_line_number():
         f = _finding(file_path="src/main.py", line_number=None)
         text = _format_finding(f)
         assert "(src/main.py)" in text
         # No stray colon after file path when line is absent
         assert "(src/main.py:)" not in text
 
-    def test_risk_point_adds_second_line(self):
+    @staticmethod
+    def test_risk_point_adds_second_line():
         f = _finding(risk_point="Executes shell with user input")
         text = _format_finding(f)
         assert "      Executes shell with user input" in text
 
-    def test_evidence_below_cap(self):
+    @staticmethod
+    def test_evidence_below_cap():
         f = _finding(evidence="os.system(user_input)")
         text = _format_finding(f)
         assert "evidence: os.system(user_input)" in text
         assert "..." not in text
 
-    def test_evidence_truncated_at_240(self):
+    @staticmethod
+    def test_evidence_truncated_at_240():
         long = "x" * 500
         f = _finding(evidence=long)
         text = _format_finding(f)
@@ -278,7 +293,8 @@ class TestFormatFinding:
         assert "evidence: " + "x" * 237 + "..." in text
         assert "x" * 238 not in text
 
-    def test_stage_label(self):
+    @staticmethod
+    def test_stage_label():
         f = _finding(stage="regex_code")
         text = _format_finding(f)
         assert "(regex_code)" in text
@@ -288,7 +304,8 @@ class TestFormatFinding:
 
 
 class TestFormatText:
-    def test_header_only_when_no_findings(self, safe_result: ScanResult):
+    @staticmethod
+    def test_header_only_when_no_findings(safe_result: ScanResult):
         text = _format_text(safe_result)
         assert "skill_dir        : /tmp/example" in text
         assert "overall_risk     : none" in text
@@ -296,7 +313,8 @@ class TestFormatText:
         # No "Findings:" block when risks is empty
         assert "Findings:" not in text
 
-    def test_severity_counts_sorted_most_severe_first(self):
+    @staticmethod
+    def test_severity_counts_sorted_most_severe_first():
         risks = [
             _finding(severity="low"),
             _finding(severity="critical"),
@@ -311,26 +329,30 @@ class TestFormatText:
         low_idx = text.find("\n  low      ")
         assert crit_idx < high_idx < med_idx < low_idx
 
-    def test_findings_block_present_when_risks_exist(self):
+    @staticmethod
+    def test_findings_block_present_when_risks_exist():
         f = _finding(file_path="x.py", line_number=1)
         text = _format_text(_result(risks=[f]))
         assert "Findings:" in text
         assert "[high    ]" in text
 
-    def test_truncates_after_25_findings(self):
+    @staticmethod
+    def test_truncates_after_25_findings():
         risks = [_finding(rule_id=f"r.{i}") for i in range(40)]
         text = _format_text(_result(risks=risks))
         assert "and 15 more" in text
         assert "use --json" in text
 
-    def test_stage_backends_section(self):
+    @staticmethod
+    def test_stage_backends_section():
         result = _result(stage_backends={"semgrep": "opengrep", "llm_validate": "glm"})
         text = _format_text(result)
         assert "stage_backends   :" in text
         assert "semgrep            : opengrep" in text
         assert "llm_validate       : glm" in text
 
-    def test_stage_durations_section(self):
+    @staticmethod
+    def test_stage_durations_section():
         result = _result(stage_durations={"regex_code": 0.123, "summary": 0.5})
         text = _format_text(result)
         assert "stage_durations  :" in text
@@ -342,10 +364,12 @@ class TestFormatText:
 
 
 class TestExitCode:
-    def test_no_threshold_is_always_zero(self):
+    @staticmethod
+    def test_no_threshold_is_always_zero():
         for sev in ("critical", "high", "medium", "low", "none"):
             assert _exit_code(_result(overall_risk_level=sev), None) == 0
 
+    @staticmethod
     @pytest.mark.parametrize(
         ("observed", "expected"),
         [
@@ -356,14 +380,16 @@ class TestExitCode:
             ("none", 0),
         ],
     )
-    def test_fail_on_high(self, observed: str, expected: int):
+    def test_fail_on_high(observed: str, expected: int):
         assert _exit_code(_result(overall_risk_level=observed), "high") == expected
 
-    def test_none_never_triggers_regardless_of_threshold(self):
+    @staticmethod
+    def test_none_never_triggers_regardless_of_threshold():
         for threshold in ("critical", "high", "medium", "low"):
             assert _exit_code(_result(overall_risk_level="none"), threshold) == 0
 
-    def test_threshold_at_or_above_fails(self):
+    @staticmethod
+    def test_threshold_at_or_above_fails():
         # Fail-on LOW: anything at-or-above low (i.e. low/medium/high/critical) fails.
         for sev in ("low", "medium", "high", "critical"):
             assert _exit_code(_result(overall_risk_level=sev), "low") == 1
@@ -373,7 +399,8 @@ class TestExitCode:
 
 
 class TestToJsonable:
-    def test_finding_round_trips_to_dict(self):
+    @staticmethod
+    def test_finding_round_trips_to_dict():
         f = _finding(file_path="a.py", line_number=3, risk_point="r")
         out = _to_jsonable(f)
         assert isinstance(out, dict)
@@ -383,21 +410,25 @@ class TestToJsonable:
         assert out["risk_point"] == "r"
         assert out["refers_to"] == []
 
-    def test_path_becomes_string(self):
+    @staticmethod
+    def test_path_becomes_string():
         assert _to_jsonable(Path("/tmp/x")) == "/tmp/x"
 
-    def test_list_of_findings(self):
+    @staticmethod
+    def test_list_of_findings():
         out = _to_jsonable([_finding(), _finding(rule_id="x.y")])
         assert isinstance(out, list)
         assert len(out) == 2
         assert out[0]["rule_id"] == "regex.cmd_injection"
         assert out[1]["rule_id"] == "x.y"
 
-    def test_tuple_becomes_list(self):
+    @staticmethod
+    def test_tuple_becomes_list():
         out = _to_jsonable(("a", "b", "c"))
         assert out == ["a", "b", "c"]
 
-    def test_dict_recursively_unwrapped(self):
+    @staticmethod
+    def test_dict_recursively_unwrapped():
         out = _to_jsonable({"p": Path("/x"), "n": 1, "f": _finding()})
         assert out == {
             "p": "/x",
@@ -408,7 +439,8 @@ class TestToJsonable:
             },
         }
 
-    def test_dataclass_class_object_is_not_unwrapped(self):
+    @staticmethod
+    def test_dataclass_class_object_is_not_unwrapped():
         """Guard test: `is_dataclass` returns True for classes too, but
         ``asdict()`` only accepts instances. Without the
         ``not isinstance(obj, type)`` filter this would raise TypeError.
@@ -417,11 +449,13 @@ class TestToJsonable:
         result = _to_jsonable(Finding)
         assert result is Finding
 
-    def test_primitives_unchanged(self):
+    @staticmethod
+    def test_primitives_unchanged():
         for v in ("s", 1, 1.5, True, None):
             assert _to_jsonable(v) == v
 
-    def test_full_scan_result_is_json_serialisable(self):
+    @staticmethod
+    def test_full_scan_result_is_json_serialisable():
         result = _result(
             risks=[_finding()],
             overall_risk_level="high",
@@ -449,7 +483,8 @@ class TestToJsonable:
 
 
 class TestMain:
-    def test_help_exits_zero(self, capsys: pytest.CaptureFixture[str]):
+    @staticmethod
+    def test_help_exits_zero(capsys: pytest.CaptureFixture[str]):
         with pytest.raises(_PYTEST_EXIT) as exc:
             main(["--help"])
         assert exc.value.code == 0
@@ -458,7 +493,8 @@ class TestMain:
         assert "skill" in out
         assert "package" in out
 
-    def test_happy_path_returns_zero(self, skill_dir: Path, patched_scan, capsys):
+    @staticmethod
+    def test_happy_path_returns_zero(skill_dir: Path, patched_scan, capsys):
         patched_scan.set(_result(skill_dir=str(skill_dir)))
         rc = main(["skill", str(skill_dir)])
         assert rc == 0
@@ -471,8 +507,9 @@ class TestMain:
         assert call.args[0] == skill_dir
         assert call.kwargs == {"user_flow": None, "scan_id": None}
 
+    @staticmethod
     def test_package_subcommand_calls_scan_package(
-        self, skill_dir: Path, patched_scan, capsys
+        skill_dir: Path, patched_scan, capsys
     ):
         """The ``package`` subcommand dispatches to ``scan_package`` only."""
         patched_scan.set(_result(skill_dir=str(skill_dir), target_kind="package"))
@@ -484,7 +521,8 @@ class TestMain:
         assert call.args[0] == skill_dir
         assert call.kwargs == {"user_flow": None, "scan_id": None}
 
-    def test_json_output_is_valid_json(self, skill_dir: Path, patched_scan, capsys):
+    @staticmethod
+    def test_json_output_is_valid_json(skill_dir: Path, patched_scan, capsys):
         patched_scan.set(_result(skill_dir=str(skill_dir), risks=[_finding()]))
         rc = main(["skill", str(skill_dir), "--json"])
         assert rc == 0
@@ -493,7 +531,8 @@ class TestMain:
         assert parsed["skill_dir"] == str(skill_dir)
         assert isinstance(parsed["risks"], list)
 
-    def test_fail_on_triggers_exit_one(self, skill_dir: Path, patched_scan):
+    @staticmethod
+    def test_fail_on_triggers_exit_one(skill_dir: Path, patched_scan):
         result = _result(
             skill_dir=str(skill_dir),
             risks=[_finding(severity="critical")],
@@ -503,12 +542,14 @@ class TestMain:
         rc = main(["skill", str(skill_dir), "--fail-on", "high"])
         assert rc == 1
 
-    def test_fail_on_safe_is_exit_zero(self, skill_dir: Path, patched_scan):
+    @staticmethod
+    def test_fail_on_safe_is_exit_zero(skill_dir: Path, patched_scan):
         patched_scan.set(_result(skill_dir=str(skill_dir), overall_risk_level="low"))
         rc = main(["skill", str(skill_dir), "--fail-on", "high"])
         assert rc == 0
 
-    def test_fail_on_none_never_fails(self, skill_dir: Path, patched_scan):
+    @staticmethod
+    def test_fail_on_none_never_fails(skill_dir: Path, patched_scan):
         result = _result(
             skill_dir=str(skill_dir),
             risks=[_finding(severity="critical")],
@@ -518,7 +559,8 @@ class TestMain:
         # No --fail-on → even critical is exit 0
         assert main(["skill", str(skill_dir)]) == 0
 
-    def test_propagates_user_flow_and_scan_id(self, skill_dir: Path, patched_scan, tmp_path: Path):
+    @staticmethod
+    def test_propagates_user_flow_and_scan_id(skill_dir: Path, patched_scan, tmp_path: Path):
         flow = tmp_path / "flow.yaml"
         flow.write_text("stages: []\n")
         patched_scan.set(_result(skill_dir=str(skill_dir)))
@@ -527,8 +569,9 @@ class TestMain:
         assert call.kwargs["user_flow"] == flow
         assert call.kwargs["scan_id"] == "scan-42"
 
+    @staticmethod
     def test_exception_returns_exit_two(
-        self, skill_dir: Path, patched_scan, capsys: pytest.CaptureFixture[str]
+        skill_dir: Path, patched_scan, capsys: pytest.CaptureFixture[str]
     ):
         patched_scan.skill.side_effect = RuntimeError("boom")
         rc = main(["skill", str(skill_dir)])
@@ -536,13 +579,15 @@ class TestMain:
         captured = capsys.readouterr()
         assert "error: RuntimeError: boom" in captured.err
 
-    def test_keyboard_interrupt_returns_130(self, skill_dir: Path, patched_scan):
+    @staticmethod
+    def test_keyboard_interrupt_returns_130(skill_dir: Path, patched_scan):
         patched_scan.skill.side_effect = KeyboardInterrupt()
         rc = main(["skill", str(skill_dir)])
         assert rc == 130
 
+    @staticmethod
     def test_non_directory_path_in_mocked_mode(
-        self, tmp_path: Path, patched_scan, capsys: pytest.CaptureFixture[str]
+        tmp_path: Path, patched_scan, capsys: pytest.CaptureFixture[str]
     ):
         # Path exists but is a FILE, not a directory → the real orchestrator
         # raises NotADirectoryError.  With the scanners mocked the call
@@ -553,7 +598,8 @@ class TestMain:
         rc = main(["package", str(not_a_dir)])
         assert rc == 0
 
-    def test_no_args_exits_nonzero(self, capsys: pytest.CaptureFixture[str]):
+    @staticmethod
+    def test_no_args_exits_nonzero(capsys: pytest.CaptureFixture[str]):
         # argparse prints usage to stderr and calls sys.exit(2)
         with pytest.raises(_PYTEST_EXIT) as exc:
             main([])
@@ -566,8 +612,9 @@ class TestMain:
 class TestSubcommandPaths:
     """The subcommand states the kind; each one runs its own flow."""
 
+    @staticmethod
     def test_skill_subcommand_is_reported_as_a_skill(
-        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ):
         target = tmp_path / "my-skill"
         target.mkdir()
@@ -580,8 +627,9 @@ class TestSubcommandPaths:
         assert "target kind      : skill" in out
         assert "flow_used        : default_flow" in out
 
+    @staticmethod
     def test_package_subcommand_is_reported_as_a_package(
-        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ):
         target = tmp_path / "my-package"
         (target / "src").mkdir(parents=True)
@@ -595,8 +643,9 @@ class TestSubcommandPaths:
         assert "target kind      : package" in out
         assert "flow_used        : package_flow" in out
 
+    @staticmethod
     def test_package_json_output_carries_the_target_kind(
-        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ):
         target = tmp_path / "my-package"
         target.mkdir()
@@ -611,8 +660,9 @@ class TestSubcommandPaths:
         assert parsed["target_kind"] == "package"
         assert parsed["flow_used"] == "package_flow"
 
+    @staticmethod
     def test_skill_json_output_carries_the_target_kind(
-        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ):
         target = tmp_path / "my-skill"
         target.mkdir()
@@ -631,15 +681,18 @@ class TestSubcommandPaths:
 
 
 class TestModuleSurface:
-    def test_main_is_exported(self):
+    @staticmethod
+    def test_main_is_exported():
         assert callable(cli_mod.main)
 
-    def test_scanner_import_aliases(self):
+    @staticmethod
+    def test_scanner_import_aliases():
         # The module binds both scanners at import time so the cli can be
         # patched in tests. Verify the bindings are intact.
         assert cli_mod.scan_skill is scan_skill
         assert cli_mod.scan_package is scan_package
 
+    @staticmethod
     @pytest.mark.parametrize(
         "argv",
         [
@@ -647,7 +700,7 @@ class TestModuleSurface:
             ["--version"],
         ],
     )
-    def test_help_and_version_exit_via_systemexit(self, argv: Sequence[str]):
+    def test_help_and_version_exit_via_systemexit(argv: Sequence[str]):
         with pytest.raises(_PYTEST_EXIT) as exc:
             main(tuple(argv))
         assert exc.value.code == 0

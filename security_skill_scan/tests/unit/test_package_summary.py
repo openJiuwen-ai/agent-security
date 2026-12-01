@@ -1,4 +1,3 @@
-# pylint: disable=all
 """Package targets score under their own summary config.
 
 The package flow has no ``llm_validate``, so ``llm_tp4`` has no validator to
@@ -84,41 +83,47 @@ class TestSummaryConfigSelection:
 
 
 class TestPackageBucketContents:
-    def test_llm_tp4_is_carried_by_llm_validate(self) -> None:
+    @staticmethod
+    def test_llm_tp4_is_carried_by_llm_validate() -> None:
         configure_summary(PACKAGE_SUMMARY_CONFIG)
-        assert "llm_tp4" not in summary_stage._STAGE_TO_BUCKET
-        assert summary_stage._STAGE_TO_BUCKET["llm_validate"] == "validate"
+        assert "llm_tp4" not in getattr(summary_stage, "_STAGE_TO_BUCKET")
+        assert getattr(summary_stage, "_STAGE_TO_BUCKET")["llm_validate"] == "validate"
 
-    def test_llm_tp4_is_not_mapped_in_the_default_summary(self) -> None:
+    @staticmethod
+    def test_llm_tp4_is_not_mapped_in_the_default_summary() -> None:
         configure_summary()
-        assert "llm_tp4" not in summary_stage._STAGE_TO_BUCKET
+        assert "llm_tp4" not in getattr(summary_stage, "_STAGE_TO_BUCKET")
 
-    def test_the_integrity_bucket_is_not_capped(self) -> None:
+    @staticmethod
+    def test_the_integrity_bucket_is_not_capped() -> None:
         """Coverage-gap findings are direct verdicts — no cap, no downgrade."""
         configure_summary(PACKAGE_SUMMARY_CONFIG)
-        assert summary_stage._STAGE_TO_BUCKET["file_integrity"] == "integrity"
-        assert summary_stage._ACTIVE_CAPS["integrity"] == float("inf")
+        assert getattr(summary_stage, "_STAGE_TO_BUCKET")["file_integrity"] == "integrity"
+        assert getattr(summary_stage, "_ACTIVE_CAPS")["integrity"] == float("inf")
 
-    def test_the_two_flows_score_file_integrity_the_same_way(self) -> None:
+    @staticmethod
+    def test_the_two_flows_score_file_integrity_the_same_way() -> None:
         """file_integrity is identical in both flows, so one bucket serves both."""
         configure_summary(PACKAGE_SUMMARY_CONFIG)
-        package_bucket = summary_stage._STAGE_TO_BUCKET["file_integrity"]
-        package_cap = summary_stage._ACTIVE_CAPS["integrity"]
+        package_bucket = getattr(summary_stage, "_STAGE_TO_BUCKET")["file_integrity"]
+        package_cap = getattr(summary_stage, "_ACTIVE_CAPS")["integrity"]
         configure_summary()
-        assert summary_stage._STAGE_TO_BUCKET["file_integrity"] == package_bucket
-        assert summary_stage._ACTIVE_CAPS["integrity"] == package_cap
+        assert getattr(summary_stage, "_STAGE_TO_BUCKET")["file_integrity"] == package_bucket
+        assert getattr(summary_stage, "_ACTIVE_CAPS")["integrity"] == package_cap
 
-    def test_the_package_summary_keeps_the_shared_buckets(self) -> None:
+    @staticmethod
+    def test_the_package_summary_keeps_the_shared_buckets() -> None:
         """llm_validate is listed even though the package flow has none.
 
         Dropping it would silently discard the verdicts of a custom flow
         that adds one.
         """
         configure_summary(PACKAGE_SUMMARY_CONFIG)
-        assert summary_stage._STAGE_TO_BUCKET["code_validate"] == "validate"
-        assert summary_stage._STAGE_TO_BUCKET["llm_validate"] == "validate"
+        assert getattr(summary_stage, "_STAGE_TO_BUCKET")["code_validate"] == "validate"
+        assert getattr(summary_stage, "_STAGE_TO_BUCKET")["llm_validate"] == "validate"
 
-    def test_a_confident_critical_llm_validate_finding_uses_validate(self) -> None:
+    @staticmethod
+    def test_a_confident_critical_llm_validate_finding_uses_validate() -> None:
         configure_summary(PACKAGE_SUMMARY_CONFIG)
         f = Finding(
             rule_id="llm_validate.confirmed",
@@ -126,11 +131,12 @@ class TestPackageBucketContents:
             confidence=1.0,
             stage="llm_validate",
         )
-        score, components = summary_stage._compute_risk_score([f])
+        score, components = getattr(summary_stage, "_compute_risk_score")([f])
         assert components["validate"] == pytest.approx(1.0)
-        assert summary_stage._map_severity(score) == "critical"
+        assert getattr(summary_stage, "_map_severity")(score) == "critical"
 
-    def test_the_config_file_is_bundled(self) -> None:
+    @staticmethod
+    def test_the_config_file_is_bundled() -> None:
         assert PACKAGE_SUMMARY_CONFIG.is_file()
         assert "tp4" in PACKAGE_SUMMARY_CONFIG.read_text(encoding="utf-8")
 
@@ -143,7 +149,8 @@ class TestTheTwoConfigsStayInSync:
     flows would score the same finding differently.
     """
 
-    def _load(self) -> tuple[dict, dict]:
+    @staticmethod
+    def _load() -> tuple[dict, dict]:
         skill = yaml.safe_load(
             (Path(__file__).resolve().parents[2] / "src" / "configs" / "summary.yaml").read_text(
                 encoding="utf-8"

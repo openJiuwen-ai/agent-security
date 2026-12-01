@@ -1,4 +1,3 @@
-# pylint: disable=all
 """Regression tests for 8 known bugs found in debug runs.
 
 Numbered by audit doc:
@@ -78,7 +77,8 @@ class TestBugAstAttributeFieldName:
     dropped silently per spec.
     """
 
-    def test_self_attr_assign_does_not_crash(self):
+    @staticmethod
+    def test_self_attr_assign_does_not_crash():
         src = (
             "class C:\n"
             "    def m(self):\n"
@@ -89,7 +89,8 @@ class TestBugAstAttributeFieldName:
         assert "self.x" in flow
         assert len(flow["self.x"]["assigned"]) >= 1
 
-    def test_self_attr_assign_via_extract_file_ast(self):
+    @staticmethod
+    def test_self_attr_assign_via_extract_file_ast():
         """End-to-end through the public entry point."""
         src = (
             "class C:\n"
@@ -101,7 +102,8 @@ class TestBugAstAttributeFieldName:
         assert result is not None
         assert "self.x" in result["var_flow"]
 
-    def test_self_attr_assign_recovery(self):
+    @staticmethod
+    def test_self_attr_assign_recovery():
         """Bug 4 — exception scope. If one attr-target crash happens, the
         remaining nodes in the file must still be processed.
         """
@@ -117,7 +119,8 @@ class TestBugAstAttributeFieldName:
         assert "good" in flow
         assert "self.x" in flow
 
-    def test_self_attr_read_does_not_silently_drop(self):
+    @staticmethod
+    def test_self_attr_read_does_not_silently_drop():
         """Bug 1/2 also affects the Attribute-use branch (Load context).
         Pre-fix, ``self.x`` reads were swallowed by an ``except Exception``
         so no ``used_at`` was ever recorded.
@@ -145,7 +148,8 @@ class TestBugAssignmentTargetCoverage:
     AnnAssign-target-Attribute.
     """
 
-    def test_augassign_attr_target(self):
+    @staticmethod
+    def test_augassign_attr_target():
         src = (
             "class C:\n"
             "    def m(self):\n"
@@ -158,7 +162,8 @@ class TestBugAssignmentTargetCoverage:
         # The += line must produce a second assignment entry.
         assert len(flow["self.acc"]["assigned"]) >= 2
 
-    def test_annassign_attr_target(self):
+    @staticmethod
+    def test_annassign_attr_target():
         src = (
             "class C:\n"
             "    def m(self):\n"
@@ -168,20 +173,23 @@ class TestBugAssignmentTargetCoverage:
         flow = _var_flow(ast.parse(src))
         assert "self.typed" in flow
 
-    def test_subscript_target(self):
+    @staticmethod
+    def test_subscript_target():
         # Subscript targets are deliberately skipped — no name derived.
         # What we care about is the absence of a crash.
         src = 'mydict = {}\nmydict["key"] = 5\nprint(mydict)\n'
         flow = _var_flow(ast.parse(src))
         assert "mydict" in flow
 
-    def test_starred_target(self):
+    @staticmethod
+    def test_starred_target():
         src = "first_part, *rest_part = [1, 2, 3]\nprint(rest_part)\n"
         flow = _var_flow(ast.parse(src))
         assert "rest_part" in flow
         assert "first_part" in flow
 
-    def test_tuple_target(self):
+    @staticmethod
+    def test_tuple_target():
         # Use multi-char names so the ``len(name) > 1`` filter keeps them.
         src = "alpha_v, beta_v = 1, 2\nprint(beta_v)\n"
         flow = _var_flow(ast.parse(src))
@@ -200,12 +208,13 @@ class TestBugTreeSitterParserExceptions:
     the rest of the pipeline falls back to regex.
     """
 
+    @staticmethod
     @pytest.mark.parametrize(
         "exc",
         [TypeError("bad Language()"), ValueError("bad arg"),
          RuntimeError("pycapsule"), OSError("dlopen fail")],
     )
-    def test_non_import_error_during_init_returns_none(self, exc):
+    def test_non_import_error_during_init_returns_none(exc):
         """If the underlying ``Language(...)`` or ``Parser(...)`` raises any
         non-ImportError, ``_get_tree_sitter_parser`` should swallow it and
         return None (fallback path).
@@ -230,7 +239,8 @@ class TestBugTreeSitterParseFailure:
     helper must return ``[]`` and let the regex path take over.
     """
 
-    def test_parse_exception_returns_empty(self):
+    @staticmethod
+    def test_parse_exception_returns_empty():
         with patch(
             "security_skill_scan.readers._ast_extract._get_tree_sitter_parser",
             return_value=object(),  # any non-None sentinel
@@ -246,7 +256,8 @@ class TestBugTreeSitterParseFailure:
 
 
 class _FakeParser:
-    def parse(self, _src: bytes):
+    @staticmethod
+    def parse(_src: bytes):
         raise RuntimeError("simulated parser failure")
 
 
@@ -302,7 +313,8 @@ class TestBugPyprojectPins:
     install -e .``.
     """
 
-    def test_tree_sitter_pins_are_in_one_family(self):
+    @staticmethod
+    def test_tree_sitter_pins_are_in_one_family():
         pyproject = _REPO_ROOT / "pyproject.toml"
         assert pyproject.exists()
         text = pyproject.read_text()

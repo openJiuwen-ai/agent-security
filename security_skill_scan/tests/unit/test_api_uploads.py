@@ -1,4 +1,3 @@
-# pylint: disable=all
 """Unit tests for upload validation and extraction."""
 
 from __future__ import annotations
@@ -119,8 +118,9 @@ def _patch_eocd(data: bytes, *, count: int, insert_locator: bytes | None = None)
 
 
 class TestMemberCountPrecheck:
+    @staticmethod
     def test_spoofed_zero_count_cannot_hide_directory_entries(
-        self, tmp_path: Path
+        tmp_path: Path
     ) -> None:
         path = tmp_path / "spoofed.zip"
         path.write_bytes(
@@ -129,7 +129,8 @@ class TestMemberCountPrecheck:
 
         assert _declared_member_count(path) == 5
 
-    def test_forged_zip64_locator_offset_is_not_trusted(self, tmp_path: Path) -> None:
+    @staticmethod
+    def test_forged_zip64_locator_offset_is_not_trusted(tmp_path: Path) -> None:
         path = tmp_path / "forged.zip"
         locator = struct.pack("<4sIQI", b"PK\x06\x07", 0, 2**64 - 1, 1)
         path.write_bytes(
@@ -142,7 +143,8 @@ class TestMemberCountPrecheck:
 
         assert _declared_member_count(path) is None
 
-    def test_locator_only_counts_next_to_the_eocd(self, tmp_path: Path) -> None:
+    @staticmethod
+    def test_locator_only_counts_next_to_the_eocd(tmp_path: Path) -> None:
         path = tmp_path / "comment.zip"
         data = bytearray(_zip_bytes({"SKILL.md": b"# hi"}).read())
         eocd = data.rfind(b"PK\x05\x06")

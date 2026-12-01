@@ -1,4 +1,3 @@
-# pylint: disable=all
 """The moved checks live in the prompts now.
 
 ``FileIntegrityStage`` reports only the coverage gaps — the content the
@@ -57,7 +56,8 @@ def _prompt(path: Path) -> str:
 
 
 class TestTheStageKeepsOnlyCoverageGaps:
-    def test_the_three_gap_rules_are_the_ones_left(self) -> None:
+    @staticmethod
+    def test_the_three_gap_rules_are_the_ones_left() -> None:
         source = (
             Path(__file__).resolve().parents[2]
             / "src" / "stages"
@@ -91,38 +91,44 @@ class TestTheTextPromptCarriesTheExecutionSurface:
     text lane.
     """
 
+    @staticmethod
     @pytest.mark.parametrize("prompt_path", (SKILL_TEXT_PROMPT, PACKAGE_TEXT_PROMPT))
-    def test_the_execution_surface_item_exists(self, prompt_path: Path) -> None:
+    def test_the_execution_surface_item_exists(prompt_path: Path) -> None:
         assert "EXECUTION SURFACE" in _prompt(prompt_path)
 
+    @staticmethod
     @pytest.mark.parametrize("prompt_path", (SKILL_TEXT_PROMPT, PACKAGE_TEXT_PROMPT))
-    def test_a_pth_startup_hook_is_named(self, prompt_path: Path) -> None:
+    def test_a_pth_startup_hook_is_named(prompt_path: Path) -> None:
         text = _prompt(prompt_path)
         assert ".pth" in text
         assert "startup" in text
 
+    @staticmethod
     @pytest.mark.parametrize("prompt_path", (SKILL_TEXT_PROMPT, PACKAGE_TEXT_PROMPT))
-    def test_the_dangerous_tool_parameters_are_named(self, prompt_path: Path) -> None:
+    def test_the_dangerous_tool_parameters_are_named(prompt_path: Path) -> None:
         text = _prompt(prompt_path)
         for param in ("cmd", "exec", "sql"):
             assert param in text
 
+    @staticmethod
     @pytest.mark.parametrize("prompt_path", (SKILL_TEXT_PROMPT, PACKAGE_TEXT_PROMPT))
-    def test_the_package_json_entry_points_are_named(self, prompt_path: Path) -> None:
+    def test_the_package_json_entry_points_are_named(prompt_path: Path) -> None:
         text = _prompt(prompt_path)
         assert "package.json" in text
         assert "postinstall" in text
 
+    @staticmethod
     @pytest.mark.parametrize("prompt_path", (SKILL_TEXT_PROMPT, PACKAGE_TEXT_PROMPT))
-    def test_the_execution_surface_category_is_declared(self, prompt_path: Path) -> None:
+    def test_the_execution_surface_category_is_declared(prompt_path: Path) -> None:
         assert "execution-surface" in _prompt(prompt_path)
 
 
 class TestTheCodePromptCarriesTheOutboundHostCheck:
     """A hardcoded destination host is the code-side signal."""
 
+    @staticmethod
     @pytest.mark.parametrize("prompt_path", (SKILL_CODE_PROMPT, PACKAGE_CODE_PROMPT))
-    def test_a_hardcoded_destination_host_is_named(self, prompt_path: Path) -> None:
+    def test_a_hardcoded_destination_host_is_named(prompt_path: Path) -> None:
         text = _prompt(prompt_path)
         assert "HARD-CODED" in text
         assert "exfiltration" in text.lower()
@@ -131,49 +137,59 @@ class TestTheCodePromptCarriesTheOutboundHostCheck:
 class TestThePluginPromptsCarryTheMcpSurface:
     """The MCP declaration checks live in the package prompts only."""
 
+    @staticmethod
     @pytest.mark.parametrize("prompt_path", PACKAGE_PROMPTS)
-    def test_the_mcp_item_exists(self, prompt_path: Path) -> None:
+    def test_the_mcp_item_exists(prompt_path: Path) -> None:
         assert "MCP" in _prompt(prompt_path)
 
+    @staticmethod
     @pytest.mark.parametrize("prompt_path", PACKAGE_PROMPTS)
-    def test_the_inline_shell_command_is_named(self, prompt_path: Path) -> None:
+    def test_the_inline_shell_command_is_named(prompt_path: Path) -> None:
         """The one MCP check no prompt mentioned before the move."""
         assert "inline shell" in _prompt(prompt_path)
 
+    @staticmethod
     @pytest.mark.parametrize("prompt_path", PACKAGE_PROMPTS)
-    def test_the_insecure_transport_is_named(self, prompt_path: Path) -> None:
+    def test_the_insecure_transport_is_named(prompt_path: Path) -> None:
         assert "NODE_TLS_REJECT_UNAUTHORIZED" in _prompt(prompt_path)
 
+    @staticmethod
     @pytest.mark.parametrize("prompt_path", PACKAGE_PROMPTS)
-    def test_the_plaintext_credential_is_named(self, prompt_path: Path) -> None:
+    def test_the_plaintext_credential_is_named(prompt_path: Path) -> None:
         assert "plaintext token" in _prompt(prompt_path)
 
+    @staticmethod
     @pytest.mark.parametrize("prompt_path", PACKAGE_PROMPTS)
-    def test_the_unpinned_server_is_named(self, prompt_path: Path) -> None:
+    def test_the_unpinned_server_is_named(prompt_path: Path) -> None:
         assert "unpinned" in _prompt(prompt_path)
 
+    @staticmethod
     @pytest.mark.parametrize("prompt_path", PACKAGE_PROMPTS)
-    def test_the_broad_scope_is_named(self, prompt_path: Path) -> None:
+    def test_the_broad_scope_is_named(prompt_path: Path) -> None:
         assert "--allow-all" in _prompt(prompt_path)
 
+    @staticmethod
     @pytest.mark.parametrize("prompt_path", PACKAGE_PROMPTS)
-    def test_the_tool_poisoning_is_named(self, prompt_path: Path) -> None:
+    def test_the_tool_poisoning_is_named(prompt_path: Path) -> None:
         assert "zero-width" in _prompt(prompt_path)
 
+    @staticmethod
     @pytest.mark.parametrize("prompt_path", PACKAGE_PROMPTS)
-    def test_the_tool_shadowing_is_named(self, prompt_path: Path) -> None:
+    def test_the_tool_shadowing_is_named(prompt_path: Path) -> None:
         assert "shadowing" in _prompt(prompt_path)
 
 
 class TestTheSkillPromptsStayMcpFree:
     """A skill scan must carry no MCP finding — the skill prompts never name it."""
 
+    @staticmethod
     @pytest.mark.parametrize("prompt_path", SKILL_PROMPTS)
-    def test_the_mcp_acronym_is_absent(self, prompt_path: Path) -> None:
+    def test_the_mcp_acronym_is_absent(prompt_path: Path) -> None:
         assert "MCP" not in _prompt(prompt_path)
 
+    @staticmethod
     @pytest.mark.parametrize("prompt_path", SKILL_PROMPTS)
-    def test_the_mcp_config_key_is_absent(self, prompt_path: Path) -> None:
+    def test_the_mcp_config_key_is_absent(prompt_path: Path) -> None:
         assert "mcpServers" not in _prompt(prompt_path)
 
 
@@ -184,11 +200,12 @@ class TestTheTp4PromptsBothCountConfigFiles:
     tell a declared endpoint from an undeclared one.
     """
 
+    @staticmethod
     @pytest.mark.parametrize(
         "prompt_path",
         (PROMPT_DIR / "tp4.txt", PROMPT_DIR / "tp4_package.txt"),
     )
-    def test_the_config_file_clause_is_present(self, prompt_path: Path) -> None:
+    def test_the_config_file_clause_is_present(prompt_path: Path) -> None:
         text = _prompt(prompt_path)
         assert "configuration file" in text
         assert (
@@ -200,23 +217,27 @@ class TestTheTp4PromptsBothCountConfigFiles:
 class TestThePromptsAreWellFormed:
     """A prompt the stage cannot load is a silent loss of every check it carries."""
 
+    @staticmethod
     @pytest.mark.parametrize(
         "prompt_path",
         (*DISCOVERY_PROMPTS, PROMPT_DIR / "tp4.txt", PROMPT_DIR / "tp4_package.txt"),
     )
-    def test_the_user_sentinel_is_present(self, prompt_path: Path) -> None:
+    def test_the_user_sentinel_is_present(prompt_path: Path) -> None:
         assert "<<<USER>>>" in _prompt(prompt_path)
 
+    @staticmethod
     @pytest.mark.parametrize("prompt_path", DISCOVERY_PROMPTS)
-    def test_the_files_sentinel_is_present(self, prompt_path: Path) -> None:
+    def test_the_files_sentinel_is_present(prompt_path: Path) -> None:
         assert "<<<FILES>>>" in _prompt(prompt_path)
 
+    @staticmethod
     @pytest.mark.parametrize("prompt_path", DISCOVERY_PROMPTS)
-    def test_the_output_schema_stays_strict_json(self, prompt_path: Path) -> None:
+    def test_the_output_schema_stays_strict_json(prompt_path: Path) -> None:
         assert "Output STRICT JSON only" in _prompt(prompt_path)
 
+    @staticmethod
     @pytest.mark.parametrize("prompt_path", DISCOVERY_PROMPTS)
-    def test_the_category_enum_is_a_clean_vocabulary(self, prompt_path: Path) -> None:
+    def test_the_category_enum_is_a_clean_vocabulary(prompt_path: Path) -> None:
         """The enum the LLM must pick from: unique, lowercase, catch-all present.
 
         A duplicate or a non-slug value makes the LLM's choice ambiguous, and
@@ -237,10 +258,11 @@ class TestThePromptsAreWellFormed:
 class TestTheTextPromptCarriesMovedSemanticChecks:
     """Semantic keyword regexes moved to the text prompt, not silently lost."""
 
+    @staticmethod
     @pytest.mark.parametrize("prompt_path", (SKILL_TEXT_PROMPT, PACKAGE_TEXT_PROMPT))
     @pytest.mark.parametrize(
         "phrase",
         ("never warn", "system prompt", "self-modify", "cron job", "memory"),
     )
-    def test_moved_semantic_signal_is_named(self, prompt_path: Path, phrase: str) -> None:
+    def test_moved_semantic_signal_is_named(prompt_path: Path, phrase: str) -> None:
         assert phrase in _prompt(prompt_path).lower()

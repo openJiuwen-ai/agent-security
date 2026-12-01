@@ -1,4 +1,3 @@
-# pylint: disable=all
 """Comprehensive tests for the orchestrator and DAG execution engine.
 
 Covers:
@@ -58,8 +57,8 @@ class MockSyncStage:
 
     name: ClassVar[str] = "mock_sync"
 
+    @staticmethod
     def run(
-        self,
         ctx: SkillContext | None,
         upstream: dict[str, list[Finding]],
         **params: Any,
@@ -104,8 +103,8 @@ class FailingSyncStage:
 
     name: ClassVar[str] = "failing_sync"
 
+    @staticmethod
     def run(
-        self,
         ctx: SkillContext | None,
         upstream: dict[str, list[Finding]],
         **params: Any,
@@ -257,7 +256,8 @@ def empty_ctx() -> None:
 class TestDefaultRegistry:
     """Verify the default registry factory."""
 
-    def test_creates_all_9_stages(self) -> None:
+    @staticmethod
+    def test_creates_all_9_stages() -> None:
         registry = _create_default_registry()
         for name in (
             "regex_code",
@@ -272,7 +272,8 @@ class TestDefaultRegistry:
         ):
             assert registry.has(name), f"Missing stage: {name}"
 
-    def test_each_stage_is_instantiable(self) -> None:
+    @staticmethod
+    def test_each_stage_is_instantiable() -> None:
         registry = _create_default_registry()
         for name in registry.default_stage_names:
             instance = registry.get(name)
@@ -288,12 +289,14 @@ class TestDefaultRegistry:
 class TestCollectUpstream:
     """Verify upstream finding extraction from the per-scan cache."""
 
-    def test_no_deps_returns_empty(self) -> None:
+    @staticmethod
+    def test_no_deps_returns_empty() -> None:
         entry = _entry("source")
         upstream = _collect_upstream(entry)
         assert upstream == {}
 
-    def test_single_dep_returns_findings(self) -> None:
+    @staticmethod
+    def test_single_dep_returns_findings() -> None:
         token = _stage_outputs.set({"a": [Finding(rule_id="x", severity="low", confidence=0.5)]})
         try:
             entry = _entry("b", depends_on=["a"])
@@ -304,7 +307,8 @@ class TestCollectUpstream:
         finally:
             _stage_outputs.reset(token)
 
-    def test_multiple_deps(self) -> None:
+    @staticmethod
+    def test_multiple_deps() -> None:
         token = _stage_outputs.set({
             "a": [Finding(rule_id="a1", severity="low", confidence=0.5)],
             "b": [Finding(rule_id="b1", severity="high", confidence=0.9)],
@@ -319,7 +323,8 @@ class TestCollectUpstream:
         finally:
             _stage_outputs.reset(token)
 
-    def test_missing_dep_returns_empty_list(self) -> None:
+    @staticmethod
+    def test_missing_dep_returns_empty_list() -> None:
         # Dep is not in outputs yet
         token = _stage_outputs.set({})
         try:
@@ -329,7 +334,8 @@ class TestCollectUpstream:
         finally:
             _stage_outputs.reset(token)
 
-    def test_returns_copy_not_reference(self) -> None:
+    @staticmethod
+    def test_returns_copy_not_reference() -> None:
         findings = [Finding(rule_id="f1", severity="low", confidence=0.5)]
         token = _stage_outputs.set({"src": findings})
         try:
@@ -419,7 +425,8 @@ class TestRunAsyncStage:
 class TestRunSyncStage:
     """Verify the sync stage wrapper (audit events, timing)."""
 
-    def test_returns_findings(self, emitter: AuditEmitter) -> None:
+    @staticmethod
+    def test_returns_findings(emitter: AuditEmitter) -> None:
         registry = _make_detached_registry()
         stage = registry.get("mock_sync")
         entry = _entry("mock_sync")
@@ -428,7 +435,8 @@ class TestRunSyncStage:
         assert len(findings) == 1
         assert findings[0].rule_id == "mock_sync.test"
 
-    def test_emits_stage_events(self, emitter: AuditEmitter) -> None:
+    @staticmethod
+    def test_emits_stage_events(emitter: AuditEmitter) -> None:
         registry = _make_detached_registry()
         stage = registry.get("mock_sync")
         entry = _entry("mock_sync")
@@ -440,7 +448,8 @@ class TestRunSyncStage:
         assert "stage_started" in event_types
         assert "stage_completed" in event_types
 
-    def test_records_duration(self, emitter: AuditEmitter) -> None:
+    @staticmethod
+    def test_records_duration(emitter: AuditEmitter) -> None:
         registry = _make_detached_registry()
         stage = registry.get("mock_sync")
         entry = _entry("mock_sync")
@@ -451,7 +460,8 @@ class TestRunSyncStage:
         assert "mock_sync" in durations
         assert durations["mock_sync"] > 0
 
-    def test_emits_finding_events(self, emitter: AuditEmitter) -> None:
+    @staticmethod
+    def test_emits_finding_events(emitter: AuditEmitter) -> None:
         registry = _make_detached_registry()
         stage = registry.get("mock_sync")
         entry = _entry("mock_sync")
@@ -467,7 +477,8 @@ class TestRunSyncStage:
 class TestStageWarningAudit:
     """When a stage appends to ctx.warnings, the orchestrator emits stage_warning events."""
 
-    def _make_context_with_warnings(self) -> object:
+    @staticmethod
+    def _make_context_with_warnings() -> object:
         """Return a minimal SkillContext-like object with a warnings list."""
         return SkillContext(
             skill_path=Path("/tmp/test"),
@@ -483,7 +494,8 @@ class TestStageWarningAudit:
         """Sync stage that appends a warning to ctx."""
         name = "warning_stage"
 
-        def run(self, ctx, upstream, **params):
+        @staticmethod
+        def run(ctx, upstream, **params):
             if ctx is not None and hasattr(ctx, "warnings"):
                 ctx.warnings.append("test warning message")
             return []
@@ -551,8 +563,8 @@ class TestStageWarningAudit:
         class WarnA:
             name: ClassVar[str] = "warn_a"
 
+            @staticmethod
             def run(
-                self,
                 ctx: SkillContext | None,
                 upstream: dict[str, list[Finding]],
                 **params: Any,
@@ -564,8 +576,8 @@ class TestStageWarningAudit:
         class WarnB:
             name: ClassVar[str] = "warn_b"
 
+            @staticmethod
             def run(
-                self,
                 ctx: SkillContext | None,
                 upstream: dict[str, list[Finding]],
                 **params: Any,
@@ -777,7 +789,8 @@ class TestRunLevel:
         seen: dict[str, list[str]] = {}
 
         def _make_sync(name: str, rule_id: str) -> type:
-            def run(self, ctx, upstream, **kw):  # type: ignore[no-untyped-def]
+            @staticmethod
+            def run(ctx, upstream, **kw):  # type: ignore[no-untyped-def]
                 return [
                     Finding(
                         rule_id=rule_id,
@@ -906,7 +919,8 @@ class TestRunLevel:
         class UpstreamConsumer:
             name: ClassVar[str] = "consumer"
 
-            def run(self, ctx, upstream, **params):
+            @staticmethod
+            def run(ctx, upstream, **params):
                 return [
                     Finding(
                         rule_id="consumer",
@@ -961,14 +975,16 @@ class TestBuildScanResult:
     under the sink stage name; the function reads them from there.
     """
 
-    def _dummy_ctx(self) -> object:
+    @staticmethod
+    def _dummy_ctx() -> object:
         """Return a minimal object that mimics SkillContext."""
         class DummyCtx:
             skill_path = Path("/tmp/test-skill")
             dir_hash = "abcdef1234567890"
         return DummyCtx()
 
-    def _dummy_flow(self, stages: list | None = None) -> FlowConfig:
+    @staticmethod
+    def _dummy_flow(stages: list | None = None) -> FlowConfig:
         """Return a FlowConfig with the given stages (or empty)."""
         return FlowConfig(extends=None, stages=stages or [])
 
@@ -1122,10 +1138,12 @@ class TestBuildScanResult:
 class TestStageOutputsContextVar:
     """Verify _stage_outputs ContextVar isolation."""
 
-    def test_default_is_empty_dict(self) -> None:
+    @staticmethod
+    def test_default_is_empty_dict() -> None:
         assert _stage_outputs.get() == {}
 
-    def test_set_and_reset(self) -> None:
+    @staticmethod
+    def test_set_and_reset() -> None:
         token = _stage_outputs.set({"stage_a": []})
         try:
             assert _stage_outputs.get() == {"stage_a": []}
@@ -1133,7 +1151,8 @@ class TestStageOutputsContextVar:
             _stage_outputs.reset(token)
         assert _stage_outputs.get() == {}
 
-    def test_isolation_across_tasks(self) -> None:
+    @staticmethod
+    def test_isolation_across_tasks() -> None:
         """Different asyncio Tasks should have independent stage outputs."""
 
         async def scan_a(results: list[dict]) -> None:
@@ -1177,8 +1196,9 @@ class TestStageOutputsContextVar:
 class TestScanSmoke:
     """End-to-end smoke tests of the two entry points with a real temp directory."""
 
+    @staticmethod
     @pytest.fixture
-    def clean_skill_dir(self, tmp_path: Path) -> Path:
+    def clean_skill_dir(tmp_path: Path) -> Path:
         """Create a minimal skill directory in a temp location."""
         skill = tmp_path / "my-skill"
         skill.mkdir()
@@ -1187,8 +1207,9 @@ class TestScanSmoke:
         (skill / "config.json").write_text('{"version": 1}\n')
         return skill
 
+    @staticmethod
     @pytest.fixture
-    def clean_package_dir(self, tmp_path: Path) -> Path:
+    def clean_package_dir(tmp_path: Path) -> Path:
         """Create a minimal package directory (no ``SKILL.md``)."""
         pkg = tmp_path / "my-package"
         (pkg / "src").mkdir(parents=True)
@@ -1400,29 +1421,35 @@ class TestScanSmoke:
 class TestEntrypoints:
     """Verify entrypoints.py re-exports."""
 
-    def test_scan_package_reexported(self) -> None:
+    @staticmethod
+    def test_scan_package_reexported() -> None:
         from security_skill_scan.entrypoints import scan_package as ep_scan_package
         from security_skill_scan.core.orchestrator import scan_package as core_scan_package
         assert ep_scan_package is core_scan_package
 
-    def test_scan_skill_reexported(self) -> None:
+    @staticmethod
+    def test_scan_skill_reexported() -> None:
         from security_skill_scan.entrypoints import scan_skill as ep_scan_skill
         from security_skill_scan.core.orchestrator import scan_skill as core_scan_skill
         assert ep_scan_skill is core_scan_skill
 
-    def test_finding_reexported(self) -> None:
+    @staticmethod
+    def test_finding_reexported() -> None:
         from security_skill_scan.entrypoints import Finding
         assert Finding is not None
 
-    def test_scan_result_reexported(self) -> None:
+    @staticmethod
+    def test_scan_result_reexported() -> None:
         from security_skill_scan.entrypoints import ScanResult
         assert ScanResult is not None
 
-    def test_skill_context_reexported(self) -> None:
+    @staticmethod
+    def test_skill_context_reexported() -> None:
         from security_skill_scan.entrypoints import SkillContext
         assert SkillContext is not None
 
-    def test_audit_reexports(self) -> None:
+    @staticmethod
+    def test_audit_reexports() -> None:
         from security_skill_scan.entrypoints import (
             AsyncQueueSubscriber,
             AuditEmitter,
@@ -1434,7 +1461,8 @@ class TestEntrypoints:
         assert SyncCallback is not None
         assert SSEBridge is not None
 
-    def test_all_defined(self) -> None:
+    @staticmethod
+    def test_all_defined() -> None:
         from security_skill_scan import entrypoints
         expected = {
             "AsyncQueueSubscriber",
@@ -1447,7 +1475,7 @@ class TestEntrypoints:
             "scan_package",
             "scan_skill",
         }
-        assert set(entrypoints.__all__) == expected
+        assert set(getattr(entrypoints, "__all__")) == expected
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1458,15 +1486,18 @@ class TestEntrypoints:
 class TestPackageInit:
     """Verify security_skill_scan.__init__ exports."""
 
-    def test_scan_package_importable(self) -> None:
+    @staticmethod
+    def test_scan_package_importable() -> None:
         from security_skill_scan import scan_package
         assert scan_package is not None
 
-    def test_scan_skill_importable(self) -> None:
+    @staticmethod
+    def test_scan_skill_importable() -> None:
         from security_skill_scan import scan_skill
         assert scan_skill is not None
 
-    def test_all_types_importable(self) -> None:
+    @staticmethod
+    def test_all_types_importable() -> None:
         from security_skill_scan import (
             AsyncQueueSubscriber,
             AuditEmitter,
@@ -1484,7 +1515,8 @@ class TestPackageInit:
         assert SkillContext is not None
         assert SyncCallback is not None
 
-    def test_all_defined(self) -> None:
+    @staticmethod
+    def test_all_defined() -> None:
         import security_skill_scan as pkg
         expected = {
             "AsyncQueueSubscriber",
@@ -1497,4 +1529,4 @@ class TestPackageInit:
             "scan_package",
             "scan_skill",
         }
-        assert set(pkg.__all__) == expected
+        assert set(getattr(pkg, "__all__")) == expected

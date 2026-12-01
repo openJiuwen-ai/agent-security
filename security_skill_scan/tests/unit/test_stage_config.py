@@ -1,4 +1,3 @@
-# pylint: disable=all
 """Tests for ``stages/helpers/config.py`` stage config loader."""
 from __future__ import annotations
 
@@ -34,17 +33,21 @@ def _config_path(tmp_path: Path, stage: str) -> Path:
 
 
 class TestExpandEnvVars:
-    def test_no_expansion_in_literal(self):
+    @staticmethod
+    def test_no_expansion_in_literal():
         assert _expand_env_vars("hello world") == "hello world"
 
-    def test_expand_existing_var(self, monkeypatch):
+    @staticmethod
+    def test_expand_existing_var(monkeypatch):
         monkeypatch.setenv("MY_VAR", "expanded")
         assert _expand_env_vars("${MY_VAR:-default}") == "expanded"
 
-    def test_use_default_when_var_missing(self):
+    @staticmethod
+    def test_use_default_when_var_missing():
         assert _expand_env_vars("${MISSING_VAR:-fallback}") == "fallback"
 
-    def test_recursive_dict_expansion(self, monkeypatch):
+    @staticmethod
+    def test_recursive_dict_expansion(monkeypatch):
         monkeypatch.setenv("API_KEY", "secret123")
         result = _expand_env_vars({
             "base_url": "http://localhost:8000",
@@ -53,12 +56,14 @@ class TestExpandEnvVars:
         assert result["api_key"] == "secret123"
         assert result["base_url"] == "http://localhost:8000"
 
-    def test_recursive_list_expansion(self, monkeypatch):
+    @staticmethod
+    def test_recursive_list_expansion(monkeypatch):
         monkeypatch.setenv("ITEM", "expanded-item")
         result = _expand_env_vars(["${ITEM:-fallback}", "literal"])
         assert result == ["expanded-item", "literal"]
 
-    def test_non_string_non_container_values(self):
+    @staticmethod
+    def test_non_string_non_container_values():
         assert _expand_env_vars(42) == 42
         assert _expand_env_vars(3.14) == 3.14
         assert _expand_env_vars(None) is None
@@ -73,7 +78,8 @@ class TestExpandEnvVars:
 class TestLoadStageConfig:
     """Integration tests using ``tmp_path`` as the package root."""
 
-    def test_default_config_loads(self):
+    @staticmethod
+    def test_default_config_loads():
         """Load the real ``llm`` config from ``src/configs/llm/llm_config.yaml``."""
         project_root = Path(__file__).resolve().parent.parent.parent
         config_root = project_root / "src" / "configs"
@@ -82,7 +88,8 @@ class TestLoadStageConfig:
         assert "api_key" in config
         assert "model" in config
 
-    def test_env_var_expansion(self, monkeypatch, tmp_path):
+    @staticmethod
+    def test_env_var_expansion(monkeypatch, tmp_path):
         """Env-var placeholders are replaced with env values."""
         monkeypatch.setenv("MY_VAR", "secret")
         data = {"key": "${MY_VAR:-fallback}"}
@@ -91,7 +98,8 @@ class TestLoadStageConfig:
         config = load_stage_config("test_stage", config_root=tmp_path)
         assert config["key"] == "secret"
 
-    def test_env_var_expansion_fallback(self, monkeypatch, tmp_path):
+    @staticmethod
+    def test_env_var_expansion_fallback(monkeypatch, tmp_path):
         """Missing env-var falls back to the default value."""
         monkeypatch.delenv("MISSING_VAR", raising=False)
         data = {"key": "${MISSING_VAR:-fallback}"}
@@ -100,7 +108,8 @@ class TestLoadStageConfig:
         config = load_stage_config("test_stage", config_root=tmp_path)
         assert config["key"] == "fallback"
 
-    def test_cache_prevents_reload(self, tmp_path):
+    @staticmethod
+    def test_cache_prevents_reload(tmp_path):
         """After first load, modifying the file does not change cached result."""
         data = {"key": "original"}
         path = _write_yaml(_config_path(tmp_path, "cached_stage"), data)
@@ -114,7 +123,8 @@ class TestLoadStageConfig:
         config2 = load_stage_config("cached_stage", config_root=tmp_path)
         assert config2["key"] == "original"  # still cached
 
-    def test_clear_cache_forces_reload(self, tmp_path):
+    @staticmethod
+    def test_clear_cache_forces_reload(tmp_path):
         """After clearing the cache, the next load re-reads the file."""
         data = {"key": "original"}
         path = _write_yaml(_config_path(tmp_path, "fresh_stage"), data)
@@ -129,12 +139,14 @@ class TestLoadStageConfig:
         config2 = load_stage_config("fresh_stage", config_root=tmp_path)
         assert config2["key"] == "reloaded"
 
-    def test_missing_file_returns_empty_dict(self, tmp_path):
+    @staticmethod
+    def test_missing_file_returns_empty_dict(tmp_path):
         """Requesting a nonexistent stage returns ``{}``."""
         config = load_stage_config("nonexistent_stage", config_root=tmp_path)
         assert config == {}
 
-    def test_required_keys_validation_passes(self, tmp_path):
+    @staticmethod
+    def test_required_keys_validation_passes(tmp_path):
         """Config with all required keys loads successfully."""
         data = {
             "_required": ["base_url", "model"],
@@ -148,7 +160,8 @@ class TestLoadStageConfig:
         assert config["model"] == "test-model"
         assert "_required" not in config  # stripped from result
 
-    def test_required_keys_validation_raises(self, tmp_path):
+    @staticmethod
+    def test_required_keys_validation_raises(tmp_path):
         """Config missing a required key raises ValueError."""
         data = {
             "_required": ["base_url", "model"],
@@ -160,7 +173,8 @@ class TestLoadStageConfig:
         with pytest.raises(ValueError, match="missing required keys"):
             load_stage_config("req_missing", config_root=tmp_path)
 
-    def test_clear_cache_does_not_affect_other_stages(self, tmp_path):
+    @staticmethod
+    def test_clear_cache_does_not_affect_other_stages(tmp_path):
         """Clearing cache for one test should not interfere with other stages."""
         data_a = {"key": "A"}
         data_b = {"key": "B"}
@@ -180,7 +194,8 @@ class TestLoadStageConfig:
     # Cleanup: ensure global cache doesn't leak between test classes
     # ------------------------------------------------------------------
 
+    @staticmethod
     @pytest.fixture(autouse=True)
-    def _clear_cache_before(self) -> None:
+    def _clear_cache_before() -> None:
         """Clear the module-level cache before each test."""
         clear_cache()

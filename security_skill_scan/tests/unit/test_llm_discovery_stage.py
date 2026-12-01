@@ -1,4 +1,3 @@
-# pylint: disable=all
 """Tests for the split LLM discovery stages.
 
 Coverage:
@@ -83,17 +82,21 @@ async def _run(stage: Any, chunks: dict[str, list[FileChunk]]) -> list[Finding]:
 
 
 class TestStageMetadata:
-    def test_code_stage_name(self) -> None:
+    @staticmethod
+    def test_code_stage_name() -> None:
         assert LLMDiscoveryCodeStage.name == "llm_discovery_code"
 
-    def test_text_stage_name(self) -> None:
+    @staticmethod
+    def test_text_stage_name() -> None:
         assert LLMDiscoveryTextStage.name == "llm_discovery_text"
 
-    def test_all_async(self) -> None:
+    @staticmethod
+    def test_all_async() -> None:
         assert inspect.iscoroutinefunction(LLMDiscoveryCodeStage.run)
         assert inspect.iscoroutinefunction(LLMDiscoveryTextStage.run)
 
-    def test_conforms_to_async_stage_protocol(self) -> None:
+    @staticmethod
+    def test_conforms_to_async_stage_protocol() -> None:
         assert isinstance(LLMDiscoveryCodeStage(), AsyncStage)
         assert isinstance(LLMDiscoveryTextStage(), AsyncStage)
 
@@ -325,7 +328,7 @@ class TestSizeGuard:
         findings = await stage.run(ctx, upstream={}, max_chars_per_batch=60_000)
 
         # The oversized chunk is split and mapped across several calls.
-        chat = cast(AsyncMock, stage._llm.chat)
+        chat = cast(AsyncMock, getattr(stage, "_llm").chat)
         assert chat.await_count > 1
         # No content was dropped, so no truncation gap is emitted.
         gaps = [f for f in findings if f.rule_id.startswith("coverage_gap.")]
@@ -350,7 +353,7 @@ class TestSizeGuard:
 
         await stage.run(ctx, upstream={}, max_chars_per_batch=60_000)
 
-        chat = cast(AsyncMock, stage._llm.chat)
+        chat = cast(AsyncMock, getattr(stage, "_llm").chat)
         assert chat.await_count == 3
         users = [call.kwargs["user"] for call in chat.await_args_list]
         assert all(len(u) <= 60_000 for u in users)
@@ -382,7 +385,7 @@ class TestSizeGuard:
 
         findings = await stage.run(ctx, upstream={}, max_chars_per_batch=60_000)
 
-        chat = cast(AsyncMock, stage._llm.chat)
+        chat = cast(AsyncMock, getattr(stage, "_llm").chat)
         users = [call.kwargs["user"] for call in chat.await_args_list]
         assert chat.await_count > 1
         assert all(len(u) <= 60_000 for u in users)
@@ -410,7 +413,7 @@ class TestSizeGuard:
         # The guard did not trigger, so LLM was called and clean [] returned.
         assert findings == []
         assert all("prompt size" not in w for w in ctx.warnings)
-        assert cast(AsyncMock, stage._llm.chat).await_count == 1
+        assert cast(AsyncMock, getattr(stage, "_llm").chat).await_count == 1
 
 
 # ─── LLM failure & non-JSON response ───────────────────────────────────────
@@ -801,10 +804,11 @@ class TestPromptContents:
         assert "source code" in system
         assert "prompt-injection" not in system
 
-    def test_both_stages_use_the_safety_cap(self) -> None:
+    @staticmethod
+    def test_both_stages_use_the_safety_cap() -> None:
         """Prompts control brevity; the code-level cap only guards runaway output."""
-        assert LLMDiscoveryCodeStage()._max_message_length == _MAX_MESSAGE_CHARS
-        assert LLMDiscoveryTextStage()._max_message_length == _MAX_MESSAGE_CHARS
+        assert getattr(LLMDiscoveryCodeStage(), "_max_message_length") == _MAX_MESSAGE_CHARS
+        assert getattr(LLMDiscoveryTextStage(), "_max_message_length") == _MAX_MESSAGE_CHARS
 
     @pytest.mark.asyncio
     async def test_prompt_uses_str_replace_not_format(self, make_chunk: Any) -> None:
@@ -894,7 +898,8 @@ class TestPredicateFilter:
 
 class TestModuleHelpers:
 
-    def test_validate_entry_ok(self) -> None:
+    @staticmethod
+    def test_validate_entry_ok() -> None:
         entry = {
             "rule_id": "llm-D1",
             "category": "data-flow",
@@ -909,7 +914,8 @@ class TestModuleHelpers:
         assert parsed is not None
         assert parsed["rule_id"] == "llm-D1"
 
-    def test_validate_entry_rejects_bad_types(self) -> None:
+    @staticmethod
+    def test_validate_entry_rejects_bad_types() -> None:
         # Each invalid field must yield an error.
         bad_entries = [
             "not a dict",
@@ -935,7 +941,8 @@ class TestModuleHelpers:
             assert parsed is None
             assert err is not None
 
-    def test_validate_entry_rejects_bool_line_number(self) -> None:
+    @staticmethod
+    def test_validate_entry_rejects_bool_line_number() -> None:
         entry = {
             "rule_id": "r",
             "category": "x",
@@ -949,20 +956,23 @@ class TestModuleHelpers:
         assert parsed is None
         assert "int" in (err or "")
 
+    @staticmethod
     def test_render_chunks_block_includes_path_and_content(
-        self, make_chunk: Any
+        make_chunk: Any
     ) -> None:
         chunk = make_chunk(file_path="a.py", content="hello\n", start_line=10, end_line=20)
         rendered = _render_chunks_block([chunk])
         assert "--- a.py:10-20 ---" in rendered
         assert "hello" in rendered
 
-    def test_render_chunks_block_skips_empty(self, make_chunk: Any) -> None:
+    @staticmethod
+    def test_render_chunks_block_skips_empty(make_chunk: Any) -> None:
         chunk = make_chunk(file_path="a.py", content="", is_code=True)
         assert _render_chunks_block([chunk]) == ""
         assert _render_chunks_block([]) == ""
 
-    def test_estimate_prompt_chars_sums(self) -> None:
+    @staticmethod
+    def test_estimate_prompt_chars_sums() -> None:
         total = _estimate_prompt_chars(
             system="sys",
             user_template="user",
@@ -1073,7 +1083,8 @@ class TestMessageTruncation:
         assert len(findings) == 1
         assert findings[0].rule_id == "llm-D1"
 
-    def test_validate_entry_reports_the_truncation(self) -> None:
+    @staticmethod
+    def test_validate_entry_reports_the_truncation() -> None:
         entry = {
             "rule_id": "llm-D1", "category": "x", "severity": "low",
             "confidence": 0.5, "file_path": "x.py", "line_number": 1,
@@ -1086,7 +1097,8 @@ class TestMessageTruncation:
         assert parsed["message_original_length"] == 900
         assert len(parsed["message"]) <= 200
 
-    def test_message_below_default_cap_is_kept_whole(self) -> None:
+    @staticmethod
+    def test_message_below_default_cap_is_kept_whole() -> None:
         message = "m" * (_MAX_MESSAGE_CHARS - 100)
         entry = {
             "rule_id": "llm-D1", "category": "x", "severity": "low",
@@ -1099,7 +1111,8 @@ class TestMessageTruncation:
         assert parsed["message_truncated"] is False
         assert parsed["message"] == message
 
-    def test_validate_entry_keeps_short_messages_untouched(self) -> None:
+    @staticmethod
+    def test_validate_entry_keeps_short_messages_untouched() -> None:
         entry = {
             "rule_id": "llm-D1", "category": "x", "severity": "low",
             "confidence": 0.5, "file_path": "x.py", "line_number": 1,

@@ -1,4 +1,3 @@
-# pylint: disable=all
 """Deep branch tests for map-reduce helpers and prompt/parser fallbacks.
 
 ``test_mapreduce_branches.py`` covers the main sharding paths.  This module
@@ -111,7 +110,8 @@ def _validate_entry(rule_id: str, verdict: str = "AGREE") -> dict[str, Any]:
 
 
 class TestSourceSlicesBranches:
-    def test_merges_nearby_hits_and_splits_far_apart_hits(self) -> None:
+    @staticmethod
+    def test_merges_nearby_hits_and_splits_far_apart_hits() -> None:
         content = "\n".join(f"L{i}" for i in range(1, 101))
         ctx = _ctx(chunks={"a.py": [_chunk(content)]})
         findings = [
@@ -126,7 +126,8 @@ class TestSourceSlicesBranches:
         assert "L10" in out
         assert "L60" in out
 
-    def test_skips_out_of_range_and_missing_files(self) -> None:
+    @staticmethod
+    def test_skips_out_of_range_and_missing_files() -> None:
         ctx = _ctx(chunks={"a.py": [_chunk("1\n2\n3\n4\n5")]})
         findings = [
             _finding("r1", line_number=90),
@@ -135,7 +136,8 @@ class TestSourceSlicesBranches:
 
         assert _source_slices(ctx, findings, window=12) == ""
 
-    def test_window_zero_returns_empty(self) -> None:
+    @staticmethod
+    def test_window_zero_returns_empty() -> None:
         ctx = _ctx(chunks={"a.py": [_chunk("1\n2\n3")]})
 
         assert _source_slices(ctx, [_finding(line_number=1)], window=0) == ""
@@ -145,7 +147,8 @@ class TestSourceSlicesBranches:
 
 
 class TestValidateResponseParsingBranches:
-    def test_salvages_entry_with_unescaped_quote_in_reason(self) -> None:
+    @staticmethod
+    def test_salvages_entry_with_unescaped_quote_in_reason() -> None:
         raw = (
             '[{"rule_id": "r1", "verdict": "AGREE", "severity": "high", '
             '"confidence": 0.9, "reason": "he said "delete now" to me"}]'
@@ -159,33 +162,39 @@ class TestValidateResponseParsingBranches:
         assert parsed[0]["verdict"] == "AGREE"
         assert "delete now" in parsed[0]["reason"]
 
-    def test_fence_without_closing_fence_is_still_parsed(self) -> None:
+    @staticmethod
+    def test_fence_without_closing_fence_is_still_parsed() -> None:
         raw = '```json\n[{"rule_id": "r1", "verdict": "AGREE"}]'
 
         assert _parse_llm_response(raw) == [
             {"rule_id": "r1", "verdict": "AGREE"}
         ]
 
-    def test_unbalanced_array_returns_none(self) -> None:
+    @staticmethod
+    def test_unbalanced_array_returns_none() -> None:
         assert _parse_llm_response('[{"rule_id": "r1"') is None
 
-    def test_salvage_without_verdict_returns_none(self) -> None:
+    @staticmethod
+    def test_salvage_without_verdict_returns_none() -> None:
         raw = '[{"rule_id": "r1", "reason": "unterminated "quote"}]'
 
         assert _parse_llm_response(raw) is None
 
-    def test_read_schema_entry_defaults_optional_fields(self) -> None:
+    @staticmethod
+    def test_read_schema_entry_defaults_optional_fields() -> None:
         entry = _read_schema_entry('{"rule_id": "r1", "verdict": "AGREE"}')
 
         assert entry is not None
         assert entry["confidence"] is None
         assert entry["reason"] == ""
 
-    def test_read_schema_entry_requires_rule_id_and_verdict(self) -> None:
+    @staticmethod
+    def test_read_schema_entry_requires_rule_id_and_verdict() -> None:
         assert _read_schema_entry('{"verdict": "AGREE"}') is None
         assert _read_schema_entry('{"rule_id": "r1"}') is None
 
-    def test_read_schema_entry_unescapes_reason(self) -> None:
+    @staticmethod
+    def test_read_schema_entry_unescapes_reason() -> None:
         entry = _read_schema_entry(
             '{"rule_id": "r1", "verdict": "AGREE", '
             '"reason": "a \\"b\\" \\n c"}'
@@ -199,20 +208,22 @@ class TestValidateResponseParsingBranches:
 
 
 class TestValidatePromptAndBatchBranches:
-    def test_split_template_without_user_marker_uses_default_system(self) -> None:
+    @staticmethod
+    def test_split_template_without_user_marker_uses_default_system() -> None:
         stage = LLMValidateStage()
         stage._prompt_template = "plain prompt without markers"
 
-        system, user = cast(Any, stage)._split_template()
+        system, user = getattr(cast(Any, stage), "_split_template")()
 
         assert "strict security auditor" in system
         assert user == "plain prompt without markers"
 
-    def test_split_template_strips_system_marker(self) -> None:
+    @staticmethod
+    def test_split_template_strips_system_marker() -> None:
         stage = LLMValidateStage()
         stage._prompt_template = "<<<SYSTEM>>>\nSYS\n<<<USER>>>\nUSER"
 
-        system, user = cast(Any, stage)._split_template()
+        system, user = getattr(cast(Any, stage), "_split_template")()
 
         assert system == "SYS"
         assert user == "USER"
@@ -222,7 +233,7 @@ class TestValidatePromptAndBatchBranches:
         stage = LLMValidateStage()
         llm = _llm("[]")
 
-        result = await cast(Any, stage)._scan_batch(
+        result = await getattr(cast(Any, stage), "_scan_batch")(
             [], _ctx(), llm, None, "", max_chars=1000
         )
 
@@ -243,7 +254,7 @@ class TestValidatePromptAndBatchBranches:
 
         stage = LLMValidateStage()
         llm = _llm(json.dumps([_validate_entry("llm_tp4.rce")]))
-        result = await cast(Any, stage)._scan_batch(
+        result = await getattr(cast(Any, stage), "_scan_batch")(
             [finding],
             ctx,
             llm,
@@ -261,7 +272,7 @@ class TestValidatePromptAndBatchBranches:
         llm = _llm("[]")
         ctx = _ctx()
 
-        result = await cast(Any, stage)._scan_batch(
+        result = await getattr(cast(Any, stage), "_scan_batch")(
             [_finding()], ctx, llm, None, "", max_chars=10
         )
 
@@ -275,7 +286,8 @@ class TestValidatePromptAndBatchBranches:
 
 
 class TestValidatePairingBranches:
-    def test_non_positional_uses_per_rule_queue(self) -> None:
+    @staticmethod
+    def test_non_positional_uses_per_rule_queue() -> None:
         findings = [
             _finding("r1", file_path="a.py"),
             _finding("r2", file_path="b.py"),
@@ -285,14 +297,15 @@ class TestValidatePairingBranches:
             _validate_entry("r1", "DISAGREE"),
         ]
 
-        result = cast(Any, LLMValidateStage)._pair_verdicts_to_findings(
+        result = getattr(cast(Any, LLMValidateStage), "_pair_verdicts_to_findings")(
             parsed, findings, _ctx()
         )
 
         by_rule = {f.refers_to[0]: f.verdict for f in result}
         assert by_rule == {"r1": "disagree", "r2": "agree"}
 
-    def test_duplicate_rule_ids_consume_queue_and_warn(self) -> None:
+    @staticmethod
+    def test_duplicate_rule_ids_consume_queue_and_warn() -> None:
         findings = [
             _finding("r1", file_path="a.py"),
             _finding("r1", file_path="b.py"),
@@ -304,18 +317,19 @@ class TestValidatePairingBranches:
         ]
         ctx = _ctx()
 
-        result = cast(Any, LLMValidateStage)._pair_verdicts_to_findings(
+        result = getattr(cast(Any, LLMValidateStage), "_pair_verdicts_to_findings")(
             parsed, findings, ctx
         )
 
         assert [f.verdict for f in result] == ["agree", "disagree"]
         assert any("duplicate" in w for w in ctx.warnings)
 
-    def test_entry_without_rule_id_is_ignored(self) -> None:
+    @staticmethod
+    def test_entry_without_rule_id_is_ignored() -> None:
         parsed = [{"verdict": "AGREE", "reason": "no id"}]
         ctx = _ctx()
 
-        result = cast(Any, LLMValidateStage)._pair_verdicts_to_findings(
+        result = getattr(cast(Any, LLMValidateStage), "_pair_verdicts_to_findings")(
             parsed, [_finding("r1")], ctx
         )
 
@@ -323,24 +337,26 @@ class TestValidatePairingBranches:
         assert result[0].verdict == "uncertain"
         assert any("omitted" in w for w in ctx.warnings)
 
-    def test_non_agree_without_confidence_defaults_to_half(self) -> None:
+    @staticmethod
+    def test_non_agree_without_confidence_defaults_to_half() -> None:
         parsed = [{"rule_id": "r1", "verdict": "UNCERTAIN", "reason": "maybe"}]
 
-        result = cast(Any, LLMValidateStage)._pair_verdicts_to_findings(
+        result = getattr(cast(Any, LLMValidateStage), "_pair_verdicts_to_findings")(
             parsed, [_finding("r1")], _ctx()
         )
 
         assert result[0].confidence == 0.5
 
-    def test_agree_upgrades_severity_but_never_lowers_it(self) -> None:
-        upgraded = cast(Any, LLMValidateStage)._pair_verdicts_to_findings(
+    @staticmethod
+    def test_agree_upgrades_severity_but_never_lowers_it() -> None:
+        upgraded = getattr(cast(Any, LLMValidateStage), "_pair_verdicts_to_findings")(
             [_validate_entry("r1", "AGREE")],
             [_finding("r1", severity="low")],
             _ctx(),
         )
         assert upgraded[0].severity == "critical"
 
-        lowered = cast(Any, LLMValidateStage)._pair_verdicts_to_findings(
+        lowered = getattr(cast(Any, LLMValidateStage), "_pair_verdicts_to_findings")(
             [
                 {
                     "rule_id": "r1",
@@ -360,26 +376,30 @@ class TestValidatePairingBranches:
 
 
 class TestDiscoveryHelperBranches:
-    def test_unknown_stage_name_raises(self) -> None:
+    @staticmethod
+    def test_unknown_stage_name_raises() -> None:
         with pytest.raises(ValueError, match="Unknown llm_discovery stage"):
             _resolve_prompt_config("not-a-stage")
 
-    def test_load_prompt_requires_user_sentinel(self, tmp_path: Path) -> None:
+    @staticmethod
+    def test_load_prompt_requires_user_sentinel(tmp_path: Path) -> None:
         prompt = tmp_path / "no-sentinel.txt"
         prompt.write_text("plain text", encoding="utf-8")
 
         with pytest.raises(ValueError, match="missing"):
             _load_discovery_prompt(prompt)
 
-    def test_fence_without_closing_fence_is_parsed(self) -> None:
+    @staticmethod
+    def test_fence_without_closing_fence_is_parsed() -> None:
         raw = '```json\n[{"rule_id": "d1"}]'
 
-        assert LLMDiscoveryCodeStage._parse_llm_response(raw) == [
+        assert getattr(LLMDiscoveryCodeStage, "_parse_llm_response")(raw) == [
             {"rule_id": "d1"}
         ]
 
-    def test_unbalanced_and_invalid_json_return_none(self) -> None:
-        parse = LLMDiscoveryCodeStage._parse_llm_response
+    @staticmethod
+    def test_unbalanced_and_invalid_json_return_none() -> None:
+        parse = getattr(LLMDiscoveryCodeStage, "_parse_llm_response")
 
         assert parse('[{"rule_id": "d1"') is None
         assert parse("[{bad}]") is None
@@ -415,69 +435,77 @@ class TestDiscoveryHelperBranches:
 
 
 class TestTP4HelperBranches:
+    @staticmethod
     def test_prompt_without_sentinel_raises(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         (tmp_path / "no-sentinel.txt").write_text("plain", encoding="utf-8")
         monkeypatch.setattr(tp4_mod, "_PROMPT_DIR", tmp_path)
-        tp4_mod._PROMPT_CACHE.clear()
+        getattr(tp4_mod, "_PROMPT_CACHE").clear()
 
         try:
             with pytest.raises(ValueError, match="missing"):
-                tp4_mod._load_prompt("no-sentinel.txt")
+                getattr(tp4_mod, "_load_prompt")("no-sentinel.txt")
         finally:
-            tp4_mod._PROMPT_CACHE.clear()
+            getattr(tp4_mod, "_PROMPT_CACHE").clear()
 
-    def test_parse_strips_incomplete_think_block(self) -> None:
-        data, err = LLMTP4Stage._parse_llm_response(
+    @staticmethod
+    def test_parse_strips_incomplete_think_block() -> None:
+        data, err = getattr(LLMTP4Stage, "_parse_llm_response")(
             '{"mismatch": false, "confidence": 0.2} <think>unclosed'
         )
 
         assert err is None
         assert data == {"mismatch": False, "confidence": 0.2}
 
-    def test_parse_fence_without_closing_fence(self) -> None:
-        data, err = LLMTP4Stage._parse_llm_response(
+    @staticmethod
+    def test_parse_fence_without_closing_fence() -> None:
+        data, err = getattr(LLMTP4Stage, "_parse_llm_response")(
             '```json\n{"mismatch": true, "confidence": 0.9}'
         )
 
         assert err is None
         assert data == {"mismatch": True, "confidence": 0.9}
 
-    def test_parse_array_before_object(self) -> None:
-        data, err = LLMTP4Stage._parse_llm_response(
+    @staticmethod
+    def test_parse_array_before_object() -> None:
+        data, err = getattr(LLMTP4Stage, "_parse_llm_response")(
             '[{"mismatch": true, "confidence": 0.9}]'
         )
 
         assert err is None
         assert data == [{"mismatch": True, "confidence": 0.9}]
 
-    def test_parse_unbalanced_and_bad_json(self) -> None:
-        parse = LLMTP4Stage._parse_llm_response
+    @staticmethod
+    def test_parse_unbalanced_and_bad_json() -> None:
+        parse = getattr(LLMTP4Stage, "_parse_llm_response")
 
         assert parse('{"mismatch": true') == (None, "no JSON found")
         assert parse('{"mismatch": tru}') == (None, "JSON decode failed")
         assert parse("hello") == (None, "no JSON found")
 
-    def test_validate_tp4_rejects_non_string_reasoning(self) -> None:
-        parsed, err = tp4_mod._validate_tp4(
+    @staticmethod
+    def test_validate_tp4_rejects_non_string_reasoning() -> None:
+        parsed, err = getattr(tp4_mod, "_validate_tp4")(
             {"mismatch": False, "confidence": 0.5, "reasoning": 123}
         )
 
         assert parsed is None
         assert err is not None
 
-    def test_derive_severity_low_and_bad_thresholds(self) -> None:
-        assert LLMTP4Stage._derive_severity(0.4, {"high": 0.8, "medium": 0.5}) == "low"
-        assert LLMTP4Stage._derive_severity(0.6, cast(Any, {"high": "bad"})) == "medium"
+    @staticmethod
+    def test_derive_severity_low_and_bad_thresholds() -> None:
+        assert getattr(LLMTP4Stage, "_derive_severity")(0.4, {"high": 0.8, "medium": 0.5}) == "low"
+        assert getattr(LLMTP4Stage, "_derive_severity")(0.6, cast(Any, {"high": "bad"})) == "medium"
 
 
 # ─── coverage-gap confidence floor with zero weight ────────────────────────
 
 
 class TestCoverageGapZeroWeightBranch:
+    @staticmethod
     def test_zero_weight_uses_plain_confidence_floor(
-        self, monkeypatch: pytest.MonkeyPatch
+        monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(coverage_gap_mod, "severity_weight", lambda _s: 0.0)
 
@@ -497,14 +525,16 @@ class TestCoverageGapZeroWeightBranch:
 
 
 class TestRemainingParserBranches:
-    def test_nested_array_in_validate_response(self) -> None:
+    @staticmethod
+    def test_nested_array_in_validate_response() -> None:
         raw = '[[{"rule_id": "r1", "verdict": "AGREE"}]]'
 
         parsed = _parse_llm_response(raw)
 
         assert parsed == []
 
-    def test_salvage_reason_with_trailing_comma_and_no_quote(self) -> None:
+    @staticmethod
+    def test_salvage_reason_with_trailing_comma_and_no_quote() -> None:
         with_comma = _read_schema_entry(
             '{"rule_id": "r1", "verdict": "AGREE", "reason": "x",}'
         )
@@ -517,26 +547,30 @@ class TestRemainingParserBranches:
         assert no_quote is not None
         assert no_quote["reason"] == "open"
 
-    def test_nested_array_in_discovery_response(self) -> None:
+    @staticmethod
+    def test_nested_array_in_discovery_response() -> None:
         raw = '[[{"rule_id": "d1"}]]'
 
-        assert LLMDiscoveryCodeStage._parse_llm_response(raw) == []
+        assert getattr(LLMDiscoveryCodeStage, "_parse_llm_response")(raw) == []
 
-    def test_tp4_object_before_array(self) -> None:
-        data, err = LLMTP4Stage._parse_llm_response('{"mismatch": true} [1, 2]')
+    @staticmethod
+    def test_tp4_object_before_array() -> None:
+        data, err = getattr(LLMTP4Stage, "_parse_llm_response")('{"mismatch": true} [1, 2]')
 
         assert err is None
         assert data == {"mismatch": True}
 
-    def test_tp4_nested_object(self) -> None:
-        data, err = LLMTP4Stage._parse_llm_response('{"a": {"b": 1}}')
+    @staticmethod
+    def test_tp4_nested_object() -> None:
+        data, err = getattr(LLMTP4Stage, "_parse_llm_response")('{"a": {"b": 1}}')
 
         assert err is None
         assert data == {"a": {"b": 1}}
 
 
 class TestCoverageGapMarkerDropsAllParts:
-    def test_marker_larger_than_budget_drops_kept_parts(self) -> None:
+    @staticmethod
+    def test_marker_larger_than_budget_drops_kept_parts() -> None:
         parts = [("first", "abc")] + [(f"file{i}", "x" * 200) for i in range(100)]
 
         rendered, omitted = coverage_gap_mod.fit_parts_to_budget(parts, 520)

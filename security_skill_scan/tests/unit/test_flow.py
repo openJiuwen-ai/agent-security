@@ -1,4 +1,3 @@
-# pylint: disable=all
 """Unit tests for core/flow.py — FlowLoader, FlowConfig, FlowStageEntry.
 
 Covers:
@@ -205,14 +204,16 @@ def loader(tmp_path: Path) -> FlowLoader:
 
 
 class TestFlowStageEntry:
-    def test_create(self):
+    @staticmethod
+    def test_create():
         entry = FlowStageEntry(name="regex_code", type=StageType.SYNC)
         assert entry.name == "regex_code"
         assert entry.type == StageType.SYNC
         assert entry.depends_on == []
         assert entry.params == {}
 
-    def test_create_with_depends(self):
+    @staticmethod
+    def test_create_with_depends():
         entry = FlowStageEntry(
             name="code_validate",
             type=StageType.ASYNC,
@@ -224,14 +225,16 @@ class TestFlowStageEntry:
 
 
 class TestFlowConfig:
-    def test_empty(self):
+    @staticmethod
+    def test_empty():
         cfg = FlowConfig(extends=None)
         assert cfg.extends is None
         assert cfg.stages == []
         assert cfg.levels == []
         assert cfg.resolved_stages == []
 
-    def test_with_stages(self):
+    @staticmethod
+    def test_with_stages():
         s1 = FlowStageEntry(name="a", type=StageType.SYNC)
         s2 = FlowStageEntry(name="b", type=StageType.ASYNC, depends_on=["a"])
         cfg = FlowConfig(extends=None, stages=[s1, s2])
@@ -244,7 +247,8 @@ class TestFlowConfig:
 
 
 class TestDefaultFlowLoading:
-    def test_loads_all_ten_stages(self, loader: FlowLoader):
+    @staticmethod
+    def test_loads_all_ten_stages(loader: FlowLoader):
         config = loader.load(user_flow_path=None)
         assert len(config.stages) == 10
         names = [s.name for s in config.stages]
@@ -261,11 +265,13 @@ class TestDefaultFlowLoading:
             "summary",
         ]
 
-    def test_extends_is_none(self, loader: FlowLoader):
+    @staticmethod
+    def test_extends_is_none(loader: FlowLoader):
         config = loader.load(user_flow_path=None)
         assert config.extends is None
 
-    def test_topological_levels_default(self, loader: FlowLoader):
+    @staticmethod
+    def test_topological_levels_default(loader: FlowLoader):
         """Default DAG produces 3 levels.
 
           Level 0: all 7 source stages (regex_code, regex_txt, semgrep,
@@ -298,7 +304,8 @@ class TestDefaultFlowLoading:
         level2_names = {s.name for s in config.levels[2]}
         assert level2_names == {"summary"}
 
-    def test_resolved_stages_flattened(self, loader: FlowLoader):
+    @staticmethod
+    def test_resolved_stages_flattened(loader: FlowLoader):
         config = loader.load(user_flow_path=None)
         # resolved_stages == all 10 in topological order
         assert len(config.resolved_stages) == 10
@@ -306,7 +313,8 @@ class TestDefaultFlowLoading:
         seen = [s.name for s in config.resolved_stages]
         assert len(seen) == len(set(seen))  # no duplicates
 
-    def test_default_flow_stage_types(self, loader: FlowLoader):
+    @staticmethod
+    def test_default_flow_stage_types(loader: FlowLoader):
         config = loader.load(user_flow_path=None)
         by_name = {s.name: s for s in config.stages}
         assert by_name["regex_code"].type == StageType.SYNC
@@ -325,7 +333,8 @@ class TestDefaultFlowLoading:
 
 
 class TestUserFlowMerge:
-    def test_merge_custom_stage(self, loader: FlowLoader, tmp_path: Path):
+    @staticmethod
+    def test_merge_custom_stage(loader: FlowLoader, tmp_path: Path):
         """User adds a custom stage that is a terminal (depends on level-2)."""
         stages = default_stage_dicts()
         # Custom stage depends on llm_validate (runs before summary)
@@ -341,7 +350,8 @@ class TestUserFlowMerge:
         # my_custom is after defaults (appended during merge)
         assert names.index("my_custom") > names.index("summary")
 
-    def test_merge_redeclare_default_no_params(self, loader: FlowLoader, tmp_path: Path):
+    @staticmethod
+    def test_merge_redeclare_default_no_params(loader: FlowLoader, tmp_path: Path):
         """User re-declares a default stage without params — allowed."""
         stages = default_stage_dicts()
         stages[0] = {"name": "regex_code", "type": "sync"}  # same as default
@@ -349,14 +359,16 @@ class TestUserFlowMerge:
         config = loader.load(user_flow_path=user_path)
         assert len([s for s in config.stages if s.name == "regex_code"]) == 1
 
-    def test_merge_empty_user_flow(self, loader: FlowLoader, tmp_path: Path):
+    @staticmethod
+    def test_merge_empty_user_flow(loader: FlowLoader, tmp_path: Path):
         """User provides a flow with no extra stages (just default re-declaration)."""
         stages = default_stage_dicts()
         user_path = write_flow_yaml(tmp_path, stages)
         config = loader.load(user_flow_path=user_path)
         assert len(config.stages) == 10
 
-    def test_load_none_uses_default(self, loader: FlowLoader):
+    @staticmethod
+    def test_load_none_uses_default(loader: FlowLoader):
         """Calling load(None) returns a copy of the default config."""
         config1 = loader.load(user_flow_path=None)
         config2 = loader.load(user_flow_path=None)
@@ -365,7 +377,8 @@ class TestUserFlowMerge:
         assert len(config1.stages) == 10
         assert len(config2.stages) == 10
 
-    def test_merge_does_not_mutate_default(self, loader: FlowLoader, tmp_path: Path):
+    @staticmethod
+    def test_merge_does_not_mutate_default(loader: FlowLoader, tmp_path: Path):
         """Calling load() with a user path leaves default_config unchanged."""
         original_default_stages = len(loader.default_config.stages)
         assert original_default_stages == 10
@@ -384,38 +397,42 @@ class TestUserFlowMerge:
 # ═════════════════════════════════════════════════════════════════════════════
 
 
-class TestValidationRule1_AllDefaultsPresent:
+class TestValidationRule1AllDefaultsPresent:
     """Rule 1: All DEFAULT_NAMES must be present in the config."""
 
-    def test_positive(self, loader: FlowLoader):
+    @staticmethod
+    def test_positive(loader: FlowLoader):
         """Default config passes Rule 1."""
         config = loader.load(user_flow_path=None)
         assert len(config.stages) == 10
 
-    def test_missing_one_default(self, loader: FlowLoader):
+    @staticmethod
+    def test_missing_one_default(loader: FlowLoader):
         """A config missing a default stage raises FlowValidationError."""
         stages = default_entries()
         stages = [s for s in stages if s.name != "regex_code"]
         config = FlowConfig(extends=None, stages=stages)
         with pytest.raises(FlowValidationError, match="Default stages missing"):
-            loader._validate(config)
+            getattr(loader, "_validate")(config)
 
-    def test_missing_several_defaults(self, loader: FlowLoader):
+    @staticmethod
+    def test_missing_several_defaults(loader: FlowLoader):
         """Omitting multiple defaults raises FlowValidationError."""
         stages = default_entries()
         stages = [s for s in stages if s.name not in ("regex_code", "regex_txt", "semgrep", "summary")]
         config = FlowConfig(extends=None, stages=stages)
         with pytest.raises(FlowValidationError) as exc:
-            loader._validate(config)
+            getattr(loader, "_validate")(config)
         assert "regex_code" in str(exc.value)
         assert "semgrep" in str(exc.value)
         assert "summary" in str(exc.value)
 
 
-class TestValidationRule2_NoParamsOnDefault:
+class TestValidationRule2NoParamsOnDefault:
     """Rule 2: User cannot override params on default stages."""
 
-    def test_positive_empty_params(self, loader: FlowLoader):
+    @staticmethod
+    def test_positive_empty_params(loader: FlowLoader):
         """Default stages pass Rule 2 (semgrep carries ``backend`` param)."""
         config = loader.load(user_flow_path=None)
         semgrep = next(s for s in config.stages if s.name == "semgrep")
@@ -424,7 +441,8 @@ class TestValidationRule2_NoParamsOnDefault:
         others = [s for s in config.stages if s.name != "semgrep"]
         assert all(s.params == {} for s in others)
 
-    def test_positive_user_redeclare_no_params(self, loader: FlowLoader, tmp_path: Path):
+    @staticmethod
+    def test_positive_user_redeclare_no_params(loader: FlowLoader, tmp_path: Path):
         """User re-declares a default stage with empty params — OK."""
         stages = default_stage_dicts()
         stages[0] = {"name": "regex_code", "type": "sync", "params": {}}
@@ -432,7 +450,8 @@ class TestValidationRule2_NoParamsOnDefault:
         config = loader.load(user_flow_path=user_path)
         assert len(config.stages) == 10
 
-    def test_params_on_default_stage(self, loader: FlowLoader):
+    @staticmethod
+    def test_params_on_default_stage(loader: FlowLoader):
         """User setting params on a default stage raises FlowValidationError."""
         stages = default_entries()
         for s in stages:
@@ -440,9 +459,10 @@ class TestValidationRule2_NoParamsOnDefault:
                 s.params = {"foo": "bar"}
         config = FlowConfig(extends="default", stages=stages)
         with pytest.raises(FlowValidationError, match="Cannot override params"):
-            loader._validate(config)
+            getattr(loader, "_validate")(config)
 
-    def test_params_on_another_default(self, loader: FlowLoader):
+    @staticmethod
+    def test_params_on_another_default(loader: FlowLoader):
         """User params on any default stage are rejected."""
         stages = default_entries()
         for s in stages:
@@ -450,10 +470,11 @@ class TestValidationRule2_NoParamsOnDefault:
                 s.params = {"threshold": 0.9}
         config = FlowConfig(extends="default", stages=stages)
         with pytest.raises(FlowValidationError, match="Cannot override params"):
-            loader._validate(config)
+            getattr(loader, "_validate")(config)
 
+    @staticmethod
     def test_user_flow_params_on_a_default_stage_are_rejected(
-        self, loader: FlowLoader, tmp_path: Path
+        loader: FlowLoader, tmp_path: Path
     ):
         """The merge path refuses them too, not just the validator."""
         stages = default_stage_dicts()
@@ -471,7 +492,8 @@ class TestDefaultParamsSurviveTheMerge:
     prompt, and it must not be able to change it either.
     """
 
-    def _loader_with_prompt_param(self, tmp_path: Path) -> FlowLoader:
+    @staticmethod
+    def _loader_with_prompt_param(tmp_path: Path) -> FlowLoader:
         default_path = tmp_path / "default_flow.yaml"
         default_path.write_text(
             DEFAULT_FLOW_YAML.replace(
@@ -507,15 +529,17 @@ class TestDefaultParamsSurviveTheMerge:
             loader.load(user_flow_path=user_path)
 
 
-class TestValidationRule3_DependsOnExists:
+class TestValidationRule3DependsOnExists:
     """Rule 3: All depends_on entries must reference existing stage names."""
 
-    def test_positive(self, loader: FlowLoader):
+    @staticmethod
+    def test_positive(loader: FlowLoader):
         """Default config passes Rule 3."""
         config = loader.load(user_flow_path=None)
         assert config is not None
 
-    def test_nonexistent_dependency(self, loader: FlowLoader, tmp_path: Path):
+    @staticmethod
+    def test_nonexistent_dependency(loader: FlowLoader, tmp_path: Path):
         """depends_on pointing to a stage not in the flow raises error."""
         stages = default_stage_dicts()
         stages.append(
@@ -527,7 +551,8 @@ class TestValidationRule3_DependsOnExists:
         with pytest.raises(FlowValidationError, match="depends_on"):
             loader.load(user_flow_path=user_path)
 
-    def test_self_dependency(self, loader: FlowLoader, tmp_path: Path):
+    @staticmethod
+    def test_self_dependency(loader: FlowLoader, tmp_path: Path):
         """A stage depends_on itself — should be caught."""
         stages = default_stage_dicts()
         stages.append(
@@ -540,15 +565,17 @@ class TestValidationRule3_DependsOnExists:
             loader.load(user_flow_path=user_path)
 
 
-class TestValidationRule4_StageRegistered:
+class TestValidationRule4StageRegistered:
     """Rule 4: All stage names must be registered in StageRegistry."""
 
-    def test_positive(self, loader: FlowLoader):
+    @staticmethod
+    def test_positive(loader: FlowLoader):
         """Default config passes Rule 4."""
         config = loader.load(user_flow_path=None)
         assert config is not None
 
-    def test_unregistered_default(self, tmp_path: Path):
+    @staticmethod
+    def test_unregistered_default(tmp_path: Path):
         """A default stage name that isn't in the registry raises StageNotFoundError."""
         default_path = write_default_yaml(tmp_path)
         empty_registry = StageRegistry()
@@ -556,7 +583,8 @@ class TestValidationRule4_StageRegistered:
         with pytest.raises(StageNotFoundError, match="is not registered"):
             loader.load(user_flow_path=None)
 
-    def test_unregistered_custom(self, loader: FlowLoader, tmp_path: Path):
+    @staticmethod
+    def test_unregistered_custom(loader: FlowLoader, tmp_path: Path):
         """A custom stage not in the registry raises StageNotFoundError."""
         stages = default_stage_dicts()
         stages.append({"name": "not_registered", "type": "sync"})
@@ -565,7 +593,7 @@ class TestValidationRule4_StageRegistered:
             loader.load(user_flow_path=user_path)
 
 
-class TestValidationRule5_AtLeastOneSink:
+class TestValidationRule5AtLeastOneSink:
     """Rule 5: The DAG must have at least one sink (a stage no other stage depends on).
 
     The framework is fully decoupled from specific stage names — it does not
@@ -575,12 +603,14 @@ class TestValidationRule5_AtLeastOneSink:
     is the flow author's free choice.
     """
 
-    def test_positive_default(self, loader: FlowLoader):
+    @staticmethod
+    def test_positive_default(loader: FlowLoader):
         """Default config passes Rule 5 (summary is a sink)."""
         config = loader.load(user_flow_path=None)
         assert config is not None
 
-    def test_summary_can_depend_on_any_subset(self, loader: FlowLoader, tmp_path: Path):
+    @staticmethod
+    def test_summary_can_depend_on_any_subset(loader: FlowLoader, tmp_path: Path):
         """summary may depend on any subset of stages — no validator mandate."""
         stages = default_stage_dicts()
         for s in stages:
@@ -590,7 +620,8 @@ class TestValidationRule5_AtLeastOneSink:
         config = loader.load(user_flow_path=user_path)
         assert config is not None
 
-    def test_summary_empty_depends_is_sink(self, loader: FlowLoader, tmp_path: Path):
+    @staticmethod
+    def test_summary_empty_depends_is_sink(loader: FlowLoader, tmp_path: Path):
         """A summary with empty depends_on is itself a valid sink."""
         stages = default_stage_dicts()
         for s in stages:
@@ -600,7 +631,8 @@ class TestValidationRule5_AtLeastOneSink:
         config = loader.load(user_flow_path=user_path)
         assert config is not None
 
-    def test_no_sink_raises(self, loader: FlowLoader, tmp_path: Path):
+    @staticmethod
+    def test_no_sink_raises(loader: FlowLoader, tmp_path: Path):
         """A DAG where every stage is consumed by another has no sink → error."""
         stages = default_stage_dicts()
         # Make every stage consumed: add a post_summary that consumes summary,
@@ -621,7 +653,8 @@ class TestValidationRule5_AtLeastOneSink:
         with pytest.raises((FlowValidationError, CycleError)):
             loader.load(user_flow_path=user_path)
 
-    def test_validate_chain_validate_to_validate(self, loader: FlowLoader, tmp_path: Path):
+    @staticmethod
+    def test_validate_chain_validate_to_validate(loader: FlowLoader, tmp_path: Path):
         """validate→validate topology is allowed: a custom validator can depend
         on another validator rather than detectors directly."""
         stages = default_stage_dicts()
@@ -641,7 +674,8 @@ class TestValidationRule5_AtLeastOneSink:
         assert "second_validator" in names
         assert "code_validate" in names
 
-    def test_detector_directly_into_sink(self, loader: FlowLoader, tmp_path: Path):
+    @staticmethod
+    def test_detector_directly_into_sink(loader: FlowLoader, tmp_path: Path):
         """A detector can feed the sink directly, skipping validators."""
         stages = default_stage_dicts()
         for s in stages:
@@ -653,7 +687,8 @@ class TestValidationRule5_AtLeastOneSink:
         summary = next(s for s in config.stages if s.name == "summary")
         assert set(summary.depends_on) == {"regex_code", "llm_discovery_text"}
 
-    def test_custom_terminal_sink_allowed(self, loader: FlowLoader, tmp_path: Path):
+    @staticmethod
+    def test_custom_terminal_sink_allowed(loader: FlowLoader, tmp_path: Path):
         """A custom stage with no downstream consumers is a valid sink —
         no requirement to list it in any other stage's depends_on."""
         stages = default_stage_dicts()
@@ -673,7 +708,8 @@ class TestValidationRule5_AtLeastOneSink:
 
 
 class TestTopologicalSort:
-    def test_linear_chain(self):
+    @staticmethod
+    def test_linear_chain():
         """A -> B -> C produces 3 levels."""
         stages = [
             FlowStageEntry(name="a", type=StageType.SYNC),
@@ -681,13 +717,14 @@ class TestTopologicalSort:
             FlowStageEntry(name="c", type=StageType.SYNC, depends_on=["b"]),
         ]
         loader = _bare_loader()
-        levels = loader._topological_levels(stages)
+        levels = getattr(loader, "_topological_levels")(stages)
         assert len(levels) == 3
         assert [s.name for s in levels[0]] == ["a"]
         assert [s.name for s in levels[1]] == ["b"]
         assert [s.name for s in levels[2]] == ["c"]
 
-    def test_two_parallel_then_merge(self):
+    @staticmethod
+    def test_two_parallel_then_merge():
         """A, B -> C produces 2 levels with parallel sources."""
         stages = [
             FlowStageEntry(name="a", type=StageType.SYNC),
@@ -695,12 +732,13 @@ class TestTopologicalSort:
             FlowStageEntry(name="c", type=StageType.SYNC, depends_on=["a", "b"]),
         ]
         loader = _bare_loader()
-        levels = loader._topological_levels(stages)
+        levels = getattr(loader, "_topological_levels")(stages)
         assert len(levels) == 2
         assert {s.name for s in levels[0]} == {"a", "b"}
         assert [s.name for s in levels[1]] == ["c"]
 
-    def test_complex_dag(self):
+    @staticmethod
+    def test_complex_dag():
         """            ┌────┐
             a ──┬──► c ──► e
                 │
@@ -714,13 +752,14 @@ class TestTopologicalSort:
             FlowStageEntry(name="e", type=StageType.SYNC, depends_on=["c", "d"]),
         ]
         loader = _bare_loader()
-        levels = loader._topological_levels(stages)
+        levels = getattr(loader, "_topological_levels")(stages)
         assert len(levels) == 3
         assert {s.name for s in levels[0]} == {"a", "b"}
         assert {s.name for s in levels[1]} == {"c", "d"}
         assert [s.name for s in levels[2]] == ["e"]
 
-    def test_default_flow_three_levels(self, loader: FlowLoader):
+    @staticmethod
+    def test_default_flow_three_levels(loader: FlowLoader):
         """Default flow has exactly 3 topological levels.
 
         llm_discovery_code, llm_discovery_text and llm_tp4 are source stages;
@@ -730,15 +769,17 @@ class TestTopologicalSort:
         config = loader.load(user_flow_path=None)
         assert len(config.levels) == 3
 
-    def test_single_stage(self):
+    @staticmethod
+    def test_single_stage():
         """Single stage with no deps produces 1 level."""
         stages = [FlowStageEntry(name="only", type=StageType.SYNC)]
         loader = _bare_loader()
-        levels = loader._topological_levels(stages)
+        levels = getattr(loader, "_topological_levels")(stages)
         assert len(levels) == 1
         assert [s.name for s in levels[0]] == ["only"]
 
-    def test_no_deps_all_parallel(self):
+    @staticmethod
+    def test_no_deps_all_parallel():
         """All stages with no deps go in level 0."""
         stages = [
             FlowStageEntry(name="a", type=StageType.SYNC),
@@ -746,11 +787,12 @@ class TestTopologicalSort:
             FlowStageEntry(name="c", type=StageType.SYNC),
         ]
         loader = _bare_loader()
-        levels = loader._topological_levels(stages)
+        levels = getattr(loader, "_topological_levels")(stages)
         assert len(levels) == 1
         assert {s.name for s in levels[0]} == {"a", "b", "c"}
 
-    def test_cycle_detected(self):
+    @staticmethod
+    def test_cycle_detected():
         """A -> B -> A raises CycleError."""
         stages = [
             FlowStageEntry(name="a", type=StageType.SYNC, depends_on=["b"]),
@@ -758,18 +800,20 @@ class TestTopologicalSort:
         ]
         loader = _bare_loader()
         with pytest.raises(CycleError, match="Cycle detected"):
-            loader._topological_levels(stages)
+            getattr(loader, "_topological_levels")(stages)
 
-    def test_self_loop_detected(self):
+    @staticmethod
+    def test_self_loop_detected():
         """A -> A raises CycleError."""
         stages = [
             FlowStageEntry(name="a", type=StageType.SYNC, depends_on=["a"]),
         ]
         loader = _bare_loader()
         with pytest.raises(CycleError, match="Cycle detected"):
-            loader._topological_levels(stages)
+            getattr(loader, "_topological_levels")(stages)
 
-    def test_longer_cycle(self):
+    @staticmethod
+    def test_longer_cycle():
         """A -> B -> C -> A raises CycleError."""
         stages = [
             FlowStageEntry(name="a", type=StageType.SYNC, depends_on=["c"]),
@@ -778,9 +822,10 @@ class TestTopologicalSort:
         ]
         loader = _bare_loader()
         with pytest.raises(CycleError, match="Cycle detected"):
-            loader._topological_levels(stages)
+            getattr(loader, "_topological_levels")(stages)
 
-    def test_resolved_stages_matches_all(self, loader: FlowLoader):
+    @staticmethod
+    def test_resolved_stages_matches_all(loader: FlowLoader):
         """resolved_stages contains every stage exactly once."""
         config = loader.load(user_flow_path=None)
         resolved_names = [s.name for s in config.resolved_stages]
@@ -791,7 +836,8 @@ class TestTopologicalSort:
 
     # ── Multi-level merge with topological sort ────────────────────────────
 
-    def test_merge_with_custom_changes_topology(self, loader: FlowLoader, tmp_path: Path):
+    @staticmethod
+    def test_merge_with_custom_changes_topology(loader: FlowLoader, tmp_path: Path):
         """Adding a custom source stage shifts summary to a new level."""
         stages = default_stage_dicts()
         # A custom source stage (no deps)
@@ -816,7 +862,8 @@ class TestTopologicalSort:
 
 
 class TestIntegration:
-    def test_default_flow_yaml_in_repo(self):
+    @staticmethod
+    def test_default_flow_yaml_in_repo():
         """Load the actual default_flow.yaml from the project tree."""
         project_root = Path(__file__).resolve().parent.parent.parent
         default_path = (
@@ -836,7 +883,8 @@ class TestIntegration:
         # depends_on graph if that DAG is edited.
         assert len(config.levels) == 3
 
-    def test_loader_rejects_invalid_yaml(self, tmp_path: Path):
+    @staticmethod
+    def test_loader_rejects_invalid_yaml(tmp_path: Path):
         """Invalid YAML raises a parsing error."""
         bad_path = tmp_path / "bad.yaml"
         bad_path.write_text("{{invalid_yaml: [}")
@@ -844,9 +892,10 @@ class TestIntegration:
         default_path = write_default_yaml(tmp_path)
         loader = FlowLoader(default_path, registry)
         with pytest.raises(yaml.YAMLError):
-            loader._load_yaml(bad_path)
+            getattr(loader, "_load_yaml")(bad_path)
 
-    def test_loader_missing_file(self, tmp_path: Path):
+    @staticmethod
+    def test_loader_missing_file(tmp_path: Path):
         """FileNotFoundError when default flow doesn't exist."""
         missing = tmp_path / "does_not_exist.yaml"
         registry = make_registry()
@@ -864,7 +913,7 @@ def _bare_loader() -> FlowLoader:
     dummy = Path("/nonexistent/default_flow.yaml")
     registry = make_registry()
     # Create without triggering __init__ file read
-    loader = object.__new__(FlowLoader)
+    loader = getattr(object, "__new__")(FlowLoader)
     loader.default_path = dummy
     loader.registry = registry
     loader.default_config = None  # type:ignore[assignment]

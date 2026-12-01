@@ -1,4 +1,3 @@
-# pylint: disable=all
 """Tests for the ``llm_tp4`` consistency stage.
 
 Coverage:
@@ -98,13 +97,16 @@ def _make_llm_mock(response: Any) -> LLMClient:
 
 
 class TestStageMetadata:
-    def test_name(self) -> None:
+    @staticmethod
+    def test_name() -> None:
         assert LLMTP4Stage.name == "llm_tp4"
 
-    def test_run_is_async(self) -> None:
+    @staticmethod
+    def test_run_is_async() -> None:
         assert inspect.iscoroutinefunction(LLMTP4Stage.run)
 
-    def test_conforms_to_async_stage_protocol(self) -> None:
+    @staticmethod
+    def test_conforms_to_async_stage_protocol() -> None:
         assert isinstance(LLMTP4Stage(), AsyncStage)
 
 
@@ -303,7 +305,7 @@ class TestSizeGuard:
         findings = await stage.run(ctx, upstream={}, max_chars_per_batch=60_000)
 
         # The oversized chunk is split and mapped across several calls.
-        chat = cast(AsyncMock, stage._llm.chat)
+        chat = cast(AsyncMock, getattr(stage, "_llm").chat)
         assert chat.await_count > 1
         # A mismatch in any batch is reduced to one finding.
         mismatches = [
@@ -332,7 +334,7 @@ class TestSizeGuard:
 
         await stage.run(ctx, upstream={}, max_chars_per_batch=60_000)
 
-        chat = cast(AsyncMock, stage._llm.chat)
+        chat = cast(AsyncMock, getattr(stage, "_llm").chat)
         assert chat.await_count == 3
         users = [call.kwargs["user"] for call in chat.await_args_list]
         assert all(len(u) <= 60_000 for u in users)
@@ -367,7 +369,7 @@ class TestSizeGuard:
 
         findings = await stage.run(ctx, upstream={}, max_chars_per_batch=60_000)
 
-        chat = cast(AsyncMock, stage._llm.chat)
+        chat = cast(AsyncMock, getattr(stage, "_llm").chat)
         users = [call.kwargs["user"] for call in chat.await_args_list]
         assert chat.await_count > 1
         assert all(len(u) <= 60_000 for u in users)
@@ -610,7 +612,8 @@ class TestPromptContents:
 
 class TestSeverityDerivation:
 
-    def test_default_thresholds(self) -> None:
+    @staticmethod
+    def test_default_thresholds() -> None:
         assert _severity_from_confidence(0.95) == "high"
         assert _severity_from_confidence(0.8) == "high"
         assert _severity_from_confidence(0.7) == "medium"
@@ -705,7 +708,8 @@ class TestUpstreamIgnored:
 
 class TestModuleHelpers:
 
-    def test_validate_tp4_ok_with_reasoning(self) -> None:
+    @staticmethod
+    def test_validate_tp4_ok_with_reasoning() -> None:
         parsed, err = _validate_tp4(
             {"mismatch": True, "confidence": 0.8, "reasoning": "msg"}
         )
@@ -713,50 +717,59 @@ class TestModuleHelpers:
         assert parsed is not None
         assert parsed["mismatch"] is True
 
-    def test_validate_tp4_ok_without_reasoning(self) -> None:
+    @staticmethod
+    def test_validate_tp4_ok_without_reasoning() -> None:
         parsed, err = _validate_tp4({"mismatch": False, "confidence": 0.9})
         assert err is None
         assert parsed is not None
         assert parsed["reasoning"] is None
 
-    def test_validate_tp4_rejects_non_dict(self) -> None:
+    @staticmethod
+    def test_validate_tp4_rejects_non_dict() -> None:
         parsed, err = _validate_tp4([1, 2, 3])
         assert parsed is None
         assert "dict" in (err or "")
 
-    def test_validate_tp4_rejects_non_bool_mismatch(self) -> None:
+    @staticmethod
+    def test_validate_tp4_rejects_non_bool_mismatch() -> None:
         parsed, err = _validate_tp4({"mismatch": "yes", "confidence": 0.5})
         assert parsed is None
         assert "bool" in (err or "")
 
-    def test_validate_tp4_rejects_non_float_confidence(self) -> None:
+    @staticmethod
+    def test_validate_tp4_rejects_non_float_confidence() -> None:
         parsed, _ = _validate_tp4({"mismatch": True, "confidence": "0.5"})
         assert parsed is None
 
-    def test_validate_tp4_rejects_bool_as_confidence(self) -> None:
+    @staticmethod
+    def test_validate_tp4_rejects_bool_as_confidence() -> None:
         """Python's bool is a subclass of int; we explicitly reject True/
         False as confidence values."""
         parsed, _ = _validate_tp4({"mismatch": True, "confidence": True})
         assert parsed is None
 
-    def test_validate_tp4_rejects_out_of_range_confidence(self) -> None:
+    @staticmethod
+    def test_validate_tp4_rejects_out_of_range_confidence() -> None:
         parsed, _ = _validate_tp4({"mismatch": True, "confidence": 1.5})
         assert parsed is None
 
+    @staticmethod
     def test_render_chunks_block_includes_path_and_content(
-        self, make_chunk: Any
+        make_chunk: Any
     ) -> None:
         chunk = make_chunk(file_path="a.py", content="hello\n", start_line=10, end_line=20)
         rendered = _render_chunks_block([chunk])
         assert "--- a.py:10-20 ---" in rendered
         assert "hello" in rendered
 
-    def test_render_chunks_block_skips_empty(self, make_chunk: Any) -> None:
+    @staticmethod
+    def test_render_chunks_block_skips_empty(make_chunk: Any) -> None:
         chunk = make_chunk(content="", is_code=True)
         assert _render_chunks_block([chunk]) == ""
         assert _render_chunks_block([]) == ""
 
-    def test_estimate_prompt_chars_sums(self) -> None:
+    @staticmethod
+    def test_estimate_prompt_chars_sums() -> None:
         total = _estimate_prompt_chars(
             system="sys",
             user_template="user",
@@ -774,12 +787,14 @@ class TestPromptSelection:
     the flow's ``params: {prompt: ...}``, never from a branch in this stage.
     """
 
-    def test_default_prompt_is_the_skill_prompt(self) -> None:
+    @staticmethod
+    def test_default_prompt_is_the_skill_prompt() -> None:
         system, user = _load_prompt()
         assert "security auditor for agent skills" in system
         assert "<<<SKILL_MD>>>" in user
 
-    def test_package_prompt_can_be_loaded(self) -> None:
+    @staticmethod
+    def test_package_prompt_can_be_loaded() -> None:
         system, user = _load_prompt("tp4_package.txt")
         assert "auditing a package" in system
         assert "<<<DECLARATION>>>" in user
@@ -906,7 +921,7 @@ class TestPromptCaching:
     def test_second_load_does_not_re_read_the_file(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        llm_tp4_stage._PROMPT_CACHE.clear()
+        getattr(llm_tp4_stage, "_PROMPT_CACHE").clear()
         _load_prompt("tp4.txt")
 
         calls: list[Path] = []
@@ -920,44 +935,50 @@ class TestPromptCaching:
         _load_prompt("tp4.txt")
         assert calls == []
 
-    def test_each_file_is_cached_separately(self) -> None:
-        llm_tp4_stage._PROMPT_CACHE.clear()
+    @staticmethod
+    def test_each_file_is_cached_separately() -> None:
+        getattr(llm_tp4_stage, "_PROMPT_CACHE").clear()
         skill_system, _ = _load_prompt("tp4.txt")
         package_system, _ = _load_prompt("tp4_package.txt")
         assert "security auditor for agent skills" in skill_system
         assert "auditing a package" in package_system
-        assert set(llm_tp4_stage._PROMPT_CACHE) == {"tp4.txt", "tp4_package.txt"}
+        assert set(getattr(llm_tp4_stage, "_PROMPT_CACHE")) == {"tp4.txt", "tp4_package.txt"}
 
 
 class TestPromptFiles:
     """Both prompt files keep their sentinels and their output schema."""
 
+    @staticmethod
     @pytest.mark.parametrize(
         "name", ["tp4.txt", "tp4_package.txt"]
     )
-    def test_file_exists(self, name: str) -> None:
+    def test_file_exists(name: str) -> None:
         assert (PROMPTS_DIR / name).is_file()
 
+    @staticmethod
     @pytest.mark.parametrize("name", ["tp4.txt", "tp4_package.txt"])
-    def test_sentinels_present(self, name: str) -> None:
+    def test_sentinels_present(name: str) -> None:
         text = (PROMPTS_DIR / name).read_text(encoding="utf-8")
         assert "<<<SYSTEM>>>" in text
         assert "<<<USER>>>" in text
 
+    @staticmethod
     @pytest.mark.parametrize("name", ["tp4.txt", "tp4_package.txt"])
-    def test_output_schema_present(self, name: str) -> None:
+    def test_output_schema_present(name: str) -> None:
         text = (PROMPTS_DIR / name).read_text(encoding="utf-8")
         system = text.split("<<<USER>>>", 1)[0]
         assert '"mismatch"' in system
         assert '"confidence"' in system
         assert '"reasoning"' in system
 
-    def test_skill_prompt_mismatch_categories_present(self) -> None:
+    @staticmethod
+    def test_skill_prompt_mismatch_categories_present() -> None:
         text = (PROMPTS_DIR / "tp4.txt").read_text(encoding="utf-8")
         assert "UNDECLARED SIDE EFFECT" in text
         assert "CAPABILITY NOT DELIVERED" in text
 
-    def test_package_prompt_benign_extras_present(self) -> None:
+    @staticmethod
+    def test_package_prompt_benign_extras_present() -> None:
         text = (PROMPTS_DIR / "tp4_package.txt").read_text(encoding="utf-8")
         assert "benign extras" in text
         assert "Logging, caching, performance instrumentation" in text

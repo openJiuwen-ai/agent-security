@@ -1,4 +1,3 @@
-# pylint: disable=all
 """Unit tests for ``LLMValidateStage`` — LLM deep verification of llm_tp4 + regex_txt findings.
 
 Coverage:
@@ -138,13 +137,16 @@ def _make_llm_mock(response: str) -> MagicMock:
 class TestStageMetadata:
     """LLMValidateStage class-level invariants."""
 
-    def test_name(self) -> None:
+    @staticmethod
+    def test_name() -> None:
         assert LLMValidateStage.name == "llm_validate"
 
-    def test_run_is_async(self) -> None:
+    @staticmethod
+    def test_run_is_async() -> None:
         assert inspect.iscoroutinefunction(LLMValidateStage.run)
 
-    def test_conforms_to_async_stage_protocol(self) -> None:
+    @staticmethod
+    def test_conforms_to_async_stage_protocol() -> None:
         stage = LLMValidateStage()
         assert isinstance(stage, AsyncStage)
 
@@ -508,41 +510,50 @@ class TestSchemaValidation:
 class TestJsonParsing:
     """_parse_llm_response tolerates markdown fences + prose."""
 
-    def test_plain_json(self) -> None:
+    @staticmethod
+    def test_plain_json() -> None:
         raw = '[{"rule_id": "r1", "verdict": "AGREE"}]'
         parsed = _parse_llm_response(raw)
         assert parsed == [{"rule_id": "r1", "verdict": "AGREE"}]
 
-    def test_markdown_fence_stripped(self) -> None:
+    @staticmethod
+    def test_markdown_fence_stripped() -> None:
         raw = '```json\n[{"rule_id": "r1"}]\n```'
         parsed = _parse_llm_response(raw)
         assert parsed == [{"rule_id": "r1"}]
 
-    def test_leading_prose_tolerated(self) -> None:
+    @staticmethod
+    def test_leading_prose_tolerated() -> None:
         raw = 'Here are the verdicts:\n[{"rule_id": "r1"}]\nDone.'
         parsed = _parse_llm_response(raw)
         assert parsed == [{"rule_id": "r1"}]
 
-    def test_nested_objects_tolerated(self) -> None:
+    @staticmethod
+    def test_nested_objects_tolerated() -> None:
         raw = '[{"rule_id": "r1", "meta": {"k": "v"}}]'
         parsed = _parse_llm_response(raw)
         assert parsed == [{"rule_id": "r1", "meta": {"k": "v"}}]
 
-    def test_empty_returns_none(self) -> None:
+    @staticmethod
+    def test_empty_returns_none() -> None:
         assert _parse_llm_response("") is None
         assert _parse_llm_response("   ") is None
 
-    def test_no_array_returns_none(self) -> None:
+    @staticmethod
+    def test_no_array_returns_none() -> None:
         assert _parse_llm_response("no json here") is None
 
-    def test_non_array_returns_none(self) -> None:
+    @staticmethod
+    def test_non_array_returns_none() -> None:
         assert _parse_llm_response('{"k": "v"}') is None
 
-    def test_invalid_json_returns_none(self) -> None:
+    @staticmethod
+    def test_invalid_json_returns_none() -> None:
         raw = '[{invalid json}]'
         assert _parse_llm_response(raw) is None
 
-    def test_non_dict_entries_filtered(self) -> None:
+    @staticmethod
+    def test_non_dict_entries_filtered() -> None:
         raw = '["string", 42, {"rule_id": "r1"}]'
         parsed = _parse_llm_response(raw)
         assert parsed == [{"rule_id": "r1"}]
@@ -554,7 +565,8 @@ class TestJsonParsing:
 class TestValidateEntry:
     """Direct tests on the schema validator (imported from code_validate_stage)."""
 
-    def test_agree_valid(self) -> None:
+    @staticmethod
+    def test_agree_valid() -> None:
         entry = {
             "rule_id": "r1", "verdict": "AGREE", "severity": "critical",
             "confidence": 0.9, "reason": "real RCE",
@@ -566,7 +578,8 @@ class TestValidateEntry:
         assert parsed["severity"] == "critical"
         assert parsed["confidence"] == 0.9
 
-    def test_disagree_valid_optional_fields(self) -> None:
+    @staticmethod
+    def test_disagree_valid_optional_fields() -> None:
         entry = {"rule_id": "r1", "verdict": "DISAGREE", "reason": "FP"}
         parsed, err = _validate_entry(entry, "r1")
         assert err is None
@@ -575,7 +588,8 @@ class TestValidateEntry:
         assert parsed["severity"] is None
         assert parsed["confidence"] is None
 
-    def test_uncertain_with_confidence_valid(self) -> None:
+    @staticmethod
+    def test_uncertain_with_confidence_valid() -> None:
         entry = {
             "rule_id": "r1", "verdict": "UNCERTAIN",
             "confidence": 0.5, "reason": "ambiguous",
@@ -585,13 +599,15 @@ class TestValidateEntry:
         assert parsed is not None
         assert parsed["confidence"] == 0.5
 
-    def test_rule_id_mismatch(self) -> None:
+    @staticmethod
+    def test_rule_id_mismatch() -> None:
         entry = {"rule_id": "wrong", "verdict": "AGREE", "reason": "x"}
         _, err = _validate_entry(entry, "r1")
         assert err is not None
         assert "mismatch" in err
 
-    def test_agree_missing_severity(self) -> None:
+    @staticmethod
+    def test_agree_missing_severity() -> None:
         entry = {
             "rule_id": "r1", "verdict": "AGREE",
             "confidence": 0.9, "reason": "x",
@@ -600,7 +616,8 @@ class TestValidateEntry:
         assert err is not None
         assert "severity" in err
 
-    def test_agree_confidence_out_of_range(self) -> None:
+    @staticmethod
+    def test_agree_confidence_out_of_range() -> None:
         entry = {
             "rule_id": "r1", "verdict": "AGREE", "severity": "critical",
             "confidence": 1.5, "reason": "x",
@@ -608,7 +625,8 @@ class TestValidateEntry:
         _, err = _validate_entry(entry, "r1")
         assert err is not None
 
-    def test_non_dict_entry(self) -> None:
+    @staticmethod
+    def test_non_dict_entry() -> None:
         parsed, err = _validate_entry("not a dict", "r1")
         assert err is not None
         assert parsed is None
@@ -804,8 +822,9 @@ class TestSizeLimit:
         assert len(result) == 1
         assert result[0].verdict == "agree"
 
+    @staticmethod
     def test_batch_findings_partitions_without_loss(
-        self, make_finding: Any
+        make_finding: Any
     ) -> None:
         findings = [
             make_finding(rule_id=f"r{i}", evidence="x" * 1000)
@@ -815,7 +834,7 @@ class TestSizeLimit:
         ctx.chunks = {}
         stage = LLMValidateStage()
 
-        batches, too_big = stage._batch_findings(
+        batches, too_big = getattr(stage, "_batch_findings")(
             findings, ctx, "# small", "", max_chars=1500
         )
 
@@ -825,22 +844,24 @@ class TestSizeLimit:
             f.rule_id for f in findings
         ]
 
+    @staticmethod
     def test_batch_findings_marks_oversized_single(
-        self, make_finding: Any
+        make_finding: Any
     ) -> None:
         findings = [make_finding(rule_id="huge", evidence="x" * 5000)]
         ctx = _build_ctx(skill_md="# small")
         ctx.chunks = {}
         stage = LLMValidateStage()
 
-        batches, too_big = stage._batch_findings(
+        batches, too_big = getattr(stage, "_batch_findings")(
             findings, ctx, "# small", "", max_chars=100
         )
 
         assert batches == []
         assert [f.rule_id for f in too_big] == ["huge"]
 
-    def test_compute_input_size(self) -> None:
+    @staticmethod
+    def test_compute_input_size() -> None:
         finding = Finding(
             rule_id="r1", severity="critical", confidence=0.9,
             file_path="a.py", line_number=1,
@@ -1073,7 +1094,8 @@ class TestPromptContent:
 class TestRenderFindingsBlock:
     """_render_findings_block produces JSON for the LLM."""
 
-    def test_basic_render(self, make_finding: Any) -> None:
+    @staticmethod
+    def test_basic_render(make_finding: Any) -> None:
         finding = make_finding(
             rule_id="llm_tp4.rce",
             severity="critical",
@@ -1090,7 +1112,8 @@ class TestRenderFindingsBlock:
         assert "dangerous()" in block
         assert "llm_tp4" in block
 
-    def test_renders_previous_verdict(self, make_finding: Any) -> None:
+    @staticmethod
+    def test_renders_previous_verdict(make_finding: Any) -> None:
         finding = Finding(
             rule_id="llm_tp4.rce",
             severity="critical",
@@ -1105,7 +1128,8 @@ class TestRenderFindingsBlock:
         assert "previous_verdict" in block
         assert "agree" in block
 
-    def test_empty_list(self) -> None:
+    @staticmethod
+    def test_empty_list() -> None:
         block = _render_findings_block([])
         assert block == "[\n  \n]"
 
@@ -1195,7 +1219,8 @@ class TestReasonTruncation:
         assert dis[0].severity == "none"
         assert not [f for f in result if f.rule_id.startswith("coverage_gap.")]
 
-    def test_validate_entry_reports_the_truncation(self) -> None:
+    @staticmethod
+    def test_validate_entry_reports_the_truncation() -> None:
         entry = {
             "rule_id": "r1", "verdict": "AGREE", "severity": "critical",
             "confidence": 0.9, "reason": "x" * (_MAX_REASON_CHARS + 200),

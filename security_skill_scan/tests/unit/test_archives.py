@@ -1,4 +1,3 @@
-# pylint: disable=all
 """Tests for readers/_archives.py — archive (``.whl`` / ``zip``) unpacking.
 
 Tool packages ship ``dist/*.whl`` as their only source
@@ -563,11 +562,13 @@ class TestSizeBudget:
 
 
 class TestModuleSurface:
-    def test_archive_extensions(self):
+    @staticmethod
+    def test_archive_extensions():
         archives = import_module(ARCHIVES_MODULE)
         assert {".whl", ".zip"} <= archives.ARCHIVE_EXTENSIONS
 
-    def test_caps_are_named_positive_ints(self):
+    @staticmethod
+    def test_caps_are_named_positive_ints():
         archives = import_module(ARCHIVES_MODULE)
         for name in (
             "MAX_ARCHIVE_MEMBERS",
@@ -578,7 +579,8 @@ class TestModuleSurface:
             value = getattr(archives, name)
             assert isinstance(value, int) and value > 0
 
-    def test_extensions_are_not_added_to_code_or_text_sets(self):
+    @staticmethod
+    def test_extensions_are_not_added_to_code_or_text_sets():
         archives = import_module(ARCHIVES_MODULE)
         assert not (archives.ARCHIVE_EXTENSIONS & archives.CODE_EXTENSIONS)
         assert not (archives.ARCHIVE_EXTENSIONS & archives.TEXT_EXTENSIONS)

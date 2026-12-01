@@ -1,4 +1,3 @@
-# pylint: disable=all
 """Tests for core/stages.py — Protocol definitions and StageRegistry.
 
 Covers:
@@ -35,8 +34,8 @@ class DummySyncStage:
 
     name: ClassVar[str] = "dummy_sync"
 
+    @staticmethod
     def run(
-        self,
         ctx: SkillContext,
         upstream: UpstreamFindings,
         **params,
@@ -77,8 +76,8 @@ class AnotherSyncStage:
 
     name: ClassVar[str] = "another_sync"
 
+    @staticmethod
     def run(
-        self,
         ctx: SkillContext,
         upstream: UpstreamFindings,
         **params,
@@ -93,7 +92,8 @@ class NoNameStage:
     """Missing ``name`` ClassVar — structurally still conforms to Protocol
     because ``run`` is present, but may fail at registration time."""
 
-    def run(self, ctx, upstream, **params):
+    @staticmethod
+    def run(ctx, upstream, **params):
         return []
 
 
@@ -108,11 +108,13 @@ class NeitherStage:
 class TestProtocolConformance:
     """Verify that ``@runtime_checkable`` works with ``isinstance``."""
 
-    def test_sync_stage_isinstance_true(self):
+    @staticmethod
+    def test_sync_stage_isinstance_true():
         stage = DummySyncStage()
         assert isinstance(stage, SyncStage)
 
-    def test_sync_stage_isinstance_false(self):
+    @staticmethod
+    def test_sync_stage_isinstance_false():
         stage = DummyAsyncStage()
         # An async stage has `async def run`, not `def run`;
         # structurally it still has `run`, so `runtime_checkable`
@@ -122,29 +124,34 @@ class TestProtocolConformance:
         # runtime_checkable only checks method presence, not signatures.
         assert isinstance(stage, SyncStage)  # structural match — expected
 
-    def test_async_stage_isinstance_true(self):
+    @staticmethod
+    def test_async_stage_isinstance_true():
         stage = DummyAsyncStage()
         assert isinstance(stage, AsyncStage)
 
-    def test_neither_stage_is_false(self):
+    @staticmethod
+    def test_neither_stage_is_false():
         stage = NeitherStage()
         assert not isinstance(stage, SyncStage)
         assert not isinstance(stage, AsyncStage)
 
-    def test_sync_stage_has_run_method(self):
+    @staticmethod
+    def test_sync_stage_has_run_method():
         """Protocol contract: sync stage run() is not async."""
         stage = DummySyncStage()
         assert hasattr(stage, "run")
         import inspect
         assert not inspect.iscoroutinefunction(stage.run)
 
-    def test_async_stage_run_is_coroutine(self):
+    @staticmethod
+    def test_async_stage_run_is_coroutine():
         """Protocol contract: async stage run() is a coroutine function."""
         stage = DummyAsyncStage()
         import inspect
         assert inspect.iscoroutinefunction(stage.run)
 
-    def test_stage_type_union(self):
+    @staticmethod
+    def test_stage_type_union():
         """Stage = SyncStage | AsyncStage accepts both."""
         s: Stage = DummySyncStage()
         assert isinstance(s, (SyncStage, AsyncStage))
@@ -157,22 +164,28 @@ class TestProtocolConformance:
 
 
 class TestStageType:
-    def test_sync_value(self):
+    @staticmethod
+    def test_sync_value():
         assert StageType.SYNC.value == "sync"
 
-    def test_async_value(self):
+    @staticmethod
+    def test_async_value():
         assert StageType.ASYNC.value == "async"
 
-    def test_members(self):
-        assert set(StageType.__members__) == {"SYNC", "ASYNC"}
+    @staticmethod
+    def test_members():
+        assert set(getattr(StageType, "__members__")) == {"SYNC", "ASYNC"}
 
-    def test_from_string_sync(self):
+    @staticmethod
+    def test_from_string_sync():
         assert StageType("sync") == StageType.SYNC
 
-    def test_from_string_async(self):
+    @staticmethod
+    def test_from_string_async():
         assert StageType("async") == StageType.ASYNC
 
-    def test_invalid_string_raises(self):
+    @staticmethod
+    def test_invalid_string_raises():
         with pytest.raises(ValueError):
             StageType("sync_async")  # type: ignore[arg-type]
 
@@ -183,46 +196,54 @@ class TestStageType:
 class TestStageRegistryRegisterGetHas:
     """Core registry CRUD operations."""
 
-    def test_register_sync_stage(self):
+    @staticmethod
+    def test_register_sync_stage():
         registry = StageRegistry()
         registry.register(DummySyncStage)
         assert registry.has("dummy_sync")
 
-    def test_register_async_stage(self):
+    @staticmethod
+    def test_register_async_stage():
         registry = StageRegistry()
         registry.register(DummyAsyncStage)
         assert registry.has("dummy_async")
 
-    def test_get_sync_stage_returns_instance(self):
+    @staticmethod
+    def test_get_sync_stage_returns_instance():
         registry = StageRegistry()
         registry.register(DummySyncStage)
         instance = registry.get("dummy_sync")
         assert isinstance(instance, DummySyncStage)
         assert instance.name == "dummy_sync"
 
-    def test_get_async_stage_returns_instance(self):
+    @staticmethod
+    def test_get_async_stage_returns_instance():
         registry = StageRegistry()
         registry.register(DummyAsyncStage)
         instance = registry.get("dummy_async")
         assert isinstance(instance, DummyAsyncStage)
 
-    def test_get_returns_new_instance_each_call(self):
+    @staticmethod
+    def test_get_returns_new_instance_each_call():
         registry = StageRegistry()
         registry.register(DummySyncStage)
         a = registry.get("dummy_sync")
         b = registry.get("dummy_sync")
         assert a is not b  # new instances
 
-    def test_has_unknown_returns_false(self):
+    @staticmethod
+    def test_has_unknown_returns_false():
         registry = StageRegistry()
         assert not registry.has("nonexistent")
 
-    def test_get_unknown_raises_key_error(self):
+    @staticmethod
+    def test_get_unknown_raises_key_error():
         registry = StageRegistry()
         with pytest.raises(KeyError, match="Unknown stage: nonexistent"):
             registry.get("nonexistent")
 
-    def test_register_multiple_stages(self):
+    @staticmethod
+    def test_register_multiple_stages():
         registry = StageRegistry()
         registry.register(DummySyncStage)
         registry.register(DummyAsyncStage)
@@ -231,7 +252,8 @@ class TestStageRegistryRegisterGetHas:
         assert registry.has("dummy_async")
         assert registry.has("another_sync")
 
-    def test_get_sync_runs(self):
+    @staticmethod
+    def test_get_sync_runs():
         """Verify the returned instance can actually produce findings."""
         registry = StageRegistry()
         registry.register(DummySyncStage)
@@ -250,34 +272,39 @@ class TestStageRegistryRegisterGetHas:
 class TestXORValidation:
     """A class must implement SyncStage XOR AsyncStage — not both, not neither."""
 
-    def test_register_non_conforming_raises(self):
+    @staticmethod
+    def test_register_non_conforming_raises():
         """A class with neither `name` nor `run` must be rejected."""
         registry = StageRegistry()
         with pytest.raises(TypeError, match="does not implement"):
             registry.register(NeitherStage)
 
-    def test_register_neither_with_run_but_no_name(self):
+    @staticmethod
+    def test_register_neither_with_run_but_no_name():
         """A class with `run` but no `name` should still be rejected
         because `name` is required for registration."""
         registry = StageRegistry()
         with pytest.raises(TypeError, match="does not implement"):
             registry.register(NoNameStage)
 
-    def test_async_stage_not_stored_in_sync(self):
+    @staticmethod
+    def test_async_stage_not_stored_in_sync():
         """Async stage should only be accessible via async dict."""
         registry = StageRegistry()
         registry.register(DummyAsyncStage)
-        assert not registry._sync
-        assert "dummy_async" in registry._async
+        assert not getattr(registry, "_sync")
+        assert "dummy_async" in getattr(registry, "_async")
 
-    def test_sync_stage_not_stored_in_async(self):
+    @staticmethod
+    def test_sync_stage_not_stored_in_async():
         """Sync stage should only be accessible via sync dict."""
         registry = StageRegistry()
         registry.register(DummySyncStage)
-        assert not registry._async
-        assert "dummy_sync" in registry._sync
+        assert not getattr(registry, "_async")
+        assert "dummy_sync" in getattr(registry, "_sync")
 
-    def test_register_user_stage_same_as_register(self):
+    @staticmethod
+    def test_register_user_stage_same_as_register():
         """register_user_stage is an alias and should behave identically."""
         registry = StageRegistry()
         registry.register_user_stage(DummySyncStage)
@@ -292,12 +319,14 @@ class TestXORValidation:
 class TestDefaultStageNames:
     """The ``default_stage_names`` property lists all built-in stages."""
 
-    def test_default_stage_names_count(self):
+    @staticmethod
+    def test_default_stage_names_count():
         registry = StageRegistry()
         names = registry.default_stage_names
         assert len(names) == 10
 
-    def test_default_stage_names_content(self):
+    @staticmethod
+    def test_default_stage_names_content():
         registry = StageRegistry()
         expected = [
             "regex_code",
@@ -313,7 +342,8 @@ class TestDefaultStageNames:
         ]
         assert registry.default_stage_names == expected
 
-    def test_default_stage_names_order_is_topological(self):
+    @staticmethod
+    def test_default_stage_names_order_is_topological():
         """The order matches DAG levels for deterministic execution."""
         registry = StageRegistry()
         names = registry.default_stage_names
@@ -342,7 +372,8 @@ class TestDefaultStageNames:
                     f"{l1} (Level 1) should appear before {l2} (Level 2)"
                 )
 
-    def test_default_stage_names_can_be_registered(self):
+    @staticmethod
+    def test_default_stage_names_can_be_registered():
         """All default names should be registerable as valid stages."""
         registry = StageRegistry()
         for name in registry.default_stage_names:

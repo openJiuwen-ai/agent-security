@@ -1,4 +1,3 @@
-# pylint: disable=all
 """Tests for core/context.py — SkillContextBuilder.
 
 Covers (§12.1):
@@ -404,7 +403,8 @@ class TestSizeLimits:
         assert len(excluded_rel) == 1
         assert all(ef.reason == "exceeds_total_scan_size" for ef in ctx.excluded_files)
 
-    def test_builder_constants(self):
+    @staticmethod
+    def test_builder_constants():
         assert SkillContextBuilder.MAX_TEXT_FILE_SIZE == 10_000_000
         assert SkillContextBuilder.MAX_TOTAL_SCAN_SIZE == 100_000_000
 
@@ -412,7 +412,8 @@ class TestSizeLimits:
 class TestExcludedFiles:
     """ExcludedFile dataclass and excluded_files population."""
 
-    def test_excluded_file_dataclass(self):
+    @staticmethod
+    def test_excluded_file_dataclass():
         ef = ExcludedFile(relative_path="foo.txt", reason="exceeds_total_scan_size", size_bytes=999)
         assert ef.relative_path == "foo.txt"
         assert ef.reason == "exceeds_total_scan_size"
@@ -423,7 +424,8 @@ class TestExcludedFiles:
         # mini_skill is tiny — no files should be excluded
         assert ctx.excluded_files == []
 
-    def test_excluded_file_emits_audit_event_type(self):
+    @staticmethod
+    def test_excluded_file_emits_audit_event_type():
         """``file_excluded`` is a valid AuditEventType."""
         from typing import get_args
         valid_types = get_args(AuditEventType)

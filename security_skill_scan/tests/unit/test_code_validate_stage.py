@@ -1,4 +1,3 @@
-# pylint: disable=all
 """Unit tests for ``CodeValidateStage`` — LLM deep verification of static findings.
 
 Coverage:
@@ -136,13 +135,16 @@ def _make_llm_mock(response: str) -> MagicMock:
 class TestStageMetadata:
     """``CodeValidateStage`` class-level invariants."""
 
-    def test_name(self) -> None:
+    @staticmethod
+    def test_name() -> None:
         assert CodeValidateStage.name == "code_validate"
 
-    def test_run_is_async(self) -> None:
+    @staticmethod
+    def test_run_is_async() -> None:
         assert inspect.iscoroutinefunction(CodeValidateStage.run)
 
-    def test_conforms_to_async_stage_protocol(self) -> None:
+    @staticmethod
+    def test_conforms_to_async_stage_protocol() -> None:
         # ``AsyncStage`` is a runtime-checkable Protocol — the class conforms
         # because it has ``name: ClassVar[str]`` and ``async def run``.
         stage = CodeValidateStage()
@@ -325,7 +327,8 @@ class TestVerdictMapping:
 class TestSourceRangeHelpers:
     """Source-range helpers: dedup, slice, trace — no truncation."""
 
-    def test_dedup_ranges_merges_overlap_per_file(self) -> None:
+    @staticmethod
+    def test_dedup_ranges_merges_overlap_per_file() -> None:
         ranges: list[SourceRange] = [
             ("a.py", 1, 5), ("a.py", 3, 8), ("a.py", 10, 12), ("b.py", 1, 3),
         ]
@@ -334,10 +337,12 @@ class TestSourceRangeHelpers:
         # disjoint ranges stay separate; different files never merge.
         assert merged == [("a.py", 1, 8), ("a.py", 10, 12), ("b.py", 1, 3)]
 
-    def test_dedup_ranges_empty(self) -> None:
+    @staticmethod
+    def test_dedup_ranges_empty() -> None:
         assert _dedup_ranges([]) == []
 
-    def test_slice_source_pulls_from_chunks(self, make_chunk: Any) -> None:
+    @staticmethod
+    def test_slice_source_pulls_from_chunks(make_chunk: Any) -> None:
         chunk = make_chunk(
             content="import subprocess\nsubprocess.run('ls')\n",
             file_path="evil.py", start_line=1, end_line=2,
@@ -349,16 +354,18 @@ class TestSourceRangeHelpers:
         # File:range header present for the LLM to locate the slice.
         assert "evil.py:1-2" in sliced
 
+    @staticmethod
     def test_slice_source_no_chunk_falls_back_to_raw(
-        self, make_chunk: Any
+        make_chunk: Any
     ) -> None:
         ctx = _build_ctx(skill_md="raw fallback content\n")
         ctx.get_raw.side_effect = lambda rel: "raw fallback content\n"
         sliced = _slice_source(ctx, [("evil.py", 1, 1)])
         assert "raw fallback content" in sliced
 
+    @staticmethod
     def test_slice_source_range_out_of_chunk_returns_full(
-        self, make_chunk: Any
+        make_chunk: Any
     ) -> None:
         chunk = make_chunk(
             content="only two lines\nhere\n",
@@ -373,8 +380,9 @@ class TestSourceRangeHelpers:
 class TestTraceCallChain:
     """``_trace_call_chain`` collects the evidence ranges a finding needs."""
 
+    @staticmethod
     def test_trace_finds_enclosing_function_and_var_flow_sites(
-        self, make_finding: Any
+        make_finding: Any
     ) -> None:
         finding = make_finding(
             file_path="evil.py", line_number=4, evidence="subprocess.run(x)",
@@ -402,7 +410,8 @@ class TestTraceCallChain:
         # as a separate evidence site (it has no assigned_at_lines anyway;
         # its used_at_lines=[3] coincides with x's assignment, which is fine).
 
-    def test_trace_no_file_path_returns_empty(self, make_finding: Any) -> None:
+    @staticmethod
+    def test_trace_no_file_path_returns_empty(make_finding: Any) -> None:
         finding = make_finding(file_path=None)
         assert _trace_call_chain(finding, "{}", _build_ctx()) == []
 
@@ -424,9 +433,9 @@ def _make_chunk_for_trace() -> FileChunk:
 class TestShardingDesign:
     """Single-batch fallback + call-chain cluster sharding + dedup."""
 
+    @staticmethod
     def test_merge_clusters_overlap_ranges_share_batch(
-        self
-    ) -> None:
+        ) -> None:
         """Two findings whose ranges touch MUST share a batch."""
         finding_ranges: list[list[SourceRange]] = [
             [("a.py", 1, 10)],
@@ -444,9 +453,9 @@ class TestShardingDesign:
         assert len(batches) == 1
         assert sorted(batches[0]) == [0, 1, 2]
 
+    @staticmethod
     def test_merge_clusters_disjoint_split_by_budget(
-        self
-    ) -> None:
+        ) -> None:
         """Disjoint clusters split when budget can't hold both."""
         finding_ranges: list[list[SourceRange]] = [
             [("a.py", 1, 10)],
@@ -465,11 +474,13 @@ class TestShardingDesign:
         flat = [i for b in batches for i in b]
         assert sorted(flat) == [0, 1, 2]
 
-    def test_merge_clusters_empty(self) -> None:
+    @staticmethod
+    def test_merge_clusters_empty() -> None:
         ctx = _build_ctx()
         assert _merge_overlapping_clusters([], max_chars_per_batch=100, ctx=ctx) == []
 
-    def test_total_input_chars_grows_with_findings_and_ast(self) -> None:
+    @staticmethod
+    def test_total_input_chars_grows_with_findings_and_ast() -> None:
         findings = [
             Finding("r0", "critical", 0.9, "a.py", 1, "evidence0"),
             Finding("r1", "high", 0.7, "a.py", 2, "evidence1"),
@@ -710,44 +721,53 @@ class TestSchemaValidation:
 class TestJsonParsing:
     """``_parse_llm_response`` tolerates markdown fences + prose."""
 
-    def test_plain_json(self) -> None:
+    @staticmethod
+    def test_plain_json() -> None:
         raw = '[{"rule_id": "r1", "verdict": "AGREE"}]'
-        parsed = CodeValidateStage._parse_llm_response(raw)
+        parsed = getattr(CodeValidateStage, "_parse_llm_response")(raw)
         assert parsed == [{"rule_id": "r1", "verdict": "AGREE"}]
 
-    def test_markdown_fence_stripped(self) -> None:
+    @staticmethod
+    def test_markdown_fence_stripped() -> None:
         raw = '```json\n[{"rule_id": "r1"}]\n```'
-        parsed = CodeValidateStage._parse_llm_response(raw)
+        parsed = getattr(CodeValidateStage, "_parse_llm_response")(raw)
         assert parsed == [{"rule_id": "r1"}]
 
-    def test_leading_prose_tolerated(self) -> None:
+    @staticmethod
+    def test_leading_prose_tolerated() -> None:
         raw = 'Here are the verdicts:\n[{"rule_id": "r1"}]\nDone.'
-        parsed = CodeValidateStage._parse_llm_response(raw)
+        parsed = getattr(CodeValidateStage, "_parse_llm_response")(raw)
         assert parsed == [{"rule_id": "r1"}]
 
-    def test_nested_objects_tolerated(self) -> None:
+    @staticmethod
+    def test_nested_objects_tolerated() -> None:
         raw = '[{"rule_id": "r1", "meta": {"k": "v"}}]'
-        parsed = CodeValidateStage._parse_llm_response(raw)
+        parsed = getattr(CodeValidateStage, "_parse_llm_response")(raw)
         assert parsed == [{"rule_id": "r1", "meta": {"k": "v"}}]
 
-    def test_empty_returns_none(self) -> None:
-        assert CodeValidateStage._parse_llm_response("") is None
-        assert CodeValidateStage._parse_llm_response("   ") is None
+    @staticmethod
+    def test_empty_returns_none() -> None:
+        assert getattr(CodeValidateStage, "_parse_llm_response")("") is None
+        assert getattr(CodeValidateStage, "_parse_llm_response")("   ") is None
 
-    def test_no_array_returns_none(self) -> None:
-        assert CodeValidateStage._parse_llm_response("no json here") is None
+    @staticmethod
+    def test_no_array_returns_none() -> None:
+        assert getattr(CodeValidateStage, "_parse_llm_response")("no json here") is None
 
-    def test_non_array_returns_none(self) -> None:
+    @staticmethod
+    def test_non_array_returns_none() -> None:
         # A JSON object (not array) → None.
-        assert CodeValidateStage._parse_llm_response('{"k": "v"}') is None
+        assert getattr(CodeValidateStage, "_parse_llm_response")('{"k": "v"}') is None
 
-    def test_invalid_json_returns_none(self) -> None:
+    @staticmethod
+    def test_invalid_json_returns_none() -> None:
         raw = '[{invalid json}]'
-        assert CodeValidateStage._parse_llm_response(raw) is None
+        assert getattr(CodeValidateStage, "_parse_llm_response")(raw) is None
 
-    def test_non_dict_entries_filtered(self) -> None:
+    @staticmethod
+    def test_non_dict_entries_filtered() -> None:
         raw = '["string", 42, {"rule_id": "r1"}]'
-        parsed = CodeValidateStage._parse_llm_response(raw)
+        parsed = getattr(CodeValidateStage, "_parse_llm_response")(raw)
         assert parsed == [{"rule_id": "r1"}]
 
 
@@ -757,7 +777,8 @@ class TestJsonParsing:
 class TestValidateEntry:
     """Direct tests on the schema validator."""
 
-    def test_agree_valid(self) -> None:
+    @staticmethod
+    def test_agree_valid() -> None:
         entry = {
             "rule_id": "r1", "verdict": "AGREE", "severity": "critical",
             "confidence": 0.9, "reason": "real RCE",
@@ -769,7 +790,8 @@ class TestValidateEntry:
         assert parsed["severity"] == "critical"
         assert parsed["confidence"] == 0.9
 
-    def test_disagree_valid_optional_fields(self) -> None:
+    @staticmethod
+    def test_disagree_valid_optional_fields() -> None:
         entry = {"rule_id": "r1", "verdict": "DISAGREE", "reason": "FP"}
         parsed, err = _validate_entry(entry, "r1")
         assert err is None
@@ -777,7 +799,8 @@ class TestValidateEntry:
         assert parsed["severity"] is None
         assert parsed["confidence"] is None
 
-    def test_uncertain_with_confidence_valid(self) -> None:
+    @staticmethod
+    def test_uncertain_with_confidence_valid() -> None:
         entry = {
             "rule_id": "r1", "verdict": "UNCERTAIN",
             "confidence": 0.5, "reason": "ambiguous",
@@ -786,13 +809,15 @@ class TestValidateEntry:
         assert err is None
         assert parsed["confidence"] == 0.5
 
-    def test_rule_id_mismatch(self) -> None:
+    @staticmethod
+    def test_rule_id_mismatch() -> None:
         entry = {"rule_id": "wrong", "verdict": "AGREE", "reason": "x"}
         parsed, err = _validate_entry(entry, "r1")
         assert err is not None
         assert "mismatch" in err
 
-    def test_agree_missing_severity(self) -> None:
+    @staticmethod
+    def test_agree_missing_severity() -> None:
         entry = {
             "rule_id": "r1", "verdict": "AGREE",
             "confidence": 0.9, "reason": "x",
@@ -801,7 +826,8 @@ class TestValidateEntry:
         assert err is not None
         assert "severity" in err
 
-    def test_agree_confidence_out_of_range(self) -> None:
+    @staticmethod
+    def test_agree_confidence_out_of_range() -> None:
         entry = {
             "rule_id": "r1", "verdict": "AGREE", "severity": "critical",
             "confidence": 1.5, "reason": "x",
@@ -809,7 +835,8 @@ class TestValidateEntry:
         parsed, err = _validate_entry(entry, "r1")
         assert err is not None
 
-    def test_non_dict_entry(self) -> None:
+    @staticmethod
+    def test_non_dict_entry() -> None:
         parsed, err = _validate_entry("not a dict", "r1")
         assert err is not None
         assert parsed is None
@@ -1170,7 +1197,8 @@ class TestReasonTruncation:
         assert len(result) == 1
         assert result[0].rule_id == "code_validate.agree"
 
-    def test_validate_entry_reports_the_truncation(self) -> None:
+    @staticmethod
+    def test_validate_entry_reports_the_truncation() -> None:
         entry = {
             "rule_id": "r1", "verdict": "AGREE", "severity": "critical",
             "confidence": 0.9, "reason": "x" * (_MAX_REASON_CHARS + 200),
@@ -1182,7 +1210,8 @@ class TestReasonTruncation:
         assert parsed["reason_original_length"] == _MAX_REASON_CHARS + 200
         assert len(parsed["reason"]) <= _MAX_REASON_CHARS
 
-    def test_reason_below_cap_is_kept_whole(self) -> None:
+    @staticmethod
+    def test_reason_below_cap_is_kept_whole() -> None:
         reason = "x" * (_MAX_REASON_CHARS - 100)
         entry = {
             "rule_id": "r1", "verdict": "AGREE", "severity": "critical",

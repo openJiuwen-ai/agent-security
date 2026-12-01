@@ -1,4 +1,3 @@
-# pylint: disable=all
 """Tests for ``stages/regex_stage.py`` — RegexStage.
 
 Covers rule loading, language filtering, pattern matching, line remapping,
@@ -77,7 +76,8 @@ def _run(stage: RegexStage, chunks: dict[str, list[FileChunk]]) -> list[Finding]
 class TestNoChunks:
     """Edge case: empty context."""
 
-    def test_no_chunks_returns_empty(self, tmp_path: Path) -> None:
+    @staticmethod
+    def test_no_chunks_returns_empty(tmp_path: Path) -> None:
         rules = [{"id": "test", "pattern": "foo", "languages": ["python"], "severity": "high"}]
         rules_path = _write_rules(tmp_path / "rules.yaml", rules)
         stage = RegexStage(rules_path=rules_path)
@@ -87,7 +87,8 @@ class TestNoChunks:
 class TestUnknownExtension:
     """Extensions without a language mapping are skipped."""
 
-    def test_unknown_extension_skipped(self, tmp_path: Path) -> None:
+    @staticmethod
+    def test_unknown_extension_skipped(tmp_path: Path) -> None:
         rules = [
             {"id": "catch-all", "pattern": ".*", "languages": ["python"], "severity": "low"},
         ]
@@ -103,7 +104,8 @@ class TestUnknownExtension:
 class TestRealRuleFires:
     """Real V14 rules detect actual security patterns."""
 
-    def test_python_subprocess_shell_detected(self) -> None:
+    @staticmethod
+    def test_python_subprocess_shell_detected() -> None:
         """V14 rule ``regex-rce-subprocess-shell-true`` fires on Python."""
         stage = RegexStage()
 
@@ -122,7 +124,8 @@ class TestRealRuleFires:
         assert f.line_number == 2
         assert f.stage == "regex"
 
-    def test_javascript_handlebars_detected(self) -> None:
+    @staticmethod
+    def test_javascript_handlebars_detected() -> None:
         """V14 rule ``regex-template-engine-direct`` fires on JS."""
         stage = RegexStage()
 
@@ -138,7 +141,8 @@ class TestRealRuleFires:
 class TestLanguageFiltering:
     """Rules only apply to their configured languages."""
 
-    def test_yaml_rule_not_matched_for_python_content(self, tmp_path: Path) -> None:
+    @staticmethod
+    def test_yaml_rule_not_matched_for_python_content(tmp_path: Path) -> None:
         """A YAML-only rule must not fire on a ``.py`` file."""
         rules = [
             {
@@ -155,7 +159,8 @@ class TestLanguageFiltering:
         chunks = {"app.py": [_make_chunk("app.py", 'key: "test"')]}
         assert _run(stage, chunks) == []
 
-    def test_python_rule_matches_python(self, tmp_path: Path) -> None:
+    @staticmethod
+    def test_python_rule_matches_python(tmp_path: Path) -> None:
         """A Python rule must fire on a ``.py`` file."""
         rules = [
             {
@@ -178,7 +183,8 @@ class TestLanguageFiltering:
 class TestGracefulDegradation:
     """The stage does not crash under adverse conditions."""
 
-    def test_invalid_regex_in_yaml_skipped(self, tmp_path: Path) -> None:
+    @staticmethod
+    def test_invalid_regex_in_yaml_skipped(tmp_path: Path) -> None:
         """A rule with an invalid regex pattern is skipped without breaking."""
         rules = [
             {
@@ -202,8 +208,9 @@ class TestGracefulDegradation:
         assert len(findings) == 1
         assert findings[0].rule_id == "regex.valid"
 
+    @staticmethod
     def test_invalid_regex_in_yaml_skipped_valid_matches_still_found(
-        self, tmp_path: Path
+        tmp_path: Path
     ) -> None:
         """Even with broken rules preceding valid ones, valid matches survive."""
         rules = [
@@ -234,7 +241,8 @@ class TestGracefulDegradation:
         assert len(findings) == 1
         assert findings[0].rule_id == "regex.good"
 
-    def test_empty_pattern_skipped(self, tmp_path: Path) -> None:
+    @staticmethod
+    def test_empty_pattern_skipped(tmp_path: Path) -> None:
         """A rule with an empty pattern is skipped."""
         rules = [
             {
@@ -250,13 +258,15 @@ class TestGracefulDegradation:
         chunks = {"test.py": [_make_chunk("test.py", "anything")]}
         assert _run(stage, chunks) == []
 
-    def test_missing_rules_file_raises_file_not_found(self, tmp_path: Path) -> None:
+    @staticmethod
+    def test_missing_rules_file_raises_file_not_found(tmp_path: Path) -> None:
         """A non-existent rules file raises FileNotFoundError."""
         with pytest.raises(FileNotFoundError, match=r"does_not_exist\.yaml"):
             RegexStage(rules_path=tmp_path / "does_not_exist.yaml")
 
+    @staticmethod
     def test_invalid_pattern_logs_warning_and_appends_to_ctx_warnings(
-        self, tmp_path: Path
+        tmp_path: Path
     ) -> None:
         """Invalid regex pattern logs a warning and appends to ctx.warnings."""
         rules = [
@@ -279,7 +289,8 @@ class TestGracefulDegradation:
         assert "invalid regex pattern" in ctx.warnings[0]
         assert "broken" in ctx.warnings[0]
 
-    def test_no_rules_in_yaml(self, tmp_path: Path) -> None:
+    @staticmethod
+    def test_no_rules_in_yaml(tmp_path: Path) -> None:
         """A YAML file with no ``rules`` key yields empty findings."""
         rules_path = tmp_path / "empty.yaml"
         with open(rules_path, "w") as f:
@@ -293,7 +304,8 @@ class TestGracefulDegradation:
 class TestLineRemapping:
     """Line numbers are remapped via ``chunk.line_map``."""
 
-    def test_line_remap_via_chunk_line_map(self, tmp_path: Path) -> None:
+    @staticmethod
+    def test_line_remap_via_chunk_line_map(tmp_path: Path) -> None:
         """Finding line_number uses original source line after compression.
 
         Simulates Strategy A serialization: original lines 1-5, but the
@@ -335,7 +347,8 @@ class TestLineRemapping:
         # The match is on compressed line 4 (print(TARGET)), which maps to original line 4
         assert findings[0].line_number == 4
 
-    def test_line_remap_fallback_to_compressed_line(self, tmp_path: Path) -> None:
+    @staticmethod
+    def test_line_remap_fallback_to_compressed_line(tmp_path: Path) -> None:
         """When line_map is empty, the compressed line number is used."""
         rules = [
             {
@@ -360,7 +373,8 @@ class TestLineRemapping:
 class TestEvidenceTruncation:
     """Evidence text is NOT truncated (full match preserved)."""
 
-    def test_evidence_not_truncated(self, tmp_path: Path) -> None:
+    @staticmethod
+    def test_evidence_not_truncated(tmp_path: Path) -> None:
         """A match exceeding 500 characters preserves the full match."""
         rules = [
             {
@@ -390,7 +404,8 @@ class TestEvidenceTruncation:
 class TestRuleIdFormat:
     """Rule IDs are prefixed with ``regex.``."""
 
-    def test_rule_id_prefixed_with_regex(self, tmp_path: Path) -> None:
+    @staticmethod
+    def test_rule_id_prefixed_with_regex(tmp_path: Path) -> None:
         """Finding.rule_id is ``regex.<rule_id>``."""
         rules = [
             {
@@ -413,7 +428,8 @@ class TestRuleIdFormat:
 class TestMultipleRules:
     """Multiple matching rules produce separate findings."""
 
-    def test_two_rules_match_same_line(self, tmp_path: Path) -> None:
+    @staticmethod
+    def test_two_rules_match_same_line(tmp_path: Path) -> None:
         """Two rules matching the same content produce two findings."""
         rules = [
             {
@@ -443,7 +459,8 @@ class TestMultipleRules:
 class TestFindingFields:
     """All ``Finding`` fields are populated correctly."""
 
-    def test_risk_point_from_rule_message(self, tmp_path: Path) -> None:
+    @staticmethod
+    def test_risk_point_from_rule_message(tmp_path: Path) -> None:
         """Finding.risk_point matches the rule's message."""
         rules = [
             {
@@ -463,7 +480,8 @@ class TestFindingFields:
         assert len(findings) == 1
         assert findings[0].risk_point == "Something bad happened"
 
-    def test_confidence_is_always_0_9(self, tmp_path: Path) -> None:
+    @staticmethod
+    def test_confidence_is_always_0_9(tmp_path: Path) -> None:
         """Regex-stage findings always have confidence 0.9."""
         rules = [
             {
@@ -482,7 +500,8 @@ class TestFindingFields:
         assert len(findings) == 1
         assert findings[0].confidence == 0.9
 
-    def test_stage_field_set_to_regex(self, tmp_path: Path) -> None:
+    @staticmethod
+    def test_stage_field_set_to_regex(tmp_path: Path) -> None:
         """Finding.stage is always ``"regex"``."""
         rules = [
             {
@@ -505,7 +524,8 @@ class TestFindingFields:
 class TestSmokeWithRealRules:
     """Smoke test: load the real V14 rules and scan a suspicious snippet."""
 
-    def test_real_rules_scan_snippet(self) -> None:
+    @staticmethod
+    def test_real_rules_scan_snippet() -> None:
         """Multiple real V14 rules fire against a deliberately malicious snippet."""
         stage = RegexStage()
 
@@ -548,7 +568,8 @@ class TestSmokeWithRealRules:
 class TestTextFileScanning:
     """.txt files are scanned with ``text``-language rules. .log files are NOT scanned."""
 
-    def test_txt_file_scanned_with_text_rules(self, tmp_path: Path) -> None:
+    @staticmethod
+    def test_txt_file_scanned_with_text_rules(tmp_path: Path) -> None:
         """A .txt file with an AWS access key triggers a text rule."""
         rules = [
             {
@@ -575,7 +596,8 @@ class TestTextFileScanning:
         assert findings[0].evidence is not None
         assert _FAKE_AWS_KEY in findings[0].evidence
 
-    def test_log_file_NOT_scanned(self, tmp_path: Path) -> None:
+    @staticmethod
+    def test_log_file_NOT_scanned(tmp_path: Path) -> None:
         """A .log file is not scanned (only .txt gets text-language rules)."""
         rules = [
             {
@@ -930,7 +952,8 @@ class TestRegexConsolidation:
 class TestCaseInsensitiveDangerousApi:
     """Existing relaxed rules must report upper/mixed-case API names."""
 
-    def test_real_rules_flag_uppercase_variants(self) -> None:
+    @staticmethod
+    def test_real_rules_flag_uppercase_variants() -> None:
         rules_path = (
             Path(__file__).resolve().parents[2] / "src" / "configs"
             / "stages"

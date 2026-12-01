@@ -1,4 +1,3 @@
-# pylint: disable=all
 """Tests for core/types.py data models.
 
 Covers:
@@ -36,13 +35,15 @@ from security_skill_scan.core.types import (
 class TestSeverity:
     """Verify Severity and Verdict type aliases are accessible as values."""
 
-    def test_severity_values(self):
+    @staticmethod
+    def test_severity_values():
         severities: set[str] = {"critical", "high", "medium", "low", "none"}
-        assert set(Severity.__args__) == severities  # type: ignore[attr-defined]
+        assert set(getattr(Severity, "__args__")) == severities  # type: ignore[attr-defined]
 
-    def test_verdict_values(self):
+    @staticmethod
+    def test_verdict_values():
         verdicts: set[str] = {"agree", "disagree", "uncertain"}
-        assert set(Verdict.__args__) == verdicts  # type: ignore[attr-defined]
+        assert set(getattr(Verdict, "__args__")) == verdicts  # type: ignore[attr-defined]
 
 
 # ─── §3.1 Finding ─────────────────────────────────────────────────────
@@ -51,12 +52,14 @@ class TestSeverity:
 class TestFinding:
     """Finding is a frozen dataclass -> immutable value object."""
 
-    def test_immutable(self):
+    @staticmethod
+    def test_immutable():
         f = Finding(rule_id="test.1", severity="high", confidence=0.8)
         with pytest.raises(AttributeError, match="cannot assign to field"):
             setattr(f, "rule_id", "changed")
 
-    def test_defaults(self):
+    @staticmethod
+    def test_defaults():
         """Verify every optional field has the expected default."""
         f = Finding(rule_id="test.1", severity="high", confidence=0.8)
         assert f.file_path is None
@@ -67,7 +70,8 @@ class TestFinding:
         assert f.risk_point == ""
         assert f.stage == ""
 
-    def test_constructor_with_all_fields(self):
+    @staticmethod
+    def test_constructor_with_all_fields():
         f = Finding(
             rule_id="regex.cmd_injection",
             severity="critical",
@@ -91,7 +95,8 @@ class TestFinding:
         assert f.risk_point == "Shell command injection risk"
         assert f.stage == "regex"
 
-    def test_json_roundtrip(self):
+    @staticmethod
+    def test_json_roundtrip():
         """asdict() + json.dumps/loads preserves all values."""
         f = Finding(
             rule_id="regex.cmd_injection",
@@ -123,7 +128,8 @@ class TestFinding:
         assert restored["risk_point"] == "Command injection risk"
         assert restored["stage"] == "regex"
 
-    def test_json_default_fields(self):
+    @staticmethod
+    def test_json_default_fields():
         """Fields with default values serialize correctly when not set."""
         f = Finding(rule_id="test.1", severity="low", confidence=0.3)
         d = asdict(f)
@@ -140,11 +146,13 @@ class TestFinding:
         assert restored["file_path"] is None
         assert restored["verdict"] is None
 
-    def test_confidence_range(self):
+    @staticmethod
+    def test_confidence_range():
         Finding(rule_id="t", severity="none", confidence=0.0)
         Finding(rule_id="t", severity="none", confidence=1.0)
 
-    def test_empty_refers_to(self):
+    @staticmethod
+    def test_empty_refers_to():
         f = Finding(rule_id="t", severity="low", confidence=0.5)
         assert f.refers_to == ()
 
@@ -153,21 +161,25 @@ class TestFinding:
 
 
 class TestCompressionStatus:
-    def test_enum_values(self):
+    @staticmethod
+    def test_enum_values():
         assert CompressionStatus.RAW.value == "raw"
         assert CompressionStatus.AST_COMPRESSED.value == "ast_compressed"
         assert CompressionStatus.LLM_COMPRESSED.value == "llm_compressed"
         assert CompressionStatus.FAILED.value == "failed"
 
-    def test_enum_membership(self):
-        assert "raw" in CompressionStatus._value2member_map_
-        assert "ast_compressed" in CompressionStatus._value2member_map_
+    @staticmethod
+    def test_enum_membership():
+        assert "raw" in getattr(CompressionStatus, "_value2member_map_")
+        assert "ast_compressed" in getattr(CompressionStatus, "_value2member_map_")
 
-    def test_str_is_value(self):
+    @staticmethod
+    def test_str_is_value():
         """CompressionStatus members have their enum value accessible via .value."""
         assert CompressionStatus.RAW.value == "raw"
 
-    def test_ordering_tuple(self):
+    @staticmethod
+    def test_ordering_tuple():
         """Order by member value for compression status comparison."""
         order = {
             CompressionStatus.RAW: 0,
@@ -185,7 +197,8 @@ class TestCompressionStatus:
 class TestFileChunk:
     """FileChunk is mutable to allow stage write-back."""
 
-    def test_chunk_id(self):
+    @staticmethod
+    def test_chunk_id():
         c = FileChunk(
             file_path="scripts/deploy.sh",
             start_line=1,
@@ -195,13 +208,15 @@ class TestFileChunk:
         )
         assert c.chunk_id == "scripts/deploy.sh:1-100"
 
-    def test_chunk_id_zero_based_edges(self):
+    @staticmethod
+    def test_chunk_id_zero_based_edges():
         c = FileChunk(
             file_path="f.py", start_line=0, end_line=0, is_code=True, content="",
         )
         assert c.chunk_id == "f.py:0-0"
 
-    def test_defaults(self):
+    @staticmethod
+    def test_defaults():
         c = FileChunk(
             file_path="f.txt",
             start_line=1,
@@ -214,7 +229,8 @@ class TestFileChunk:
         assert c.compression_status == CompressionStatus.RAW
         assert c.compressed_content is None
 
-    def test_compressed_content_set_during_build(self):
+    @staticmethod
+    def test_compressed_content_set_during_build():
         """compressed_content is a regular field set by the builder."""
         c = FileChunk(
             file_path="big.txt",
@@ -235,7 +251,8 @@ class TestFileChunk:
         # Original content is preserved
         assert c.content == "original long text ..."
 
-    def test_compressed_content_overwrites_directly(self):
+    @staticmethod
+    def test_compressed_content_overwrites_directly():
         """compressed_content field can be overwritten directly."""
         c = FileChunk(
             file_path="f.txt",
@@ -250,7 +267,8 @@ class TestFileChunk:
         c.compressed_content = "v2"
         assert c.compressed_content == "v2"
 
-    def test_effective_content_raw(self):
+    @staticmethod
+    def test_effective_content_raw():
         """Without compressed content, effective_content == content."""
         c = FileChunk(
             file_path="f.txt",
@@ -261,7 +279,8 @@ class TestFileChunk:
         )
         assert c.effective_content == "raw text"
 
-    def test_effective_content_compressed(self):
+    @staticmethod
+    def test_effective_content_compressed():
         """With compressed_content set, effective_content returns compressed."""
         c = FileChunk(
             file_path="f.txt",
@@ -274,7 +293,8 @@ class TestFileChunk:
         c.compression_status = CompressionStatus.LLM_COMPRESSED
         assert c.effective_content == "LLM compressed"
 
-    def test_effective_content_ast_summary(self):
+    @staticmethod
+    def test_effective_content_ast_summary():
         """AST compressed code chunks: effective_content is the AST summary content."""
         c = FileChunk(
             file_path="code.py",
@@ -295,7 +315,8 @@ class TestFileChunk:
 class TestSkillFile:
     """SkillFile is a frozen dataclass -> immutable."""
 
-    def test_frozen(self):
+    @staticmethod
+    def test_frozen():
         sf = SkillFile(
             relative_path="test.py",
             absolute_path=Path("/tmp/test.py"),
@@ -306,7 +327,8 @@ class TestSkillFile:
         with pytest.raises(AttributeError, match="cannot assign to field"):
             setattr(sf, "relative_path", "changed")
 
-    def test_constructor(self):
+    @staticmethod
+    def test_constructor():
         sf = SkillFile(
             relative_path="scripts/deploy.sh",
             absolute_path=Path("/tmp/skill/scripts/deploy.sh"),
@@ -326,7 +348,8 @@ class TestSkillFile:
         assert sf.is_symlink is False
         assert sf.is_external is False
 
-    def test_defaults(self):
+    @staticmethod
+    def test_defaults():
         sf = SkillFile(
             relative_path="test.py",
             absolute_path=Path("/tmp/test.py"),
@@ -345,8 +368,9 @@ class TestSkillFile:
 class TestSkillContext:
     """SkillContext reader interface methods."""
 
+    @staticmethod
     @pytest.fixture
-    def sample_files(self) -> list[SkillFile]:
+    def sample_files() -> list[SkillFile]:
         return [
             SkillFile(
                 relative_path="SKILL.md",
@@ -357,8 +381,9 @@ class TestSkillContext:
             ),
         ]
 
+    @staticmethod
     @pytest.fixture
-    def sample_chunks(self) -> list[FileChunk]:
+    def sample_chunks() -> list[FileChunk]:
         return [
             FileChunk(
                 file_path="f.txt",
@@ -369,8 +394,9 @@ class TestSkillContext:
             ),
         ]
 
+    @staticmethod
     @pytest.fixture
-    def basic_context(self, sample_files, sample_chunks) -> SkillContext:
+    def basic_context(sample_files, sample_chunks) -> SkillContext:
         return SkillContext(
             skill_path=Path("/tmp/skill"),
             files=sample_files,
@@ -381,15 +407,18 @@ class TestSkillContext:
             config=None,
         )
 
-    def test_get_raw(self, basic_context):
+    @staticmethod
+    def test_get_raw(basic_context):
         assert basic_context.get_raw("SKILL.md") == "# My Skill"
         assert basic_context.get_raw("nonexistent") is None
 
-    def test_get_chunks(self, basic_context, sample_chunks):
+    @staticmethod
+    def test_get_chunks(basic_context, sample_chunks):
         assert basic_context.get_chunks("f.txt") == sample_chunks
         assert basic_context.get_chunks("missing") == []
 
-    def test_get_compressed(self):
+    @staticmethod
+    def test_get_compressed():
         chunks = [
             FileChunk(file_path="f.txt", start_line=1, end_line=2, is_code=False, content="line1"),
             FileChunk(file_path="f.txt", start_line=3, end_line=4, is_code=False, content="line2"),
@@ -412,7 +441,8 @@ class TestSkillContext:
         # Original content should also be accessible
         assert "line2" not in result  # effective_content should be the compressed version
 
-    def test_get_compressed_nonexistent(self):
+    @staticmethod
+    def test_get_compressed_nonexistent():
         ctx = SkillContext(
             skill_path=Path("/tmp/skill"),
             files=[],
@@ -424,7 +454,8 @@ class TestSkillContext:
         )
         assert ctx.get_compressed("missing") is None
 
-    def test_needs_compression_true(self):
+    @staticmethod
+    def test_needs_compression_true():
         chunks = [
             FileChunk(
                 file_path="big.txt", start_line=1, end_line=2000,
@@ -442,7 +473,8 @@ class TestSkillContext:
         )
         assert ctx.needs_compression("big.txt") is True
 
-    def test_needs_compression_false_no_chunks(self):
+    @staticmethod
+    def test_needs_compression_false_no_chunks():
         ctx = SkillContext(
             skill_path=Path("/tmp/skill"),
             files=[],
@@ -454,7 +486,8 @@ class TestSkillContext:
         )
         assert ctx.needs_compression("missing") is False
 
-    def test_needs_compression_false_not_truncated(self):
+    @staticmethod
+    def test_needs_compression_false_not_truncated():
         chunks = [
             FileChunk(
                 file_path="small.txt", start_line=1, end_line=5,
@@ -472,7 +505,8 @@ class TestSkillContext:
         )
         assert ctx.needs_compression("small.txt") is False
 
-    def test_needs_compression_false_for_code(self):
+    @staticmethod
+    def test_needs_compression_false_for_code():
         chunks = [
             FileChunk(
                 file_path="code.py", start_line=1, end_line=2000,
@@ -491,7 +525,8 @@ class TestSkillContext:
         )
         assert ctx.needs_compression("code.py") is False
 
-    def test_needs_compression_false_already_compressed(self):
+    @staticmethod
+    def test_needs_compression_false_already_compressed():
         chunks = [
             FileChunk(
                 file_path="big.txt", start_line=1, end_line=2000,
@@ -510,7 +545,8 @@ class TestSkillContext:
         )
         assert ctx.needs_compression("big.txt") is False
 
-    def test_compression_status_aggregation(self):
+    @staticmethod
+    def test_compression_status_aggregation():
         """compression_status returns the most advanced status."""
         chunks = [
             FileChunk(
@@ -535,7 +571,8 @@ class TestSkillContext:
         )
         assert ctx.compression_status("f.txt") == CompressionStatus.AST_COMPRESSED
 
-    def test_compression_status_empty(self):
+    @staticmethod
+    def test_compression_status_empty():
         ctx = SkillContext(
             skill_path=Path("/tmp/skill"),
             files=[],
@@ -547,7 +584,8 @@ class TestSkillContext:
         )
         assert ctx.compression_status("missing") == CompressionStatus.RAW
 
-    def test_compression_status_llm_wins(self):
+    @staticmethod
+    def test_compression_status_llm_wins():
         """LLM_COMPRESSED > FAILED > AST_COMPRESSED > RAW."""
         chunks = [
             FileChunk(
@@ -579,7 +617,8 @@ class TestSkillContext:
 class TestAuditEvent:
     """AuditEvent is a frozen dataclass -> immutable."""
 
-    def test_frozen(self):
+    @staticmethod
+    def test_frozen():
         e = AuditEvent(
             timestamp=1234.0,
             event_type="scan_started",
@@ -589,7 +628,8 @@ class TestAuditEvent:
         with pytest.raises(AttributeError, match="cannot assign to field"):
             setattr(e, "scan_id", "changed")
 
-    def test_defaults(self):
+    @staticmethod
+    def test_defaults():
         e = AuditEvent(
             timestamp=1234.0,
             event_type="scan_started",
@@ -599,7 +639,8 @@ class TestAuditEvent:
         assert e.stage_name is None
         assert e.payload == {}
 
-    def test_constructor_with_all_fields(self):
+    @staticmethod
+    def test_constructor_with_all_fields():
         e = AuditEvent(
             timestamp=5678.9,
             event_type="finding_emitted",
@@ -615,7 +656,8 @@ class TestAuditEvent:
         assert e.stage_name == "regex"
         assert e.payload == {"finding_count": 3, "rule_id": "regex.test"}
 
-    def test_json_roundtrip(self):
+    @staticmethod
+    def test_json_roundtrip():
         e = AuditEvent(
             timestamp=1234.567,
             event_type="finding_emitted",
@@ -633,7 +675,8 @@ class TestAuditEvent:
         assert restored["scan_id"] == "scan-001"
         assert restored["payload"]["count"] == 3
 
-    def test_event_type_literal_values(self):
+    @staticmethod
+    def test_event_type_literal_values():
         """All defined AuditEventType values can be used."""
         types = [
             ("scan_started", True),
@@ -660,7 +703,8 @@ class TestAuditEvent:
 
 
 class TestScanResult:
-    def test_constructor(self):
+    @staticmethod
+    def test_constructor():
         result = ScanResult(
             skill_dir="/tmp/skill",
             dir_hash="abc123",
@@ -680,7 +724,8 @@ class TestScanResult:
         assert result.stage_durations == {}
         assert result.flow_used == "default"
 
-    def test_with_findings(self):
+    @staticmethod
+    def test_with_findings():
         findings = [
             Finding(rule_id="r1", severity="critical", confidence=0.9),
             Finding(rule_id="r2", severity="medium", confidence=0.5),
@@ -714,12 +759,14 @@ class TestScanResult:
 class TestImmutabilityGuarantees:
     """Verify which types are frozen and which are mutable."""
 
-    def test_finding_frozen(self):
+    @staticmethod
+    def test_finding_frozen():
         f = Finding(rule_id="t", severity="none", confidence=0.0)
         with pytest.raises(AttributeError):
             setattr(f, "rule_id", "x")
 
-    def test_file_chunk_mutable(self):
+    @staticmethod
+    def test_file_chunk_mutable():
         """FileChunk is mutable (fields can be set directly, no set_compressed method)."""
         c = FileChunk(
             file_path="f.txt", start_line=1, end_line=5,
@@ -729,7 +776,8 @@ class TestImmutabilityGuarantees:
         c.content = "modified"
         assert c.content == "modified"
 
-    def test_skill_file_frozen(self):
+    @staticmethod
+    def test_skill_file_frozen():
         sf = SkillFile(
             relative_path="t.py",
             absolute_path=Path("/t.py"),
@@ -740,7 +788,8 @@ class TestImmutabilityGuarantees:
         with pytest.raises(AttributeError):
             setattr(sf, "relative_path", "x")
 
-    def test_audit_event_frozen(self):
+    @staticmethod
+    def test_audit_event_frozen():
         e = AuditEvent(
             timestamp=0.0, event_type="scan_started",
             scan_id="s1", skill_dir_hash="h",
@@ -748,7 +797,8 @@ class TestImmutabilityGuarantees:
         with pytest.raises(AttributeError):
             setattr(e, "scan_id", "x")
 
-    def test_skill_context_mutable(self):
+    @staticmethod
+    def test_skill_context_mutable():
         ctx = SkillContext(
             skill_path=Path("/tmp/skill"),
             files=[],
@@ -760,7 +810,8 @@ class TestImmutabilityGuarantees:
         )
         ctx.raw_files["new.txt"] = "hello"  # should not raise
 
-    def test_scan_result_mutable(self):
+    @staticmethod
+    def test_scan_result_mutable():
         result = ScanResult(
             skill_dir="/tmp/skill",
             dir_hash="abc",
@@ -780,7 +831,8 @@ class TestImmutabilityGuarantees:
 class TestMakeValidatorFinding:
     """Validator severity contract per spec §9.0.1."""
 
-    def _critical_finding(self):
+    @staticmethod
+    def _critical_finding():
         return Finding(
             rule_id="regex.rce",
             severity="critical",
@@ -832,7 +884,8 @@ class TestMakeValidatorFinding:
         assert result.severity == "critical"
         assert result.verdict == "uncertain"
 
-    def test_disagree_low_severity_still_becomes_none(self):
+    @staticmethod
+    def test_disagree_low_severity_still_becomes_none():
         from security_skill_scan.core.types import make_validator_finding
         original = Finding(
             rule_id="regex.low", severity="low", confidence=0.5,

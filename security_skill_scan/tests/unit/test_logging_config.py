@@ -1,4 +1,3 @@
-# pylint: disable=all
 """Tests for config loader and structlog configuration."""
 from __future__ import annotations
 
@@ -9,18 +8,22 @@ from security_skill_scan.stages.config_loader import _expand_env_vars, load_llm_
 
 
 class TestExpandEnvVars:
-    def test_no_expansion_in_literal(self):
+    @staticmethod
+    def test_no_expansion_in_literal():
         assert _expand_env_vars("hello world") == "hello world"
 
-    def test_expand_existing_var(self, monkeypatch):
+    @staticmethod
+    def test_expand_existing_var(monkeypatch):
         monkeypatch.setenv("MY_VAR", "expanded")
         assert _expand_env_vars("${MY_VAR:-default}") == "expanded"
 
-    def test_use_default_when_var_missing(self, monkeypatch):
+    @staticmethod
+    def test_use_default_when_var_missing(monkeypatch):
         monkeypatch.delenv("MISSING_VAR", raising=False)
         assert _expand_env_vars("${MISSING_VAR:-fallback}") == "fallback"
 
-    def test_recursive_dict_expansion(self, monkeypatch):
+    @staticmethod
+    def test_recursive_dict_expansion(monkeypatch):
         monkeypatch.setenv("API_KEY", "secret123")
         result = _expand_env_vars({
             "base_url": "http://localhost:8000",
@@ -31,7 +34,8 @@ class TestExpandEnvVars:
 
 
 class TestLoadLLMConfig:
-    def test_loads_default_config(self):
+    @staticmethod
+    def test_loads_default_config():
         config = load_llm_config()
         assert "base_url" in config
         assert "api_key" in config
@@ -41,7 +45,8 @@ class TestLoadLLMConfig:
         assert config["max_concurrency"] == 1
         assert config["timeout_seconds"] == 180
 
-    def test_expands_env_vars_in_config(self, monkeypatch):
+    @staticmethod
+    def test_expands_env_vars_in_config(monkeypatch):
         monkeypatch.setenv("LLM_MODEL", "test-model-xyz")
         config = load_llm_config()
         # The default config has a hardcoded model name (not an env-var
@@ -49,17 +54,20 @@ class TestLoadLLMConfig:
         assert isinstance(config["model"], str)
         assert len(config["model"]) > 0
 
-    def test_missing_file_raises(self, tmp_path):
+    @staticmethod
+    def test_missing_file_raises(tmp_path):
         with pytest.raises(FileNotFoundError):
             load_llm_config(tmp_path / "nonexistent.yaml")
 
 
 class TestLogging:
-    def test_get_logger_returns_structlog(self):
+    @staticmethod
+    def test_get_logger_returns_structlog():
         logger = get_logger("test")
         assert logger is not None
 
-    def test_configure_logging_does_not_raise(self):
+    @staticmethod
+    def test_configure_logging_does_not_raise():
         # Should not raise
         configure_logging("INFO")
         configure_logging("DEBUG")

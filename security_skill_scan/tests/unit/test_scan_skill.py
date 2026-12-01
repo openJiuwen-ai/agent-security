@@ -1,4 +1,3 @@
-# pylint: disable=all
 """The ``scan_skill`` entry point — the front door for a skill target.
 
 A skill is a target whose declaration document (``SKILL.md``) is injected

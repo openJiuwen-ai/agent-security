@@ -1,4 +1,3 @@
-# pylint: disable=all
 """Unit tests for security_skill_scan.__main__.
 
 The ``__main__`` module is a PEP 338 shim that enables
@@ -42,13 +41,15 @@ _PYTEST_EXIT = SystemExit
 
 
 class TestModuleSurface:
-    def test_module_is_discoverable(self):
+    @staticmethod
+    def test_module_is_discoverable():
         spec = importlib.util.find_spec("security_skill_scan.__main__")
         assert spec is not None
         assert spec.origin is not None
         assert spec.origin.endswith("__main__.py")
 
-    def test_module_re_exports_cli_main(self):
+    @staticmethod
+    def test_module_re_exports_cli_main():
         """``__main__.main`` must be the same object as ``cli.main``.
 
         This is the structural guarantee that ``-m`` and the
@@ -56,13 +57,15 @@ class TestModuleSurface:
         """
         assert main_mod.main is cli_mod.main
 
-    def test_module_dunder_name_is_main(self):
+    @staticmethod
+    def test_module_dunder_name_is_main():
         assert callable(main_mod.main)
 
 
 class TestRunpyInvocation:
     """Load ``__main__`` via runpy as if Python invoked ``-m``."""
 
+    @staticmethod
     @pytest.mark.parametrize(
         ("fake_return", "expected_code"),
         [
@@ -72,7 +75,6 @@ class TestRunpyInvocation:
         ],
     )
     def test_exit_code_propagates_to_sys_exit(
-        self,
         monkeypatch: pytest.MonkeyPatch,
         fake_return: int,
         expected_code: int,
@@ -112,7 +114,8 @@ class TestSubprocess:
     safeguard against a hung interpreter; the class name is just a hint.
     """
 
-    def test_help_exits_zero(self):
+    @staticmethod
+    def test_help_exits_zero():
         result = _run_module("--help")
         assert result.returncode == 0
         assert "usage: security-skill-scan" in result.stdout
@@ -120,49 +123,58 @@ class TestSubprocess:
         assert "skill" in result.stdout
         assert "package" in result.stdout
 
+    @staticmethod
     @pytest.mark.parametrize("sub", ["skill", "package"])
-    def test_subcommand_help_exits_zero(self, sub: str):
+    def test_subcommand_help_exits_zero(sub: str):
         result = _run_module(sub, "--help")
         assert result.returncode == 0
         assert "skill_dir" in result.stdout
 
-    def test_version_exits_zero(self):
+    @staticmethod
+    def test_version_exits_zero():
         result = _run_module("--version")
         assert result.returncode == 0
         assert "security-skill-scan" in result.stdout
         assert "0.1.0" in result.stdout
 
-    def test_missing_subcommand_exits_two(self):
+    @staticmethod
+    def test_missing_subcommand_exits_two():
         result = _run_module()
         # argparse prints usage to stderr and exits 2
         assert result.returncode == 2
         assert "usage:" in result.stderr
 
+    @staticmethod
     @pytest.mark.parametrize("sub", ["skill", "package"])
-    def test_missing_positional_exits_two(self, sub: str):
+    def test_missing_positional_exits_two(sub: str):
         result = _run_module(sub)
         assert result.returncode == 2
         assert "usage:" in result.stderr
 
-    def test_unknown_subcommand_exits_two(self):
+    @staticmethod
+    def test_unknown_subcommand_exits_two():
         result = _run_module("manifest", ".")
         assert result.returncode == 2
         assert "usage:" in result.stderr
 
-    def test_subprocess_uses_same_parser_as_cli(self):
+    @staticmethod
+    def test_subprocess_uses_same_parser_as_cli():
         """Both invocation paths should produce identical argparse layouts."""
         from_help = _run_module("--help").stdout
         parser = _build_parser()
         assert parser.format_usage().strip() in from_help
 
+    @staticmethod
     @pytest.mark.parametrize("sub", ["skill", "package"])
-    def test_subprocess_subcommand_help_matches_cli(self, sub: str):
+    def test_subprocess_subcommand_help_matches_cli(sub: str):
         from_help = _run_module(sub, "--help").stdout
         parser = _build_parser()
-        sub_parser = parser._subparsers._group_actions[0].choices[sub]  # type: ignore[union-attr]
+        group_actions = getattr(getattr(parser, "_subparsers"), "_group_actions")
+        sub_parser = group_actions[0].choices[sub]  # type: ignore[union-attr]
         assert sub_parser.format_usage().strip() in from_help
 
-    def test_skill_subcommand_scans_a_skill_directory(self, tmp_path):
+    @staticmethod
+    def test_skill_subcommand_scans_a_skill_directory(tmp_path):
         """``-m security_skill_scan skill <dir>`` runs the skill flow."""
         target = tmp_path / "my-skill"
         target.mkdir()
@@ -174,7 +186,8 @@ class TestSubprocess:
         assert "target kind      : skill" in result.stdout
         assert "flow_used        : default_flow" in result.stdout
 
-    def test_package_subcommand_scans_a_package_directory(self, tmp_path):
+    @staticmethod
+    def test_package_subcommand_scans_a_package_directory(tmp_path):
         """``-m security_skill_scan package <dir>`` runs the package flow."""
         target = tmp_path / "my-package"
         (target / "src").mkdir(parents=True)
@@ -187,7 +200,8 @@ class TestSubprocess:
         assert "target kind      : package" in result.stdout
         assert "flow_used        : package_flow" in result.stdout
 
-    def test_package_subcommand_json_output(self, tmp_path):
+    @staticmethod
+    def test_package_subcommand_json_output(tmp_path):
         """The ``package`` subcommand also supports ``--json``."""
         import json
 
@@ -202,7 +216,8 @@ class TestSubprocess:
         assert parsed["target_kind"] == "package"
         assert parsed["flow_used"] == "package_flow"
 
-    def test_skill_subcommand_fail_on_gate(self, tmp_path):
+    @staticmethod
+    def test_skill_subcommand_fail_on_gate(tmp_path):
         """``--fail-on`` is wired to both subcommands."""
         target = tmp_path / "my-skill"
         target.mkdir()

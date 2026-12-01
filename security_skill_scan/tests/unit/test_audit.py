@@ -1,4 +1,3 @@
-# pylint: disable=all
 """Comprehensive tests for the audit subsystem.
 
 Covers:
@@ -61,23 +60,28 @@ def emitter() -> AuditEmitter:
 class TestAuditSubscriberProtocol:
     """Verify that the Protocol is runtime-checkable."""
 
-    def test_protocol_is_runtime_checkable(self) -> None:
+    @staticmethod
+    def test_protocol_is_runtime_checkable() -> None:
         assert hasattr(AuditSubscriber, "__instancecheck__")
 
-    def test_sync_callback_is_subscriber(self) -> None:
+    @staticmethod
+    def test_sync_callback_is_subscriber() -> None:
         sub = SyncCallback(lambda e: None)
         assert isinstance(sub, AuditSubscriber)
 
-    def test_async_queue_subscriber_is_subscriber(self) -> None:
+    @staticmethod
+    def test_async_queue_subscriber_is_subscriber() -> None:
         sub = AsyncQueueSubscriber()
         assert isinstance(sub, AuditSubscriber)
 
-    def test_ss_bridge_is_subscriber(self) -> None:
+    @staticmethod
+    def test_ss_bridge_is_subscriber() -> None:
         """SSEBridge conforms to AuditSubscriber (on_event takes AuditEvent)."""
         bridge = SSEBridge()
         assert isinstance(bridge, AuditSubscriber)
 
-    def test_plain_object_is_not_subscriber(self) -> None:
+    @staticmethod
+    def test_plain_object_is_not_subscriber() -> None:
         assert not isinstance(42, AuditSubscriber)
         assert not isinstance("string", AuditSubscriber)
 
@@ -86,13 +90,15 @@ class TestAuditSubscriberProtocol:
 
 
 class TestSyncCallback:
-    def test_forwards_event(self, sample_event: AuditEvent) -> None:
+    @staticmethod
+    def test_forwards_event(sample_event: AuditEvent) -> None:
         collected: list[AuditEvent] = []
         sub = SyncCallback(collected.append)
         sub.on_event(sample_event)
         assert collected == [sample_event]
 
-    def test_multiple_events(self) -> None:
+    @staticmethod
+    def test_multiple_events() -> None:
         collected: list[AuditEvent] = []
         sub = SyncCallback(collected.append)
         e1 = AuditEvent(timestamp=1.0, event_type="scan_started", scan_id="s1", skill_dir_hash="h1")
@@ -101,7 +107,8 @@ class TestSyncCallback:
         sub.on_event(e2)
         assert collected == [e1, e2]
 
-    def test_wraps_lambda(self) -> None:
+    @staticmethod
+    def test_wraps_lambda() -> None:
         results: list[str] = []
         sub = SyncCallback(lambda e: results.append(e.event_type))
         sub.on_event(AuditEvent(timestamp=0.0, event_type="scan_started", scan_id="s", skill_dir_hash="h"))
@@ -173,7 +180,8 @@ class TestAsyncQueueSubscriber:
 
 
 class TestSSEBridge:
-    def test_register_and_broadcast(self, sample_event: AuditEvent) -> None:
+    @staticmethod
+    def test_register_and_broadcast(sample_event: AuditEvent) -> None:
         bridge = SSEBridge()
         received: list[dict] = []
 
@@ -183,7 +191,8 @@ class TestSSEBridge:
         expected = asdict(sample_event)
         assert received == [expected]
 
-    def test_multiple_subscribers(self, sample_event: AuditEvent) -> None:
+    @staticmethod
+    def test_multiple_subscribers(sample_event: AuditEvent) -> None:
         bridge = SSEBridge()
         r1: list[dict] = []
         r2: list[dict] = []
@@ -196,7 +205,8 @@ class TestSSEBridge:
         assert r1 == [expected]
         assert r2 == [expected]
 
-    def test_failing_subscriber_does_not_block_others(self, sample_event: AuditEvent) -> None:
+    @staticmethod
+    def test_failing_subscriber_does_not_block_others(sample_event: AuditEvent) -> None:
         bridge = SSEBridge()
         good: list[dict] = []
 
@@ -213,7 +223,8 @@ class TestSSEBridge:
         expected = asdict(sample_event)
         assert good == [expected]
 
-    def test_unregister_removes_callback(self, sample_event: AuditEvent) -> None:
+    @staticmethod
+    def test_unregister_removes_callback(sample_event: AuditEvent) -> None:
         bridge = SSEBridge()
         received: list[dict] = []
 
@@ -224,7 +235,8 @@ class TestSSEBridge:
 
         assert received == []
 
-    def test_unregister_missing_is_silent(self) -> None:
+    @staticmethod
+    def test_unregister_missing_is_silent() -> None:
         bridge = SSEBridge()
         # Should not raise
         bridge.unregister(lambda _: None)
@@ -234,14 +246,16 @@ class TestSSEBridge:
 
 
 class TestAuditEmitter:
-    def test_emit_adds_to_history(self, emitter: AuditEmitter) -> None:
+    @staticmethod
+    def test_emit_adds_to_history(emitter: AuditEmitter) -> None:
         emitter.emit("scan_started", skill_dir="/tmp/test")
         assert len(emitter.history()) == 1
 
         emitter.emit("scan_completed", overall_risk_level="low")
         assert len(emitter.history()) == 2
 
-    def test_history_returns_shallow_copy(self, emitter: AuditEmitter) -> None:
+    @staticmethod
+    def test_history_returns_shallow_copy(emitter: AuditEmitter) -> None:
         emitter.emit("scan_started")
         hist = emitter.history()
         hist.append(
@@ -255,7 +269,8 @@ class TestAuditEmitter:
         # Original should still have 1
         assert len(emitter.history()) == 1
 
-    def test_emit_sets_timestamp(self, emitter: AuditEmitter) -> None:
+    @staticmethod
+    def test_emit_sets_timestamp(emitter: AuditEmitter) -> None:
         import time
 
         before = time.time()
@@ -264,13 +279,15 @@ class TestAuditEmitter:
         event = emitter.history()[0]
         assert before <= event.timestamp <= after
 
-    def test_emit_passes_payload(self, emitter: AuditEmitter) -> None:
+    @staticmethod
+    def test_emit_passes_payload(emitter: AuditEmitter) -> None:
         emitter.emit("stage_started", stage="regex", level=0)
         event = emitter.history()[0]
         assert event.stage_name == "regex"
         assert event.payload == {"level": 0}
 
-    def test_emit_forwards_to_sync_subscriber(self) -> None:
+    @staticmethod
+    def test_emit_forwards_to_sync_subscriber() -> None:
         collected: list[AuditEvent] = []
         sub = SyncCallback(collected.append)
         em = AuditEmitter(subscribers=[sub])
@@ -285,12 +302,14 @@ class TestAuditEmitter:
         event = await sub.queue.get()
         assert event.event_type == "scan_started"
 
-    def test_subscriber_isolation(self) -> None:
+    @staticmethod
+    def test_subscriber_isolation() -> None:
         """A failing subscriber should not block other subscribers."""
         collected: list[AuditEvent] = []
 
         class FailingSubscriber:
-            def on_event(self, event: AuditEvent) -> None:
+            @staticmethod
+            def on_event(event: AuditEvent) -> None:
                 msg = "oops"
                 raise RuntimeError(msg)
 
@@ -300,16 +319,19 @@ class TestAuditEmitter:
 
         assert len(collected) == 1
 
-    def test_subscriber_isolation_multiple_failures(self) -> None:
+    @staticmethod
+    def test_subscriber_isolation_multiple_failures() -> None:
         """Multiple failing subscribers should all be handled."""
 
         class Fail1:
-            def on_event(self, event: AuditEvent) -> None:
+            @staticmethod
+            def on_event(event: AuditEvent) -> None:
                 msg = "fail1"
                 raise ValueError(msg)
 
         class Fail2:
-            def on_event(self, event: AuditEvent) -> None:
+            @staticmethod
+            def on_event(event: AuditEvent) -> None:
                 msg = "fail2"
                 raise TypeError(msg)
 
@@ -318,18 +340,21 @@ class TestAuditEmitter:
         em.emit("scan_started")
         assert len(collected) == 1
 
-    def test_no_subscribers(self, emitter: AuditEmitter) -> None:
+    @staticmethod
+    def test_no_subscribers(emitter: AuditEmitter) -> None:
         """Emit should work with no subscribers."""
         emitter.emit("scan_started")
         assert len(emitter.history()) == 1
 
-    def test_empty_subscribers_list(self) -> None:
+    @staticmethod
+    def test_empty_subscribers_list() -> None:
         """Explicit empty list should work."""
         em = AuditEmitter(subscribers=[])
         em.emit("scan_started")
         assert len(em.history()) == 1
 
-    def test_emitted_event_type(self, emitter: AuditEmitter) -> None:
+    @staticmethod
+    def test_emitted_event_type(emitter: AuditEmitter) -> None:
         for et in [
             "scan_started",
             "scan_completed",
@@ -351,13 +376,15 @@ class TestAuditEmitter:
 class TestScanContext:
     """Verify ContextVar-based scan context isolation."""
 
-    def test_default_is_unknown(self, emitter: AuditEmitter) -> None:
+    @staticmethod
+    def test_default_is_unknown(emitter: AuditEmitter) -> None:
         emitter.emit("scan_started")
         event = emitter.history()[0]
         assert event.scan_id == "unknown"
         assert event.skill_dir_hash == "unknown"
 
-    def test_set_scan_context_applies_to_emitter(self) -> None:
+    @staticmethod
+    def test_set_scan_context_applies_to_emitter() -> None:
         token = set_scan_context("scan-42", "deadbeef")
         try:
             em = AuditEmitter()
@@ -368,7 +395,8 @@ class TestScanContext:
         finally:
             reset_scan_context(token)
 
-    def test_reset_scan_context_restores_previous(self) -> None:
+    @staticmethod
+    def test_reset_scan_context_restores_previous() -> None:
         token1 = set_scan_context("scan-1", "hash-1")
 
         em1 = AuditEmitter()
@@ -392,7 +420,8 @@ class TestScanContext:
         em4.emit("scan_started")
         assert em4.history()[0].scan_id == "unknown"
 
-    def test_context_isolation_across_async_tasks(self) -> None:
+    @staticmethod
+    def test_context_isolation_across_async_tasks() -> None:
         """Each asyncio.Task should have its own scan context."""
 
         async def scan(scan_id: str, dir_hash: str, results: list[str]) -> None:
@@ -413,13 +442,15 @@ class TestScanContext:
 
         asyncio.run(run())
 
-    def test_set_scan_context_returns_token_tuple(self) -> None:
+    @staticmethod
+    def test_set_scan_context_returns_token_tuple() -> None:
         token = set_scan_context("s1", "h1")
         assert isinstance(token, tuple)
         assert len(token) == 2
         reset_scan_context(token)
 
-    def test_scan_context_with_none_values(self, emitter: AuditEmitter) -> None:
+    @staticmethod
+    def test_scan_context_with_none_values(emitter: AuditEmitter) -> None:
         """Setting None should result in 'unknown' in emitted events."""
         token = set_scan_context(None, None)
         try:
@@ -437,13 +468,15 @@ class TestScanContext:
 class TestAuditInit:
     """Verify that ``audit.__init__`` re-exports the expected names."""
 
-    def test_audit_imports_event_types(self) -> None:
+    @staticmethod
+    def test_audit_imports_event_types() -> None:
         from security_skill_scan.audit import AuditEvent, AuditEventType
 
         assert AuditEvent is not None
         assert AuditEventType is not None
 
-    def test_audit_imports_subscribers(self) -> None:
+    @staticmethod
+    def test_audit_imports_subscribers() -> None:
         from security_skill_scan.audit import (
             AsyncQueueSubscriber,
             AuditSubscriber,
@@ -456,7 +489,8 @@ class TestAuditInit:
         assert SSEBridge is not None
         assert AuditSubscriber is not None
 
-    def test_audit_imports_emitter_and_context(self) -> None:
+    @staticmethod
+    def test_audit_imports_emitter_and_context() -> None:
         from security_skill_scan.audit import (
             AuditEmitter,
             reset_scan_context,
@@ -467,7 +501,8 @@ class TestAuditInit:
         assert set_scan_context is not None
         assert reset_scan_context is not None
 
-    def test_audit_all_defined(self) -> None:
+    @staticmethod
+    def test_audit_all_defined() -> None:
         import security_skill_scan.audit as audit_mod
 
         expected = {
@@ -481,7 +516,7 @@ class TestAuditInit:
             "set_scan_context",
             "reset_scan_context",
         }
-        assert set(audit_mod.__all__) == expected
+        assert set(getattr(audit_mod, "__all__")) == expected
 
 
 # ─── Smoke test ───────────────────────────────────────────────────────────

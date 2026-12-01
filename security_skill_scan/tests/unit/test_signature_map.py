@@ -1,4 +1,3 @@
-# pylint: disable=all
 """Tests for readers/_signature_map.py — global signature map (Strategy A).
 
 Covers:
@@ -134,7 +133,8 @@ def make_skill_context(skill_path: Path) -> SkillContext:
 
 
 class TestSignature:
-    def test_fields(self):
+    @staticmethod
+    def test_fields():
         sig = Signature(
             kind="function",
             name="foo",
@@ -148,28 +148,33 @@ class TestSignature:
         assert sig.line == 5
         assert sig.signature == "def foo(a: int) -> bool"
 
-    def test_frozen(self):
+    @staticmethod
+    def test_frozen():
         sig = Signature(kind="import", name="os", file_path="x.py", line=1, signature="import os")
         with pytest.raises(AttributeError):
             sig.name = "sys"  # type: ignore[misc]
 
-    def test_kind_literal(self):
+    @staticmethod
+    def test_kind_literal():
         for k in ("import", "function", "class", "method"):
             sig = Signature(kind=k, name="x", file_path="x.py", line=1, signature="x")
             assert sig.kind == k
 
 
 class TestSignatureMap:
-    def test_fields(self, minimal_signature_map):
+    @staticmethod
+    def test_fields(minimal_signature_map):
         sm = minimal_signature_map
         assert len(sm.signatures) == 3
         assert sm.header_text == "import os\ndef greet(name: str) -> str\nclass Greeter(Base)"
 
-    def test_frozen(self, minimal_signature_map):
+    @staticmethod
+    def test_frozen(minimal_signature_map):
         with pytest.raises(AttributeError):
             minimal_signature_map.signatures = []  # type: ignore[misc]
 
-    def test_empty(self):
+    @staticmethod
+    def test_empty():
         sm = SignatureMap(signatures=[], header_text="")
         assert sm.signatures == []
         assert sm.header_text == ""
@@ -181,7 +186,8 @@ class TestSignatureMap:
 
 
 class TestBuildSignatureMapPython:
-    def test_imports(self, tmp_skill_dir):
+    @staticmethod
+    def test_imports(tmp_skill_dir):
         ctx = make_skill_context(tmp_skill_dir)
         sm = build_signature_map(ctx)
         py_sigs = [s for s in sm.signatures if s.file_path == "main.py"]
@@ -190,7 +196,8 @@ class TestBuildSignatureMapPython:
         assert "os" in names
         assert "Path" in names
 
-    def test_functions(self, tmp_skill_dir):
+    @staticmethod
+    def test_functions(tmp_skill_dir):
         ctx = make_skill_context(tmp_skill_dir)
         sm = build_signature_map(ctx)
         py_sigs = [s for s in sm.signatures if s.file_path == "main.py"]
@@ -198,7 +205,8 @@ class TestBuildSignatureMapPython:
         names = {s.name for s in func_sigs}
         assert "greet" in names
 
-    def test_function_signature_string(self, tmp_skill_dir):
+    @staticmethod
+    def test_function_signature_string(tmp_skill_dir):
         ctx = make_skill_context(tmp_skill_dir)
         sm = build_signature_map(ctx)
         greet = next(
@@ -207,7 +215,8 @@ class TestBuildSignatureMapPython:
         # Should contain the def line without the colon
         assert greet.signature == "def greet(name: str) -> str"
 
-    def test_classes(self, tmp_skill_dir):
+    @staticmethod
+    def test_classes(tmp_skill_dir):
         ctx = make_skill_context(tmp_skill_dir)
         sm = build_signature_map(ctx)
         py_sigs = [s for s in sm.signatures if s.file_path == "main.py"]
@@ -215,7 +224,8 @@ class TestBuildSignatureMapPython:
         names = {s.name for s in class_sigs}
         assert "Greeter" in names
 
-    def test_class_signature(self, tmp_skill_dir):
+    @staticmethod
+    def test_class_signature(tmp_skill_dir):
         ctx = make_skill_context(tmp_skill_dir)
         sm = build_signature_map(ctx)
         greeter = next(
@@ -223,7 +233,8 @@ class TestBuildSignatureMapPython:
         )
         assert greeter.signature == "class Greeter"
 
-    def test_async_function(self, tmp_path):
+    @staticmethod
+    def test_async_function(tmp_path):
         f = tmp_path / "async_mod.py"
         f.write_text(
             "import asyncio\n\n"
@@ -236,7 +247,8 @@ class TestBuildSignatureMapPython:
         assert fetch.kind == "function"
         assert "async def fetch" in fetch.signature
 
-    def test_import_from(self, tmp_path):
+    @staticmethod
+    def test_import_from(tmp_path):
         f = tmp_path / "imp.py"
         f.write_text("from typing import Optional, List\nfrom os.path import join\n")
         ctx = make_skill_context(tmp_path)
@@ -246,7 +258,8 @@ class TestBuildSignatureMapPython:
         assert any("from typing import Optional, List" in t for t in texts)
         assert any("from os.path import join" in t for t in texts)
 
-    def test_import_as(self, tmp_path):
+    @staticmethod
+    def test_import_as(tmp_path):
         f = tmp_path / "alias.py"
         f.write_text("import numpy as np\n")
         ctx = make_skill_context(tmp_path)
@@ -254,14 +267,16 @@ class TestBuildSignatureMapPython:
         sigs = [s for s in sm.signatures if s.kind == "import"]
         assert any("np" in s.signature for s in sigs)
 
-    def test_syntax_error_returns_empty(self, tmp_path):
+    @staticmethod
+    def test_syntax_error_returns_empty(tmp_path):
         f = tmp_path / "broken.py"
         f.write_text("def foo( invalid syntax }}}{{{")
         ctx = make_skill_context(tmp_path)
         sm = build_signature_map(ctx)
         assert len(sm.signatures) == 0
 
-    def test_empty_file(self, tmp_path):
+    @staticmethod
+    def test_empty_file(tmp_path):
         f = tmp_path / "empty.py"
         f.write_text("")
         ctx = make_skill_context(tmp_path)
@@ -276,28 +291,32 @@ class TestBuildSignatureMapPython:
 
 
 class TestBuildSignatureMapJavaScript:
-    def test_function_detected(self, tmp_skill_dir):
+    @staticmethod
+    def test_function_detected(tmp_skill_dir):
         ctx = make_skill_context(tmp_skill_dir)
         sm = build_signature_map(ctx)
         js_sigs = [s for s in sm.signatures if s.file_path == "utils.js"]
         assert any(s.name == "add" for s in js_sigs)
 
-    def test_import_detected(self, tmp_skill_dir):
+    @staticmethod
+    def test_import_detected(tmp_skill_dir):
         ctx = make_skill_context(tmp_skill_dir)
         sm = build_signature_map(ctx)
         js_sigs = [s for s in sm.signatures if s.file_path == "utils.js"]
         assert any(s.kind == "import" for s in js_sigs)
 
-    def test_arrow_function_detected(self, tmp_skill_dir):
+    @staticmethod
+    def test_arrow_function_detected(tmp_skill_dir):
         ctx = make_skill_context(tmp_skill_dir)
         sm = build_signature_map(ctx)
         js_sigs = [s for s in sm.signatures if s.file_path == "utils.js"]
         assert any("double" in s.name for s in js_sigs)
 
-    def test_regex_fallback(self, tmp_skill_dir, monkeypatch):
+    @staticmethod
+    def test_regex_fallback(tmp_skill_dir, monkeypatch):
         from security_skill_scan.readers import _signature_map
         # Disable tree-sitter by making parser return None
-        original = _signature_map._get_tree_sitter_parser
+        original = getattr(_signature_map, "_get_tree_sitter_parser")
         monkeypatch.setattr(
             _signature_map, "_get_tree_sitter_parser",
             lambda ext: None,
@@ -309,7 +328,8 @@ class TestBuildSignatureMapJavaScript:
 
 
 class TestBuildSignatureMapTypeScript:
-    def test_function_detected(self, tmp_path):
+    @staticmethod
+    def test_function_detected(tmp_path):
         f = tmp_path / "greet.ts"
         f.write_text(
             "import { greet } from './helpers';\n"
@@ -323,7 +343,8 @@ class TestBuildSignatureMapTypeScript:
         names = {s.name for s in ts_sigs}
         assert "formatName" in names
 
-    def test_class_detected(self, tmp_path):
+    @staticmethod
+    def test_class_detected(tmp_path):
         f = tmp_path / "store.ts"
         f.write_text(
             "class Store<T> {\n"
@@ -338,7 +359,8 @@ class TestBuildSignatureMapTypeScript:
 
 
 class TestBuildSignatureMapBash:
-    def test_functions_detected(self, tmp_skill_dir):
+    @staticmethod
+    def test_functions_detected(tmp_skill_dir):
         ctx = make_skill_context(tmp_skill_dir)
         sm = build_signature_map(ctx)
         sh_sigs = [s for s in sm.signatures if s.file_path == "run.sh"]
@@ -346,7 +368,8 @@ class TestBuildSignatureMapBash:
         assert "backup" in names
         assert "cleanup" in names
 
-    def test_regex_fallback(self, tmp_skill_dir, monkeypatch):
+    @staticmethod
+    def test_regex_fallback(tmp_skill_dir, monkeypatch):
         from security_skill_scan.readers import _signature_map
         monkeypatch.setattr(
             _signature_map, "_get_tree_sitter_parser",
@@ -365,7 +388,8 @@ class TestBuildSignatureMapBash:
 
 
 class TestHeaderForChunk:
-    def test_python_style(self, minimal_signature_map):
+    @staticmethod
+    def test_python_style(minimal_signature_map):
         chunk = FileChunk(
             file_path="mod.py", start_line=1, end_line=10,
             is_code=True, content="x = 1\n",
@@ -377,7 +401,8 @@ class TestHeaderForChunk:
         assert "# class Greeter(Base)" in header
         assert header.endswith("# === end signatures ===\n")
 
-    def test_javascript_style(self, minimal_signature_map):
+    @staticmethod
+    def test_javascript_style(minimal_signature_map):
         chunk = FileChunk(
             file_path="app.js", start_line=1, end_line=10,
             is_code=True, content="const x = 1;\n",
@@ -388,7 +413,8 @@ class TestHeaderForChunk:
         assert "// def greet(name: str) -> str" in header
         assert header.endswith("// === end signatures ===\n")
 
-    def test_typescript_style(self, minimal_signature_map):
+    @staticmethod
+    def test_typescript_style(minimal_signature_map):
         chunk = FileChunk(
             file_path="app.ts", start_line=1, end_line=10,
             is_code=True, content="const x: number = 1;\n",
@@ -396,7 +422,8 @@ class TestHeaderForChunk:
         header = header_for_chunk(chunk, minimal_signature_map, language="typescript")
         assert header.startswith("// === skill signatures ===")
 
-    def test_bash_style(self, minimal_signature_map):
+    @staticmethod
+    def test_bash_style(minimal_signature_map):
         chunk = FileChunk(
             file_path="script.sh", start_line=1, end_line=10,
             is_code=True, content="echo hi\n",
@@ -404,7 +431,8 @@ class TestHeaderForChunk:
         header = header_for_chunk(chunk, minimal_signature_map, language="bash")
         assert header.startswith("# === skill signatures ===")
 
-    def test_tsx_style(self, minimal_signature_map):
+    @staticmethod
+    def test_tsx_style(minimal_signature_map):
         chunk = FileChunk(
             file_path="comp.tsx", start_line=1, end_line=10,
             is_code=True, content="const x = 1;\n",
@@ -412,7 +440,8 @@ class TestHeaderForChunk:
         header = header_for_chunk(chunk, minimal_signature_map, language="tsx")
         assert header.startswith("// === skill signatures ===")
 
-    def test_language_inferred_from_chunk(self):
+    @staticmethod
+    def test_language_inferred_from_chunk():
         sig_map = SignatureMap(signatures=[], header_text="")
         chunk = FileChunk(
             file_path="foo.py", start_line=1, end_line=5,
@@ -428,7 +457,8 @@ class TestHeaderForChunk:
         header2 = header_for_chunk(chunk2, sig_map)
         assert header2.startswith("// ===")
 
-    def test_empty_signature_map(self):
+    @staticmethod
+    def test_empty_signature_map():
         sig_map = SignatureMap(signatures=[], header_text="")
         chunk = FileChunk(
             file_path="mod.py", start_line=1, end_line=5,
@@ -444,7 +474,8 @@ class TestHeaderForChunk:
 
 
 class TestTokenCapTrimming:
-    def test_fits_within_cap(self, minimal_signature_map):
+    @staticmethod
+    def test_fits_within_cap(minimal_signature_map):
         chunk = FileChunk(
             file_path="mod.py", start_line=1, end_line=10,
             is_code=True, content="x = 1\n",
@@ -453,7 +484,8 @@ class TestTokenCapTrimming:
         assert "# import os" in injected.content
         assert "# def greet(name: str) -> str" in injected.content
 
-    def test_trim_with_low_cap(self):
+    @staticmethod
+    def test_trim_with_low_cap():
         """Very small token cap should drop all but essential signatures."""
         sig_map = SignatureMap(
             signatures=[
@@ -475,7 +507,8 @@ class TestTokenCapTrimming:
         assert "# === skill signatures ===" in injected.content
         assert "# === end signatures ===" in injected.content
 
-    def test_priority_order(self):
+    @staticmethod
+    def test_priority_order():
         """Imports should be kept over functions, functions over classes."""
         sig_map = SignatureMap(
             signatures=[
@@ -496,7 +529,8 @@ class TestTokenCapTrimming:
         assert "def foo" not in content
         assert "class MyClass" not in content
 
-    def test_zero_cap_still_has_markers(self, minimal_signature_map):
+    @staticmethod
+    def test_zero_cap_still_has_markers(minimal_signature_map):
         chunk = FileChunk(
             file_path="mod.py", start_line=1, end_line=10,
             is_code=True, content="x = 1\n",
@@ -513,7 +547,8 @@ class TestTokenCapTrimming:
 
 
 class TestApplySignatureInjection:
-    def test_returns_new_chunk(self, minimal_signature_map):
+    @staticmethod
+    def test_returns_new_chunk(minimal_signature_map):
         chunk = FileChunk(
             file_path="mod.py", start_line=5, end_line=10,
             is_code=True, content="x = 1\ny = 2\n",
@@ -523,7 +558,8 @@ class TestApplySignatureInjection:
         assert injected.file_path == chunk.file_path
         assert injected.is_code == chunk.is_code
 
-    def test_header_prepended(self, minimal_signature_map):
+    @staticmethod
+    def test_header_prepended(minimal_signature_map):
         chunk = FileChunk(
             file_path="mod.py", start_line=1, end_line=3,
             is_code=True, content="x = 1\n",
@@ -532,7 +568,8 @@ class TestApplySignatureInjection:
         assert injected.content.startswith("# === skill signatures ===")
         assert injected.content.endswith("x = 1\n")
 
-    def test_original_content_preserved(self, minimal_signature_map):
+    @staticmethod
+    def test_original_content_preserved(minimal_signature_map):
         chunk = FileChunk(
             file_path="mod.py", start_line=1, end_line=3,
             is_code=True, content="x = 1\ny = 2\n",
@@ -541,7 +578,8 @@ class TestApplySignatureInjection:
         assert "x = 1" in injected.content
         assert "y = 2" in injected.content
 
-    def test_start_line_unchanged(self, minimal_signature_map):
+    @staticmethod
+    def test_start_line_unchanged(minimal_signature_map):
         chunk = FileChunk(
             file_path="mod.py", start_line=10, end_line=20,
             is_code=True, content="z = 3\n",
@@ -550,7 +588,8 @@ class TestApplySignatureInjection:
         assert injected.start_line == 10
         assert injected.end_line == 20
 
-    def test_header_lines_stored(self, minimal_signature_map):
+    @staticmethod
+    def test_header_lines_stored(minimal_signature_map):
         chunk = FileChunk(
             file_path="mod.py", start_line=1, end_line=3,
             is_code=True, content="x = 1\n",
@@ -560,14 +599,16 @@ class TestApplySignatureInjection:
         # header: "===...", 3 sig lines, "===...", ends with \n = 5 lines
         assert lines == 5
 
-    def test_non_injected_chunk_returns_zero_header_lines(self):
+    @staticmethod
+    def test_non_injected_chunk_returns_zero_header_lines():
         chunk = FileChunk(
             file_path="mod.py", start_line=1, end_line=3,
             is_code=True, content="x = 1\n",
         )
         assert get_header_lines(chunk) == 0
 
-    def test_ast_summary_preserved(self, minimal_signature_map):
+    @staticmethod
+    def test_ast_summary_preserved(minimal_signature_map):
         chunk = FileChunk(
             file_path="mod.py", start_line=1, end_line=3,
             is_code=True, content="x = 1\n",
@@ -583,21 +624,25 @@ class TestApplySignatureInjection:
 
 
 class TestRemapInjectedLine:
-    def test_line_in_header_returns_zero(self):
+    @staticmethod
+    def test_line_in_header_returns_zero():
         assert remap_injected_line(1, 5) == 0
         assert remap_injected_line(3, 5) == 0
         assert remap_injected_line(5, 5) == 0
 
-    def test_line_after_header(self):
+    @staticmethod
+    def test_line_after_header():
         assert remap_injected_line(6, 5) == 1
         assert remap_injected_line(10, 5) == 5
         assert remap_injected_line(100, 5) == 95
 
-    def test_zero_header_lines(self):
+    @staticmethod
+    def test_zero_header_lines():
         assert remap_injected_line(1, 0) == 1
         assert remap_injected_line(5, 0) == 5
 
-    def test_end_to_end_with_chunk(self, minimal_signature_map):
+    @staticmethod
+    def test_end_to_end_with_chunk(minimal_signature_map):
         """Line 1 of injected chunk's original content should map back."""
         chunk = FileChunk(
             file_path="mod.py", start_line=10, end_line=12,
@@ -611,7 +656,8 @@ class TestRemapInjectedLine:
         # Map to actual file line: chunk.start_line + original_line_1_in_chunk - 1
         assert chunk.start_line + original_line_1_in_chunk - 1 == 10
 
-    def test_header_only_line_returns_zero(self, minimal_signature_map):
+    @staticmethod
+    def test_header_only_line_returns_zero(minimal_signature_map):
         chunk = FileChunk(
             file_path="mod.py", start_line=1, end_line=3,
             is_code=True, content="x = 1\n",
@@ -629,19 +675,22 @@ class TestRemapInjectedLine:
 
 
 class TestBuildSignatureMapE2E:
-    def test_all_files_scanned(self, tmp_skill_dir):
+    @staticmethod
+    def test_all_files_scanned(tmp_skill_dir):
         ctx = make_skill_context(tmp_skill_dir)
         sm = build_signature_map(ctx)
         assert len(sm.signatures) >= 6  # 3 py + 2 js + 2 sh (at minimum)
 
-    def test_header_text_concatenated(self, tmp_skill_dir):
+    @staticmethod
+    def test_header_text_concatenated(tmp_skill_dir):
         ctx = make_skill_context(tmp_skill_dir)
         sm = build_signature_map(ctx)
         assert sm.header_text  # non-empty
         assert "import os" in sm.header_text
         assert "def greet" in sm.header_text
 
-    def test_inject_into_all_chunks(self, tmp_skill_dir):
+    @staticmethod
+    def test_inject_into_all_chunks(tmp_skill_dir):
         ctx = make_skill_context(tmp_skill_dir)
         sm = build_signature_map(ctx)
         for rel_path, chunks in ctx.chunks.items():
@@ -651,7 +700,8 @@ class TestBuildSignatureMapE2E:
                 assert injected.file_path == chunk.file_path
                 assert injected.start_line == chunk.start_line
 
-    def test_line_remapping_roundtrip(self, tmp_skill_dir):
+    @staticmethod
+    def test_line_remapping_roundtrip(tmp_skill_dir):
         """Verify that after injection we can map back to original lines."""
         ctx = make_skill_context(tmp_skill_dir)
         sm = build_signature_map(ctx)
