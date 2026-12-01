@@ -32,6 +32,7 @@ Algorithm (port from jiuwenswarm V14 ``audit_skill.py:cmd_aggregate``):
 from __future__ import annotations
 
 import logging
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
@@ -139,6 +140,9 @@ def _legacy_config() -> _ActiveConfig:
 
 
 _ACTIVE: _ActiveConfig = _legacy_config()
+_CONTEXT_CONFIG: ContextVar[_ActiveConfig | None] = ContextVar(
+    "security_skill_scan_summary_config", default=None
+)
 
 
 # ─── YAML parsing helpers ───────────────────────────────────────────────────
@@ -225,6 +229,9 @@ def _apply_summary_config(
         severity_weights=dict(severity_weights),
         thresholds=risk_thresholds,
     )
+    # Publish the snapshot to the current scan's context so concurrent
+    # skill/package scans do not read each other's global configuration.
+    _CONTEXT_CONFIG.set(_ACTIVE)
     _ACTIVE_BUCKETS.clear()
     _ACTIVE_BUCKETS.update(buckets)
     _ACTIVE_CAPS.clear()
@@ -560,7 +567,7 @@ class SummaryStage:
         # Capture the active config once: another scan running concurrently
         # may reconfigure the module mid-run; this stage then keeps scoring
         # under the config that was active when it started.
-        cfg = _ACTIVE
+        cfg = _CONTEXT_CONFIG.get() or _ACTIVE
         risk_score, components = _compute_risk_score(all_findings, cfg)
         severity = _map_severity(risk_score, cfg)
         avg_confidence = _average_confidence(all_findings)
