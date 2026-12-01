@@ -98,6 +98,11 @@ had actually found something it could not fit into the old 400-character limit.
 """
 
 
+def _is_percentage_score(value: float, percent: bool) -> bool:
+    """Whether *value* is a whole-number percentage in (1, 100]."""
+    return 1.0 < value <= 100.0 and (percent or value.is_integer())
+
+
 def _normalize_confidence(raw: Any) -> float | None:
     """Coerce common LLM confidence spellings to a float in [0, 1]."""
     percent = False
@@ -121,7 +126,7 @@ def _normalize_confidence(raw: Any) -> float | None:
     # Accept whole-number percentages (85, 85.0) but reject fractional
     # values already outside [0, 1] — 1.5 is much more likely a malformed
     # score than 1.5%.
-    if value > 1.0 and value <= 100.0 and (percent or value.is_integer()):
+    if _is_percentage_score(value, percent):
         value /= 100.0
     return value if 0.0 <= value <= 1.0 else None
 
