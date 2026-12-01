@@ -24,11 +24,11 @@ class ScanRequest(BaseModel):
     scans a *skill*, ``POST /package-scans`` scans a *package*.
 
     Attributes:
-        user_flow: Optional path to a user flow YAML file.
+        user_flow: Optional name/path of a YAML flow in the bundled flow directory.
     """
 
     user_flow: str | None = Field(
-        None, description="Optional path to a user flow YAML file"
+        None, description="Optional YAML flow path inside the bundled flow directory"
     )
 
 

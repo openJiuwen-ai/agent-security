@@ -11,6 +11,7 @@ completed scans within a process.
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -36,6 +37,8 @@ class ScanEntry:
     """Background task, kept so DELETE /scans/{id} can cancel it."""
     work_dir: Path | None = None
     """Temporary upload/extraction directory owned by the scan task."""
+    completed_at: float | None = None
+    """Monotonic completion time, used for lazy eviction."""
 
 
 class ScanRegistry:
@@ -50,9 +53,30 @@ class ScanRegistry:
         await registry.unregister("abc-123")
     """
 
+    _MAX_COMPLETED = 128
+    _COMPLETED_TTL_SECONDS = 3600.0
+
     def __init__(self) -> None:
         self._scans: dict[str, ScanEntry] = {}
         self._lock = asyncio.Lock()
+
+    def _evict_locked(self) -> None:
+        """Drop expired/completed entries; caller must hold the lock."""
+        now = time.monotonic()
+        for scan_id, entry in list(self._scans.items()):
+            if (
+                entry.done
+                and entry.completed_at is not None
+                and now - entry.completed_at > self._COMPLETED_TTL_SECONDS
+            ):
+                self._scans.pop(scan_id, None)
+        completed = [
+            (entry.completed_at or 0.0, scan_id)
+            for scan_id, entry in self._scans.items()
+            if entry.done
+        ]
+        for _, scan_id in sorted(completed)[: max(0, len(completed) - self._MAX_COMPLETED)]:
+            self._scans.pop(scan_id, None)
 
     async def register(self, entry: ScanEntry) -> None:
         """Register a new scan entry.
@@ -61,6 +85,7 @@ class ScanRegistry:
             entry: The ``ScanEntry`` to register.
         """
         async with self._lock:
+            self._evict_locked()
             self._scans[entry.scan_id] = entry
 
     async def get(self, scan_id: str) -> ScanEntry | None:
@@ -73,6 +98,7 @@ class ScanRegistry:
             The ``ScanEntry``, or ``None`` if not found.
         """
         async with self._lock:
+            self._evict_locked()
             return self._scans.get(scan_id)
 
     async def unregister(self, scan_id: str) -> None:
@@ -96,6 +122,8 @@ class ScanRegistry:
             if entry:
                 entry.result = result
                 entry.done = True
+                entry.completed_at = time.monotonic()
+                self._evict_locked()
 
     async def append_events(
         self, scan_id: str, events: list[AuditEvent]

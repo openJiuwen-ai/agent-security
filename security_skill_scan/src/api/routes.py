@@ -27,6 +27,7 @@ optional ``user_flow`` form field.  They return ``202`` immediately.
 
 Spec §8.3 — Error responses:
 - 400 ``invalid_archive`` — upload is empty, not a ZIP, or unsafe
+- 400 ``invalid_user_flow`` — user_flow escapes the bundled flow directory
 - 404 ``scan_not_found`` — scan_id not found
 - 500 ``internal`` — unexpected internal error
 
@@ -154,13 +155,13 @@ async def create_scan(
     Args:
         request: The Starlette ``Request`` (for app state).
         file: The uploaded ZIP archive.
-        user_flow: Optional path to a user flow YAML file.
+        user_flow: Optional path to a YAML flow inside the bundled flow dir.
 
     Returns:
         A dict with ``scan_id``, ``target_kind`` and ``flow_used``.
 
     Raises:
-        HTTPException(400): If the upload is not a readable ZIP archive.
+        HTTPException(400): If the upload or user flow is invalid.
     """
     return await _launch_scan(file, user_flow, request, _SKILL_ENDPOINT)
 
@@ -183,15 +184,33 @@ async def create_package_scan(
     Args:
         request: The Starlette ``Request`` (for app state).
         file: The uploaded ZIP archive.
-        user_flow: Optional path to a user flow YAML file.
+        user_flow: Optional path to a YAML flow inside the bundled flow dir.
 
     Returns:
         A dict with ``scan_id``, ``target_kind`` and ``flow_used``.
 
     Raises:
-        HTTPException(400): If the upload is not a readable ZIP archive.
+        HTTPException(400): If the upload or user flow is invalid.
     """
     return await _launch_scan(file, user_flow, request, _PACKAGE_ENDPOINT)
+
+
+def _validate_user_flow(user_flow: str | None) -> str | None:
+    """Restrict *user_flow* to a YAML file inside the bundled flow directory."""
+    if not user_flow:
+        return None
+    flow_root = DEFAULT_FLOW_PATH.parent.resolve()
+    candidate = Path(user_flow)
+    resolved = candidate.resolve() if candidate.is_absolute() else (flow_root / candidate).resolve()
+    if not resolved.is_relative_to(flow_root) or not resolved.is_file():
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "invalid_user_flow",
+                "details": "user_flow must name a YAML file in the bundled flow directory",
+            },
+        )
+    return str(resolved)
 
 
 async def _launch_scan(
@@ -201,6 +220,7 @@ async def _launch_scan(
     spec: _EndpointSpec,
 ) -> dict[str, str]:
     """Save the upload, register the scan, and run it in the background."""
+    user_flow = _validate_user_flow(user_flow)
     scan_id = str(uuid.uuid4())
     work_dir = Path(tempfile.mkdtemp(prefix=f"skillscan-upload-{scan_id}-"))
     archive_path = work_dir / "input.zip"
@@ -234,7 +254,7 @@ async def _launch_scan(
             )
     except ArchiveError as exc:
         if not defer_cleanup:
-            shutil.rmtree(work_dir, ignore_errors=True)
+            _schedule_rmtree(work_dir)
         raise HTTPException(
             status_code=400,
             detail={"error": "invalid_archive", "details": str(exc)},
@@ -242,7 +262,7 @@ async def _launch_scan(
     except BaseException:
         # Also cleans up when the request is cancelled mid-upload.
         if not defer_cleanup:
-            shutil.rmtree(work_dir, ignore_errors=True)
+            _schedule_rmtree(work_dir)
         raise
 
     registry: ScanRegistry = request.app.state.scan_registry
@@ -253,7 +273,7 @@ async def _launch_scan(
     try:
         await registry.register(entry)
     except BaseException:
-        shutil.rmtree(work_dir, ignore_errors=True)
+        _schedule_rmtree(work_dir)
         raise
 
     # Launch scan in background.  The task removes work_dir in its ``finally``
@@ -276,7 +296,7 @@ async def _launch_scan(
         entry.task.add_done_callback(partial(_release_work_dir, work_dir=work_dir))
     except Exception:
         await registry.unregister(scan_id)
-        shutil.rmtree(work_dir, ignore_errors=True)
+        _schedule_rmtree(work_dir)
         raise
 
     return {
@@ -478,14 +498,7 @@ async def get_scan(scan_id: str, request: Request) -> dict:
         )
 
     if entry.result is None:
-        raise HTTPException(
-            status_code=404,
-            detail={
-                "error": "scan_not_found",
-                "scan_id": scan_id,
-                "details": "Scan has not completed yet",
-            },
-        )
+        return {"scan_id": scan_id, "status": "running"}
 
     return _serialize_result(entry.result)
 

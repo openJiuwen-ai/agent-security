@@ -78,7 +78,7 @@ async def audit_stream_generator(
                     return
                 yield {
                     "event": event.event_type,
-                    "data": json.dumps(asdict(event)),
+                    "data": json.dumps(asdict(event), default=str),
                 }
 
         if scan_done or queue is None:
@@ -121,7 +121,7 @@ async def audit_stream_generator(
 
             yield {
                 "event": payload.get("event_type", "event"),  # type: ignore[union-attr]
-                "data": json.dumps(payload),
+                "data": json.dumps(payload, default=str),
             }
     finally:
         if sse_callback is not None and bridge is not None:

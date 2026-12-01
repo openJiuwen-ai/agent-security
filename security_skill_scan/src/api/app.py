@@ -171,7 +171,7 @@ def create_app(
             status_code=404,
             content={
                 "error": "skill_not_found",
-                "skill_dir": str(exc.filename or exc.args[0] if exc.args else ""),
+                "skill_dir": str(getattr(exc, "filename", None) or (exc.args[0] if exc.args else "")),
             },
         )
 
