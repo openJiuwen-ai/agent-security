@@ -564,7 +564,7 @@ class _DiscoveryRunMixin:
                     break
         if end == -1:
             return None
-        candidate = stripped[start : end + 1]
+        candidate = stripped[start:end + 1]
         try:
             data = json.loads(candidate)
         except json.JSONDecodeError:
