@@ -152,7 +152,7 @@ def _extract_python_signatures(fpath: Path, rel_path: str) -> list[Signature]:
     """Top-level import / function / class extraction via ``ast.parse``."""
     try:
         source = fpath.read_text(errors="ignore")
-    except (OSError, PermissionError):
+    except OSError:
         return []
     try:
         tree = ast.parse(source)
@@ -271,7 +271,7 @@ def _extract_non_python_signatures(
     """Extract signatures for JS / TS / TSX / Bash via tree-sitter or regex."""
     try:
         source = fpath.read_text(errors="ignore")
-    except (OSError, PermissionError):
+    except OSError:
         return []
 
     ts_sigs = _extract_ts_signatures(source, rel_path, ext)

@@ -111,7 +111,7 @@ def _invoke_safely(callback: Callable[[dict], None], payload: dict) -> None:
     try:
         callback(payload)
     except Exception:
-        pass
+        return
 
 
 class SSEBridge:
