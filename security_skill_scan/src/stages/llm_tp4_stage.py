@@ -673,13 +673,17 @@ class LLMTP4Stage:
                 stripped = stripped[: -3].rstrip()
 
         decoder = json.JSONDecoder()
+        found_candidate = False
         for opener in ("{", "["):
             for match in re.finditer(re.escape(opener), stripped):
+                found_candidate = True
                 try:
                     data, _ = decoder.raw_decode(stripped, match.start())
                 except json.JSONDecodeError:
                     continue
                 return data, None
+        if found_candidate:
+            return None, "JSON decode failed"
         return None, "no JSON found"
 
     @staticmethod
