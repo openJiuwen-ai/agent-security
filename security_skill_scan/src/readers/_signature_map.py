@@ -22,7 +22,11 @@ from typing import Literal
 
 from tree_sitter import Node
 
-from security_skill_scan.core.types import FileChunk, SkillContext
+from security_skill_scan.core.types import (
+    CompressionStatus,
+    FileChunk,
+    SkillContext,
+)
 from security_skill_scan.readers._ast_extract import (
     _LANG_MAP,
     _extract_function_name,
@@ -91,23 +95,29 @@ _COMMENT_PREFIX: dict[str, str] = {
 _TS_TOP_LEVEL_TYPES: dict[str, frozenset[str]] = {
     "javascript": frozenset({
         "function_declaration", "class_declaration",
-        "import_statement", "lexical_declaration",
+        "import_statement", "lexical_declaration", "export_statement",
     }),
     "typescript": frozenset({
         "function_declaration", "class_declaration",
         "import_statement", "import_declaration", "lexical_declaration",
+        "export_statement",
     }),
     "tsx": frozenset({
         "function_declaration", "class_declaration",
         "import_statement", "import_declaration", "lexical_declaration",
+        "export_statement",
     }),
     "bash": frozenset({"function_definition"}),
 }
 
 # Regex patterns for text-based fallback extraction.
-_RE_FN = _re.compile(r"^(?:function|const|let|var)\s+([a-zA-Z_$][\w$]*)")
+_RE_FN = _re.compile(
+    r"^(?:export\s+)?(?:function|const|let|var)\s+([a-zA-Z_$][\w$]*)"
+)
 _RE_SH_FN = _re.compile(r"^\s*([a-zA-Z_][\w]*)\s*\(\)")
-_RE_CLASS = _re.compile(r"^\s*class\s+([a-zA-Z_$][\w$]*)")
+_RE_CLASS = _re.compile(
+    r"^\s*(?:export\s+)?class\s+([a-zA-Z_$][\w$]*)"
+)
 _RE_IMPORT = _re.compile(r"^\s*import\s+")
 
 
@@ -305,20 +315,18 @@ def _extract_ts_signatures(
         if child.type not in top_types:
             continue
 
-        if child.type in {"import_statement", "import_declaration"}:
-            _handle_ts_import(child, source_bytes, rel_path, signatures)
-
-        elif child.type == "function_declaration":
-            _handle_ts_function(child, source_bytes, rel_path, signatures)
-
-        elif child.type == "class_declaration":
-            _handle_ts_class(child, source_bytes, rel_path, signatures)
-
-        elif child.type == "function_definition":
-            _handle_ts_function(child, source_bytes, rel_path, signatures)
-
-        elif child.type == "lexical_declaration":
-            _handle_ts_lexical(child, source_bytes, rel_path, signatures)
+        nodes = child.children if child.type == "export_statement" else [child]
+        for node in nodes:
+            if node.type in {"import_statement", "import_declaration"}:
+                _handle_ts_import(node, source_bytes, rel_path, signatures)
+            elif node.type == "function_declaration":
+                _handle_ts_function(node, source_bytes, rel_path, signatures)
+            elif node.type == "class_declaration":
+                _handle_ts_class(node, source_bytes, rel_path, signatures)
+            elif node.type == "function_definition":
+                _handle_ts_function(node, source_bytes, rel_path, signatures)
+            elif node.type == "lexical_declaration":
+                _handle_ts_lexical(node, source_bytes, rel_path, signatures)
 
     return signatures
 
@@ -623,8 +631,8 @@ def apply_signature_injection(
         content=new_content,
         ast_summary=chunk.ast_summary,
         is_truncated=chunk.is_truncated,
-        compression_status=chunk.compression_status,
-        compressed_content=chunk.compressed_content,
+        compression_status=CompressionStatus.RAW,
+        compressed_content=None,
     )
     # Attach metadata for the remapping helper.
     object.__setattr__(new_chunk, "_header_lines", header_lines)

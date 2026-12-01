@@ -29,18 +29,36 @@ _current_dir_hash: ContextVar[str | None] = ContextVar(
 )
 
 _UNKNOWN = "unknown"
+_warned_missing_context = False
+
+
+def _warn_missing_context(name: str) -> None:
+    global _warned_missing_context  # noqa: PLW0603
+    if not _warned_missing_context:
+        _warned_missing_context = True
+        logger.warning(
+            "audit context %s missing (ContextVar not propagated to this "
+            "thread); events will use 'unknown'",
+            name,
+        )
 
 
 def _current_scan_id_fallback() -> str:
     """Return the current ``scan_id`` or ``"unknown"`` if not set."""
     val = _current_scan_id.get()
-    return val if val is not None else _UNKNOWN
+    if val is None:
+        _warn_missing_context("scan_id")
+        return _UNKNOWN
+    return val
 
 
 def _current_dir_hash_fallback() -> str:
     """Return the current ``dir_hash`` or ``"unknown"`` if not set."""
     val = _current_dir_hash.get()
-    return val if val is not None else _UNKNOWN
+    if val is None:
+        _warn_missing_context("dir_hash")
+        return _UNKNOWN
+    return val
 
 
 def set_scan_context(

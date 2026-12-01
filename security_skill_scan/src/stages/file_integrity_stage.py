@@ -139,7 +139,7 @@ class FileIntegrityStage(SyncStage):
                 continue
             if f.extension.lower() in ARCHIVE_EXTENSIONS:
                 continue
-            if not _is_scanned_extension(f.extension):
+            if not _is_scanned_extension(f.extension.lower()):
                 findings.append(
                     Finding(
                         rule_id="file_integrity.unknown_extension",

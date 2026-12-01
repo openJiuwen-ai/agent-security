@@ -138,7 +138,18 @@ class SSEBridge:
 
     def on_event(self, event: AuditEvent) -> None:
         """Broadcast *event* (as dict) to all registered SSE callbacks."""
-        payload = asdict(event)
+        try:
+            payload = asdict(event)
+        except Exception:
+            logger.warning(
+                "failed to serialize audit event for SSE; sending fallback",
+                exc_info=True,
+            )
+            payload = {
+                "event_type": getattr(event, "event_type", "unknown"),
+                "timestamp": str(getattr(event, "timestamp", "")),
+                "error": "event serialization failed",
+            }
         try:
             running = asyncio.get_running_loop()
         except RuntimeError:
