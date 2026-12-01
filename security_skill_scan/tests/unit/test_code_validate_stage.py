@@ -115,7 +115,7 @@ def _build_ctx(
     """
     ctx = MagicMock(spec=SkillContext)
     ctx.warnings: list[str] = []
-    ctx.get_raw.return_value = skill_md
+    ctx.get_raw.side_effect = lambda rel: skill_md if rel == "SKILL.md" else None
     chunks = chunks or {}
     ctx.get_chunks.side_effect = lambda rel: chunks.get(rel, [])
     ctx.chunks = chunks
@@ -376,6 +376,25 @@ class TestSourceRangeHelpers:
         sliced = _slice_source(ctx, [("evil.py", 1, 999)])
         assert "only two lines" in sliced
 
+    @staticmethod
+    def test_slice_source_places_multiple_chunks_at_original_lines(
+        make_chunk: Any
+    ) -> None:
+        first = make_chunk(
+            content="line1\nline2\n", file_path="evil.py",
+            start_line=1, end_line=2,
+        )
+        second = make_chunk(
+            content="line3\nline4\n", file_path="evil.py",
+            start_line=3, end_line=4,
+        )
+        ctx = _build_ctx(chunks={"evil.py": [first, second]})
+        ctx.get_raw.return_value = None
+        sliced = _slice_source(ctx, [("evil.py", 3, 4)])
+        # Joining chunk bodies would insert an extra blank line and select
+        # ``""`` + ``"line3"`` here.
+        assert "--- evil.py:3-4 ---\nline3\nline4" in sliced
+
 
 class TestTraceCallChain:
     """``_trace_call_chain`` collects the evidence ranges a finding needs."""
@@ -632,7 +651,9 @@ class TestSchemaValidation:
             ctx=ctx, upstream={"regex_code": [finding], "semgrep": []}
         )
 
-        assert result == []  # AGREE without severity → invalid → dropped
+        # A malformed AGREE must not erase the underlying finding.
+        assert len(result) == 1
+        assert result[0].verdict == "uncertain"
         assert ctx.warnings  # warning recorded
 
     @pytest.mark.asyncio
@@ -770,6 +791,15 @@ class TestJsonParsing:
         parsed = getattr(CodeValidateStage, "_parse_llm_response")(raw)
         assert parsed == [{"rule_id": "r1"}]
 
+    @staticmethod
+    def test_bracket_inside_string_is_not_a_boundary() -> None:
+        # A naive depth counter would stop at the ``]`` inside ``reason``.
+        raw = '[{"rule_id": "r1", "reason": "use ] then [", "verdict": "DISAGREE"}]'
+        parsed = getattr(CodeValidateStage, "_parse_llm_response")(raw)
+        assert parsed == [{
+            "rule_id": "r1", "reason": "use ] then [", "verdict": "DISAGREE",
+        }]
+
 
 # ─── _validate_entry unit tests ─────────────────────────────────────────────
 
@@ -831,6 +861,36 @@ class TestValidateEntry:
         entry = {
             "rule_id": "r1", "verdict": "AGREE", "severity": "critical",
             "confidence": 1.5, "reason": "x",
+        }
+        parsed, err = _validate_entry(entry, "r1")
+        assert err is not None
+
+    @staticmethod
+    def test_agree_confidence_percent_string_normalized() -> None:
+        entry = {
+            "rule_id": "r1", "verdict": "AGREE", "severity": "Critical",
+            "confidence": "85%", "reason": "x",
+        }
+        parsed, err = _validate_entry(entry, "r1")
+        assert err is None
+        assert parsed["severity"] == "critical"
+        assert parsed["confidence"] == pytest.approx(0.85)
+
+    @staticmethod
+    def test_agree_confidence_percent_number_normalized() -> None:
+        entry = {
+            "rule_id": "r1", "verdict": "AGREE", "severity": "high",
+            "confidence": 85, "reason": "x",
+        }
+        parsed, err = _validate_entry(entry, "r1")
+        assert err is None
+        assert parsed["confidence"] == pytest.approx(0.85)
+
+    @staticmethod
+    def test_agree_confidence_negative_rejected() -> None:
+        entry = {
+            "rule_id": "r1", "verdict": "AGREE", "severity": "high",
+            "confidence": -0.1, "reason": "x",
         }
         parsed, err = _validate_entry(entry, "r1")
         assert err is not None
@@ -1075,6 +1135,26 @@ class TestUpstreamMerging:
 
         assert len(result) == 1
         assert result[0].verdict == "agree"
+
+    @pytest.mark.asyncio
+    async def test_malformed_agree_is_downgraded_not_dropped(
+        self, make_finding: Any, make_chunk: Any
+    ) -> None:
+        finding = make_finding(rule_id="regex.rce")
+        ctx = _build_ctx(chunks={finding.file_path: [make_chunk()]})
+        llm_resp = json.dumps([{
+            "rule_id": "regex.rce", "verdict": "AGREE",
+            "severity": "not-a-severity", "confidence": 0.9, "reason": "x",
+        }])
+        stage = CodeValidateStage()
+        stage._llm = _make_llm_mock(llm_resp)
+
+        result = await stage.run(ctx=ctx, upstream={"regex_code": [finding]})
+
+        assert len(result) == 1
+        assert result[0].verdict == "uncertain"
+        assert result[0].refers_to == ("regex.rce",)
+        assert any("invalid LLM entry" in warning for warning in ctx.warnings)
 
 
 # ─── Reason truncation (evidence clipping, verdict preserved) ───────────────

@@ -555,6 +555,38 @@ class TestSizeBudget:
         assert "dist/demo-1.0-py3-none-any.whl!/pkg/payload.txt" in ctx.chunks
         assert "z.txt" in {ef.relative_path for ef in ctx.excluded_files}
 
+    @staticmethod
+    def test_failed_member_write_is_removed_and_charged(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        archives = import_module(ARCHIVES_MODULE)
+        payload = "print(1)\n" * 10
+        archive = _write_zip(tmp_path / "demo.zip", {"pkg/payload.py": payload})
+        extract_root = tmp_path / "extract"
+        budget = archives.ScanBudget()
+        result = archives.UnpackResult()
+
+        def fail_after_partial(zf, info, dest):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text("partial")
+            raise zipfile.BadZipFile("truncated member")
+
+        monkeypatch.setattr(archives, "_write_member", fail_after_partial)
+        archives._unpack_into(
+            archive,
+            "demo.zip",
+            out_chunks={},
+            out_raw={},
+            budget=budget,
+            extract_root=extract_root,
+            depth=0,
+            result=result,
+        )
+
+        assert budget.used_bytes == len(payload.encode())
+        assert not (extract_root / "pkg" / "payload.py").exists()
+        assert any("could not be read" in warning for warning in result.warnings)
+
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Module surface
