@@ -245,16 +245,19 @@ def _unpack_into(
                 )
                 break
 
+            # Charge the declared size before writing: a member whose stream
+            # fails still leaves a partial file that must not escape the caps.
+            budget.admit(size)
+            declared_total += size
             try:
-                budget.admit(_write_member(zf, info, dest))
+                _write_member(zf, info, dest)
             except _ZIP_ERRORS as exc:
+                dest.unlink(missing_ok=True)
                 result.warnings.append(
                     f"{archive_rel}: member {info.filename!r} could not be read "
                     f"({exc.__class__.__name__})"
                 )
                 continue
-
-            declared_total += size
             nested_key = f"{archive_rel}{ARCHIVE_MEMBER_SEPARATOR}{member_rel}"
             # A zip may legally contain the same name twice.  Overwriting the
             # earlier chunks would let an attacker hide malicious content in

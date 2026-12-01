@@ -98,6 +98,34 @@ had actually found something it could not fit into the old 400-character limit.
 """
 
 
+def _normalize_confidence(raw: Any) -> float | None:
+    """Coerce common LLM confidence spellings to a float in [0, 1]."""
+    percent = False
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, str):
+        text = raw.strip()
+        percent = text.endswith("%")
+        if percent:
+            text = text[:-1].strip()
+        try:
+            value = float(text)
+        except ValueError:
+            return None
+        if percent:
+            value /= 100.0
+    elif isinstance(raw, (int, float)):
+        value = float(raw)
+    else:
+        return None
+    # Accept whole-number percentages (85, 85.0) but reject fractional
+    # values already outside [0, 1] — 1.5 is much more likely a malformed
+    # score than 1.5%.
+    if value > 1.0 and value <= 100.0 and (percent or value.is_integer()):
+        value /= 100.0
+    return value if 0.0 <= value <= 1.0 else None
+
+
 def _validate_entry(
     entry: Any,
     expected_rule_id: str,
@@ -143,25 +171,25 @@ def _validate_entry(
     confidence: Any = None
 
     if verdict == "agree":
-        sev = entry.get("severity")
-        if sev not in _SEVERITY_VALUES:
-            return None, f"AGREE requires severity in {sorted(_SEVERITY_VALUES)}, got {sev!r}"
+        raw_sev = entry.get("severity")
+        sev = raw_sev.strip().lower() if isinstance(raw_sev, str) else raw_sev
+        if not isinstance(sev, str) or sev not in _SEVERITY_VALUES:
+            return None, f"AGREE requires severity in {sorted(_SEVERITY_VALUES)}, got {raw_sev!r}"
         severity = sev
-        conf = entry.get("confidence")
-        if not isinstance(conf, (int, float)) or not (0.0 <= float(conf) <= 1.0):
+        confidence = _normalize_confidence(entry.get("confidence"))
+        if confidence is None:
             return None, "AGREE requires confidence float in [0.0, 1.0]"
-        confidence = float(conf)
     else:
         # DISAGREE / UNCERTAIN: severity/confidence optional; validate if present.
-        sev = entry.get("severity")
-        if sev is not None and sev not in _SEVERITY_VALUES:
-            return None, f"severity {sev!r} not in {sorted(_SEVERITY_VALUES)}"
+        raw_sev = entry.get("severity")
+        sev = raw_sev.strip().lower() if isinstance(raw_sev, str) else raw_sev
+        if sev is not None and (not isinstance(sev, str) or sev not in _SEVERITY_VALUES):
+            return None, f"severity {raw_sev!r} not in {sorted(_SEVERITY_VALUES)}"
         severity = sev
-        conf = entry.get("confidence")
-        if conf is not None:
-            if not isinstance(conf, (int, float)) or not (0.0 <= float(conf) <= 1.0):
-                return None, "confidence must be float in [0.0, 1.0]"
-            confidence = float(conf)
+        raw_conf = entry.get("confidence")
+        confidence = _normalize_confidence(raw_conf) if raw_conf is not None else None
+        if raw_conf is not None and confidence is None:
+            return None, "confidence must be float in [0.0, 1.0]"
 
     return {
         "rule_id": rid,
@@ -245,10 +273,10 @@ def _dedup_ranges(ranges: list[SourceRange]) -> list[SourceRange]:
 def _slice_source(ctx: SkillContext, ranges: list[SourceRange]) -> str:
     """Render source slices for the given ranges, joined for prompt use.
 
-    Source is pulled from chunks (``chunk.content``); when a file is not
-    chunked (e.g. oversized raw) we fall back to ``ctx.get_raw``.  No range is
-    truncated — if a range exceeds chunk bounds we return the chunk's full
-    content.  The caller is expected to have bounded ranges via budget.
+    Full file text is preferred from ``ctx.get_raw``; for chunked-only files
+    each chunk is placed back at its original line offset before slicing.  No
+    range is truncated — if a range exceeds available bounds we return the full
+    text.  The caller is expected to have bounded ranges via budget.
 
     Args:
         ctx: Scan context.
@@ -260,8 +288,19 @@ def _slice_source(ctx: SkillContext, ranges: list[SourceRange]) -> str:
     for f, s, e in ranges:
         chunks = ctx.get_chunks(f)
         if chunks:
-            # Concatenate chunk contents (chunks split a file at line boundaries).
-            full = "\n".join(c.content for c in chunks)
+            raw = ctx.get_raw(f)
+            if raw is not None:
+                full = raw
+            else:
+                # Place each chunk back at its original line offset.  Joining
+                # chunk bodies inserts an extra newline at every boundary and
+                # shifts every finding after the first chunk.
+                slots: dict[int, str] = {}
+                for chunk in chunks:
+                    for offset, line in enumerate(chunk.content.split("\n")):
+                        slots[chunk.start_line + offset] = line
+                last_line = max(slots, default=0)
+                full = "\n".join(slots.get(n, "") for n in range(1, last_line + 1))
         else:
             full = ctx.get_raw(f) or ""
         if not full:
@@ -896,32 +935,17 @@ class CodeValidateStage:
             if stripped.endswith("```"):
                 stripped = stripped[: -3].rstrip()
 
-        # Locate the outermost JSON array via brace matching (tolerates nested
-        # objects inside array entries).
-        start = stripped.find("[")
-        if start == -1:
-            return None
-        depth = 0
-        end = -1
-        for i in range(start, len(stripped)):
-            ch = stripped[i]
-            if ch == "[":
-                depth += 1
-            elif ch == "]":
-                depth -= 1
-                if depth == 0:
-                    end = i
-                    break
-        if end == -1:
-            return None
-        candidate = stripped[start:end + 1]
-        try:
-            data = json.loads(candidate)
-        except json.JSONDecodeError:
-            return None
-        if not isinstance(data, list):
-            return None
-        return [e for e in data if isinstance(e, dict)]
+        # Try every array opener and let the JSON decoder skip string literals
+        # and escapes; naive bracket counting truncates on ``]`` inside prose.
+        decoder = json.JSONDecoder()
+        for match in re.finditer(r"\[", stripped):
+            try:
+                data, _end = decoder.raw_decode(stripped, match.start())
+            except json.JSONDecodeError:
+                continue
+            if isinstance(data, list):
+                return [e for e in data if isinstance(e, dict)]
+        return None
 
     @staticmethod
     def _pair_verdicts_to_findings(
@@ -984,7 +1008,20 @@ class CodeValidateStage:
                 ctx.warnings.append(
                     f"code_validate: invalid LLM entry for {original.rule_id!r}: {err}"
                 )
-                # Drop — do NOT fabricate a verdict for invalid data.
+                if str(entry.get("verdict", "")).strip().lower() == "agree":
+                    # A malformed AGREE must not erase the underlying finding:
+                    # keep it visible as UNCERTAIN rather than dropping it.
+                    results.append(
+                        make_validator_finding(
+                            original,
+                            "uncertain",
+                            rule_id="code_validate.uncertain",
+                            confidence=0.3,
+                            evidence="Malformed AGREE verdict; defaulting to UNCERTAIN.",
+                            risk_point="LLM AGREE verdict could not be validated",
+                            stage="code_validate",
+                        )
+                    )
                 continue
 
             verdict = parsed_entry["verdict"]  # type: ignore[index]
