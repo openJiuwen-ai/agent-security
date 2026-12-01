@@ -19,9 +19,11 @@ are supplied by the caller.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from security_skill_scan.core.errors import SkillNotFoundError
 from security_skill_scan.core.hash import compute_dir_hash
 from security_skill_scan.core.types import (
     CompressionStatus,
@@ -43,6 +45,8 @@ from security_skill_scan.readers._extensions import (
     TEXT_EXTENSIONS,
     extension_of,
 )
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from security_skill_scan.stages.llm_client import LLMClient
@@ -95,7 +99,7 @@ class SkillContextBuilder:
         """
         resolved_root = skill_path.resolve()
         if not resolved_root.is_dir():
-            raise NotADirectoryError(f"Skill directory not found: {skill_path}")
+            raise SkillNotFoundError(f"Skill directory not found: {skill_path}")
 
         files: list[SkillFile] = []
         raw_files: dict[str, str] = {}
@@ -299,7 +303,7 @@ class SkillContextBuilder:
 
         # ── 4. Build extension index ──
         for rel_path, cs in chunks.items():
-            e = Path(rel_path).suffix
+            e = extension_of(rel_path)
             chunks_by_ext.setdefault(e, []).extend(cs)
 
         # ── 5. (Optional) LLM compression of large text chunks ──
@@ -307,7 +311,15 @@ class SkillContextBuilder:
             for _rel_path, cs in chunks.items():
                 for chunk in cs:
                     if chunk.is_truncated and not chunk.is_code and chunk.compression_status == CompressionStatus.RAW:
-                        compressed = await llm_client.compress(chunk.content)
+                        try:
+                            compressed = await llm_client.compress(chunk.content)
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning(
+                                "chunk compression failed for %s: %s",
+                                _rel_path,
+                                exc,
+                            )
+                            continue
                         if compressed is not None:
                             chunk.compressed_content = compressed
                             chunk.compression_status = CompressionStatus.LLM_COMPRESSED

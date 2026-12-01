@@ -177,7 +177,7 @@ class FlowLoader:
             A :class:`FlowConfig` with ``stages`` populated but **without**
             topological levels (call :meth:`load` to produce the full result).
         """
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             try:
                 data = yaml.safe_load(f)
                 raw_stages = (data.get("stages") or []) if data else []
@@ -268,6 +268,18 @@ class FlowLoader:
             FlowValidationError: If any rule is violated.
             StageNotFoundError: If a stage name is not registered (Rule 4).
         """
+        seen: set[str] = set()
+        duplicates: list[str] = []
+        for entry in config.stages:
+            if entry.name in seen:
+                duplicates.append(entry.name)
+            seen.add(entry.name)
+        if duplicates:
+            raise FlowValidationError(
+                f"Duplicate stage names in flow: {sorted(set(duplicates))}. "
+                f"Fix: every stage name must be unique."
+            )
+
         names = {s.name for s in config.stages}
 
         # ── Rule 1: Every stage of the base default must be present ────────

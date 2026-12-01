@@ -7,7 +7,10 @@ Computes a SHA-256 hash of an entire skill directory by concatenating
 from __future__ import annotations
 
 import hashlib
+import logging
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 _HASH_BLOCK_BYTES = 1 << 20
 
@@ -36,14 +39,13 @@ def compute_dir_hash(skill_path: Path) -> str:
             continue
         try:
             rel = str(fpath.relative_to(skill_path))
-            with fpath.open("rb") as fh:
-                hasher.update(rel.encode("utf-8"))
-                hasher.update(b"\0")
-                for block in iter(lambda: fh.read(_HASH_BLOCK_BYTES), b""):
-                    hasher.update(block)
-                hasher.update(b"\0")
-        except (OSError, ValueError):
-            # Permission denied, broken symlink, or path outside root
+            content = fpath.read_bytes()
+        except (OSError, ValueError) as exc:
+            logger.warning("skipping unreadable file %s: %s", fpath, exc)
             continue
+        hasher.update(rel.encode("utf-8"))
+        hasher.update(b"\0")
+        hasher.update(content)
+        hasher.update(b"\0")
 
     return hasher.hexdigest()

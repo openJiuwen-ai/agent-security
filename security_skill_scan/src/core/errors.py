@@ -33,7 +33,7 @@ class StageExecutionError(RuntimeError):
     """
 
 
-class StageNotFoundError(KeyError):
+class StageNotFoundError(FlowValidationError):
     """Requested stage is not registered.
 
     Raised by ``StageRegistry.get()`` or ``FlowLoader`` when a
