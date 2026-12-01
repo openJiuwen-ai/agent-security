@@ -672,38 +672,15 @@ class LLMTP4Stage:
             if stripped.endswith("```"):
                 stripped = stripped[: -3].rstrip()
 
-        start_obj = stripped.find("{")
-        start_arr = stripped.find("[")
-        if start_obj == -1 and start_arr == -1:
-            return None, "no JSON found"
-        if start_obj == -1:
-            start, opener, closer = start_arr, "[", "]"
-        elif start_arr == -1:
-            start, opener, closer = start_obj, "{", "}"
-        elif start_arr < start_obj:
-            start, opener, closer = start_arr, "[", "]"
-        else:
-            start, opener, closer = start_obj, "{", "}"
-
-        depth = 0
-        end = -1
-        for i in range(start, len(stripped)):
-            ch = stripped[i]
-            if ch == opener:
-                depth += 1
-            elif ch == closer:
-                depth -= 1
-                if depth == 0:
-                    end = i
-                    break
-        if end == -1:
-            return None, "no JSON found"
-        candidate = stripped[start:end + 1]
-        try:
-            data = json.loads(candidate)
-        except json.JSONDecodeError:
-            return None, "JSON decode failed"
-        return data, None
+        decoder = json.JSONDecoder()
+        for opener in ("{", "["):
+            for match in re.finditer(re.escape(opener), stripped):
+                try:
+                    data, _ = decoder.raw_decode(stripped, match.start())
+                except json.JSONDecodeError:
+                    continue
+                return data, None
+        return None, "no JSON found"
 
     @staticmethod
     def _derive_severity(

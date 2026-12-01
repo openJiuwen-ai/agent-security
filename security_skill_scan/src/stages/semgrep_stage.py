@@ -239,9 +239,9 @@ class SemgrepStage:
 
         rules = self._rules_path or _default_rules_path()
         if not rules.exists():
-            raise FileNotFoundError(
-                f"Semgrep rules file not found: {rules}"
-            )
+            log.warning("semgrep_rules_not_found", path=str(rules))
+            ctx.warnings.append(f"semgrep rules file not found: {rules}")
+            return findings
 
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
@@ -283,6 +283,12 @@ class SemgrepStage:
                     "semgrep_empty_output",
                     stderr=proc.stderr[:300] if proc.stderr else "",
                 )
+                stderr = proc.stderr or ""
+                if proc.returncode != 0 or stderr.strip():
+                    ctx.warnings.append(
+                        "opengrep/semgrep returned no output "
+                        f"(rc={proc.returncode}): {stderr[:300]}"
+                    )
                 return []
 
             try:
@@ -391,7 +397,7 @@ class SemgrepStage:
                         continue
 
                     severity = _severity_from_ast_grep(
-                        rule.get("severity", "WARNING")
+                        rule.get("severity") or "WARNING"
                     )
                     message = rule.get("message", "")
 
@@ -399,7 +405,18 @@ class SemgrepStage:
                     if not rule_def:
                         continue
 
-                    matched_nodes = self._apply_rule(root, rule_def)
+                    try:
+                        matched_nodes = self._apply_rule(root, rule_def)
+                    except Exception as exc:
+                        log.warning(
+                            "ast_grep_rule_failed",
+                            rule_id=rule_id,
+                            error=str(exc),
+                        )
+                        ctx.warnings.append(
+                            f"ast-grep rule {rule_id} failed: {exc}"
+                        )
+                        continue
 
                     # ── 3a. Post-filter: metavariable_regex ────────────────
                     meta_cfg = rule.get("metavariable_regex")
@@ -555,9 +572,16 @@ class SemgrepStage:
             if not chunks or not chunks[0].is_code:
                 continue
             content = "\n".join(c.content for c in chunks)
-            target = tmp / rel_path
+            target = (tmp / rel_path).resolve()
+            tmp_root = tmp.resolve()
+            if not target.is_relative_to(tmp_root):
+                log.warning("semgrep_chunk_path_escape", path=rel_path)
+                ctx.warnings.append(
+                    f"skipped chunk path outside temp dir: {rel_path}"
+                )
+                continue
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content)
+            target.write_text(content, encoding="utf-8")
 
             remap: dict[int, int] = {}
             cursor = 0
@@ -602,7 +626,8 @@ class SemgrepStage:
         else:
             rel_path = raw_path
 
-        line_number = result.get("start", {}).get("line", 0)
+        start = result.get("start") or {}
+        line_number = start.get("line") or 0
         if line_maps:
             line_number = line_maps.get(rel_path, {}).get(line_number, line_number)
 
