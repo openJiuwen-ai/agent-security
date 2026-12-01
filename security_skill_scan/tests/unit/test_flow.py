@@ -656,7 +656,8 @@ class TestValidationRule5AtLeastOneSink:
     @staticmethod
     def test_validate_chain_validate_to_validate(loader: FlowLoader, tmp_path: Path):
         """validate→validate topology is allowed: a custom validator can depend
-        on another validator rather than detectors directly."""
+        on another validator rather than detectors directly.
+        """
         stages = default_stage_dicts()
         stages.append(
             {"name": "second_validator", "type": "async", "depends_on": ["code_validate"]}
@@ -690,7 +691,8 @@ class TestValidationRule5AtLeastOneSink:
     @staticmethod
     def test_custom_terminal_sink_allowed(loader: FlowLoader, tmp_path: Path):
         """A custom stage with no downstream consumers is a valid sink —
-        no requirement to list it in any other stage's depends_on."""
+        no requirement to list it in any other stage's depends_on.
+        """
         stages = default_stage_dicts()
         stages.append({"name": "orphan", "type": "sync", "depends_on": ["regex_code"]})
         # orphan is a sink (nothing consumes it). Default summary is also a sink.

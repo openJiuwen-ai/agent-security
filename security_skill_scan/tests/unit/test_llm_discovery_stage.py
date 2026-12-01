@@ -547,7 +547,8 @@ class TestJSONParsing:
         self, make_chunk: Any
     ) -> None:
         """The parser picks the outermost balanced ``[...]``, ignoring any
-        nested ``[`` inside string entries."""
+        nested ``[`` inside string entries.
+        """
         chunk = make_chunk(file_path="x.py", content="x\n", is_code=True)
         inner = json.dumps(
             [
@@ -753,7 +754,8 @@ class TestPromptContents:
     @pytest.mark.asyncio
     async def test_no_static_hits_placeholder(self, make_chunk: Any) -> None:
         """The new prompts do not consume static hits — dedup is the
-        validator's job.  Verify the placeholder is not present."""
+        validator's job.  Verify the placeholder is not present.
+        """
         chunk = make_chunk(file_path="x.py", content="x\n", is_code=True)
         llm_mock = _make_llm_mock("[]")
         stage = LLMDiscoveryCodeStage()
@@ -814,7 +816,8 @@ class TestPromptContents:
     async def test_prompt_uses_str_replace_not_format(self, make_chunk: Any) -> None:
         """The schema in the system prompt contains ``{}`` which would crash
         ``str.format``; the implementation must use ``str.replace`` so the
-        prompt is sent intact."""
+        prompt is sent intact.
+        """
         chunk = make_chunk(file_path="x.py", content="x\n", is_code=True)
         llm_mock = _make_llm_mock("[]")
         stage = LLMDiscoveryCodeStage()

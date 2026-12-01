@@ -744,7 +744,8 @@ class TestModuleHelpers:
     @staticmethod
     def test_validate_tp4_rejects_bool_as_confidence() -> None:
         """Python's bool is a subclass of int; we explicitly reject True/
-        False as confidence values."""
+        False as confidence values.
+        """
         parsed, _ = _validate_tp4({"mismatch": True, "confidence": True})
         assert parsed is None
 
@@ -874,7 +875,8 @@ class TestPromptSelection:
         self, make_chunk: Any
     ) -> None:
         """Either prompt file works: the declaration reaches the LLM and no
-        placeholder survives into the rendered user prompt."""
+        placeholder survives into the rendered user prompt.
+        """
         chunk = make_chunk()
         llm_mock = _make_llm_mock(
             json.dumps({"mismatch": False, "confidence": 0.9})

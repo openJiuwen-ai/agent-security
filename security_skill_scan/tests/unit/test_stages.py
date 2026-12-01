@@ -90,7 +90,8 @@ class AnotherSyncStage:
 
 class NoNameStage:
     """Missing ``name`` ClassVar — structurally still conforms to Protocol
-    because ``run`` is present, but may fail at registration time."""
+    because ``run`` is present, but may fail at registration time.
+    """
 
     @staticmethod
     def run(ctx, upstream, **params):
@@ -282,7 +283,8 @@ class TestXORValidation:
     @staticmethod
     def test_register_neither_with_run_but_no_name():
         """A class with `run` but no `name` should still be rejected
-        because `name` is required for registration."""
+        because `name` is required for registration.
+        """
         registry = StageRegistry()
         with pytest.raises(TypeError, match="does not implement"):
             registry.register(NoNameStage)

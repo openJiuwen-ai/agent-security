@@ -139,7 +139,8 @@ class TestWithPinned:
     @staticmethod
     def test_pinned_alone_exceeds_budget(make_chunk):
         """When pinned chunks alone exceed max_chars_per_batch, each batch
-        still gets pinned + one regular chunk (each pinned chunk distributed)."""
+        still gets pinned + one regular chunk (each pinned chunk distributed).
+        """
         pinned = [make_chunk("x" * 150)]  # 150 chars > 100
         chunks = [make_chunk("a"), make_chunk("b"), make_chunk("c")]
         result = batch_chunks_by_budget(chunks, pinned=pinned, max_chars_per_batch=100)
@@ -159,7 +160,8 @@ class TestEdgeCases:
     @staticmethod
     def test_oversized_single_chunk(make_chunk):
         """A single chunk larger than max_chars_per_batch becomes a
-        single-element batch (caller is expected to handle chunking)."""
+        single-element batch (caller is expected to handle chunking).
+        """
         chunk = make_chunk("x" * 500_000)
         result = batch_chunks_by_budget([chunk], max_chars_per_batch=100_000)
         assert len(result) == 1

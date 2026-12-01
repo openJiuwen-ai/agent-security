@@ -597,7 +597,7 @@ class TestTextFileScanning:
         assert _FAKE_AWS_KEY in findings[0].evidence
 
     @staticmethod
-    def test_log_file_NOT_scanned(tmp_path: Path) -> None:
+    def test_log_file_not_scanned(tmp_path: Path) -> None:
         """A .log file is not scanned (only .txt gets text-language rules)."""
         rules = [
             {
@@ -737,7 +737,8 @@ class TestRegexConsolidation:
 
     The goal is not just "the new rule fires" but "the capability that used to
     live in a deleted keyword rule is still covered by the merged regex (or by
-    the text/code discovery prompt listed in the review notes)."""
+    the text/code discovery prompt listed in the review notes).
+    """
 
     RULES_PATH = Path(__file__).resolve().parents[2] / "src" / "configs" / "stages" / "regex.yaml"
 

@@ -112,7 +112,8 @@ class TestPackageWithoutReadme:
     @pytest.mark.asyncio
     async def test_the_scan_still_completes(self, tmp_path: Path) -> None:
         """No ``README.md`` is not a crash — the declaration document is simply
-        absent, and the stages that need it skip with a warning."""
+        absent, and the stages that need it skip with a warning.
+        """
         pkg = tmp_path / "pkg"
         pkg.mkdir()
         (pkg / "tool.py").write_text("import json\nprint(json.dumps({}))\n")

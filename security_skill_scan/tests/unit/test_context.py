@@ -345,7 +345,8 @@ class TestSizeLimits:
         self, builder: SkillContextBuilder, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         """Once total scanned bytes exceeds MAX_TOTAL_SCAN_SIZE, remaining
-        code/text files are recorded in excluded_files and skipped for content."""
+        code/text files are recorded in excluded_files and skipped for content.
+        """
         monkeypatch.setattr(SkillContextBuilder, "MAX_TOTAL_SCAN_SIZE", 100_000)  # 100 KB
         skill = tmp_path / "skill"
         skill.mkdir()

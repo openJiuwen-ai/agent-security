@@ -107,7 +107,8 @@ class TestSkillTarget:
     @pytest.mark.asyncio
     async def test_the_entrypoint_decides_the_kind(self, tmp_path: Path) -> None:
         """A directory holding a ``SKILL.md`` is still a package when scanned
-        through ``scan_package`` — the caller, not the content, decides."""
+        through ``scan_package`` — the caller, not the content, decides.
+        """
         from security_skill_scan import scan_package
 
         skill = _make_skill(tmp_path / "skill")

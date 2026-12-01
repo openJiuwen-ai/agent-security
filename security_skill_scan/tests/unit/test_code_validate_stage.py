@@ -975,7 +975,8 @@ class TestPromptSubstitution:
         self, make_finding: Any, make_chunk: Any
     ) -> None:
         """Single-batch path: SOURCE covers everything → AST section DROPPED
-        (SOURCE/AST is EITHER/OR, not both — AST would be redundant)."""
+        (SOURCE/AST is EITHER/OR, not both — AST would be redundant).
+        """
         finding = make_finding(rule_id="regex.rce", file_path="evil.py", line_number=2)
         ast_summary = {"dangerous_calls": [{"call": "subprocess.Popen", "line": 2}]}
         chunk = make_chunk(
@@ -1027,7 +1028,8 @@ class TestPromptSubstitution:
         self, make_finding: Any, make_chunk: Any
     ) -> None:
         """Sharded path: SOURCE is per-batch slices → AST injected as the
-        cross-batch structural view (the EITHER/OR goes the other way)."""
+        cross-batch structural view (the EITHER/OR goes the other way).
+        """
         # Two findings in DISJOINT files, tiny budget → two batches → send_ast.
         f1 = make_finding(rule_id="r1", file_path="a.py", line_number=2)
         f2 = make_finding(rule_id="r2", file_path="b.py", line_number=2)

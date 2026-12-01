@@ -107,7 +107,8 @@ class TestComputeRiskScore:
         """Default config has only the ``validate`` bucket; stages that
         aren't mapped (``regex_code``, ``semgrep``, ``llm_discovery_*``,
         ``llm_tp4``) drop out of the score entirely unless re-bucketed
-        via YAML."""
+        via YAML.
+        """
         f = _make_finding(
             severity="high", confidence=0.9,
             stage="regex_code", verdict=None,
@@ -267,7 +268,8 @@ class TestCollectUpstream:
     @staticmethod
     def test_no_premature_dedup():
         """Same Finding (rule_id + file_path + line_number) may appear in
-        multiple buckets; _collect_upstream must not deduplicate."""
+        multiple buckets; _collect_upstream must not deduplicate.
+        """
         f_a = _make_finding(rule_id="dup.rule", stage="code_validate",
                             file_path="evil.py", line_number=42)
         f_b = _make_finding(rule_id="dup.rule", stage="llm_validate",
@@ -414,7 +416,8 @@ class TestYamlDrivenBuckets:
         tmp_path, restore_summary_state
     ):
         """The top-level ``caps:`` section is the source of truth for caps
-        on list-form buckets (replaces the previous Python-side defaults)."""
+        on list-form buckets (replaces the previous Python-side defaults).
+        """
         yaml_path = tmp_path / "summary.yaml"
         yaml_path.write_text(
             "severity_weights:\n"
@@ -480,7 +483,8 @@ class TestYamlDrivenSeverityWeights:
         tmp_path, restore_summary_state
     ):
         """Without the project-default yaml loaded first, only yaml-stated
-        weights are present.  There is no Python-side default to merge in."""
+        weights are present.  There is no Python-side default to merge in.
+        """
         yaml_path = tmp_path / "summary.yaml"
         yaml_path.write_text(
             "severity_weights:\n"
@@ -556,7 +560,8 @@ class TestYamlDrivenRiskThresholds:
         tmp_path, restore_summary_state
     ):
         """Bad shape (e.g. non-list entry) → thresholds are empty (no
-        Python-side defaults)."""
+        Python-side defaults).
+        """
         yaml_path = tmp_path / "summary.yaml"
         yaml_path.write_text(
             "risk_thresholds:\n"
@@ -572,7 +577,8 @@ class TestYamlDrivenRiskThresholds:
         tmp_path, restore_summary_state
     ):
         """Severity values not in the valid set cause the whole section to
-        be dropped (no Python-side defaults to fall back on)."""
+        be dropped (no Python-side defaults to fall back on).
+        """
         yaml_path = tmp_path / "summary.yaml"
         yaml_path.write_text(
             "risk_thresholds:\n"
@@ -587,7 +593,8 @@ class TestYamlDrivenRiskThresholds:
 class TestMissingYamlFallsBackToEmpty:
     """When the yaml config is missing/unreadable/unparseable, the module
     must load with empty state — no buckets, no severity weights, no
-    thresholds.  This proves the yaml is the only source of truth."""
+    thresholds.  This proves the yaml is the only source of truth.
+    """
 
     @staticmethod
     def test_missing_path_loads_empty(
