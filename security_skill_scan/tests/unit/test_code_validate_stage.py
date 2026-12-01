@@ -681,12 +681,13 @@ class TestSchemaValidation:
         assert any("truncated" in w for w in ctx.warnings)
 
     @pytest.mark.asyncio
-    async def test_duplicate_verdicts_warning(
+    async def test_duplicate_rule_id_pairs_in_order(
         self, make_finding: Any, make_chunk: Any
     ) -> None:
-        finding = make_finding(rule_id="regex.rce")
+        f1 = make_finding(rule_id="regex.rce", evidence="first hit")
+        f2 = make_finding(rule_id="regex.rce", evidence="second hit")
         chunk = make_chunk()
-        ctx = _build_ctx(chunks={finding.file_path: [chunk]})
+        ctx = _build_ctx(chunks={f1.file_path: [chunk]})
 
         llm_resp = json.dumps([
             {"rule_id": "regex.rce", "verdict": "AGREE", "severity": "critical",
@@ -697,13 +698,10 @@ class TestSchemaValidation:
         stage._llm = _make_llm_mock(llm_resp)
 
         result = await stage.run(
-            ctx=ctx, upstream={"regex_code": [finding], "semgrep": []}
+            ctx=ctx, upstream={"regex_code": [f1, f2], "semgrep": []}
         )
 
-        # First verdict wins; duplicate recorded as warning.
-        assert len(result) == 1
-        assert result[0].verdict == "agree"
-        assert any("duplicate" in w for w in ctx.warnings)
+        assert [r.verdict for r in result] == ["agree", "disagree"]
 
 
 # ─── JSON parsing tolerance ─────────────────────────────────────────────────
