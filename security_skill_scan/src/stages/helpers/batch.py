@@ -119,7 +119,7 @@ def split_chunk_for_budget(
             _flush_buffer()
             original_line = _map_line(offset)
             for start in range(0, len(line), body_budget):
-                _emit(line[start : start + body_budget], original_line, original_line)
+                _emit(line[start:start + body_budget], original_line, original_line)
             buffer_start_line = offset + 1
             continue
 
