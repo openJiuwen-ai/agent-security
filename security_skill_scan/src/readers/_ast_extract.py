@@ -525,7 +525,7 @@ def _functions(tree: ast.AST) -> list[dict[str, Any]]:
                     try:
                         calls.append(ast.unparse(c.func))
                     except Exception:
-                        continue
+                        calls.append("<unparse-error>")
             out.append({
                 "name": n.name,
                 "line": n.lineno,
