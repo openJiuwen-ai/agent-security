@@ -946,23 +946,21 @@ class CodeValidateStage:
         Returns:
             List of validator ``Finding`` instances (one per valid verdict).
         """
-        # Index parsed entries by rule_id for round-trip matching.  When the
-        # LLM omits or duplicates a rule_id, we drop with a warning.
-        verdicts_by_rid: dict[str, dict[str, Any]] = {}
-        duplicates: list[str] = []
+        # Group parsed entries by rule_id, preserving order.  A rule_id can
+        # legitimately repeat across findings, so each original finding
+        # consumes one matching verdict instead of sharing a single entry.
+        verdicts_by_rid: dict[str, list[dict[str, Any]]] = {}
         for entry in parsed:
             rid = entry.get("rule_id")
             if not isinstance(rid, str) or not rid:
                 continue
-            if rid in verdicts_by_rid:
-                duplicates.append(rid)
-                continue
-            verdicts_by_rid[rid] = entry
+            verdicts_by_rid.setdefault(rid, []).append(entry)
 
         results: list[Finding] = []
         for i in indices:
             original = findings[i]
-            entry = verdicts_by_rid.get(original.rule_id)
+            candidates = verdicts_by_rid.get(original.rule_id)
+            entry = candidates.pop(0) if candidates else None
             if entry is None:
                 ctx.warnings.append(
                     f"code_validate: LLM omitted finding {original.rule_id!r}; "
@@ -1042,11 +1040,6 @@ class CodeValidateStage:
                     risk_point=f"LLM deep-verification verdict: {verdict}",
                     stage="code_validate",
                 )
-            )
-
-        if duplicates:
-            ctx.warnings.append(
-                f"code_validate: LLM returned duplicate verdicts for rule_ids: {duplicates}"
             )
 
         return results
