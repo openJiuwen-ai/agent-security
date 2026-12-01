@@ -21,6 +21,7 @@ from pathlib import Path
 import pytest
 
 from security_skill_scan.core.context import SkillContextBuilder
+from security_skill_scan.core.errors import SkillNotFoundError
 from security_skill_scan.core.types import (
     AuditEventType,
     CompressionStatus,
@@ -486,7 +487,7 @@ class TestFileContent:
 
     async def test_non_existent_directory(self, builder: SkillContextBuilder, tmp_path: Path):
         missing = tmp_path / "nope"
-        with pytest.raises(NotADirectoryError):
+        with pytest.raises(SkillNotFoundError):
             await builder.build(missing)
 
 

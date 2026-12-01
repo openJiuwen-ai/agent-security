@@ -474,13 +474,13 @@ class TestTP4HelperBranches:
         )
 
         assert err is None
-        assert data == [{"mismatch": True, "confidence": 0.9}]
+        assert data == {"mismatch": True, "confidence": 0.9}
 
     @staticmethod
     def test_parse_unbalanced_and_bad_json() -> None:
         parse = getattr(LLMTP4Stage, "_parse_llm_response")
 
-        assert parse('{"mismatch": true') == (None, "no JSON found")
+        assert parse('{"mismatch": true') == (None, "JSON decode failed")
         assert parse('{"mismatch": tru}') == (None, "JSON decode failed")
         assert parse("hello") == (None, "no JSON found")
 

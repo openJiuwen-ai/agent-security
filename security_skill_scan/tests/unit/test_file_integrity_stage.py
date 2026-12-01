@@ -221,15 +221,13 @@ class TestUnknownExtension:
 
     @staticmethod
     def test_no_extra_normalization_of_extension() -> None:
-        """The builder lowercases ``extension``; the stage matches it as-is.
+        """The stage lowercases ``extension`` before checking whitelists.
 
-        ``SkillFile.extension`` is contractually lowercase, so the stage
-        performs no additional normalization — an uppercase value would not
-        match the whitelists and is treated as unknown.
+        ``SkillFile.extension`` is normally lowercase, but an uppercase value
+        from a custom source must still be recognized as a scanned extension.
         """
         findings = _run([_make_file("mod.PY", ".PY")])
-        assert len(findings) == 1
-        assert findings[0].rule_id == UNKNOWN_EXT_RULE
+        assert findings == []
 
 
 # =========================================================================

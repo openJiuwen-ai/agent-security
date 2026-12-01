@@ -563,7 +563,9 @@ class TestYamlDrivenRiskThresholds:
             "  - just_a_string\n"
         )
         configure_summary(yaml_path)
-        assert getattr(smod, "_RISK_THRESHOLDS") == ()
+        assert getattr(smod, "_RISK_THRESHOLDS") == getattr(
+            smod, "_DEFAULT_RISK_THRESHOLDS"
+        )
 
     @staticmethod
     def test_yaml_unknown_severity_in_threshold_loads_empty(
@@ -577,7 +579,9 @@ class TestYamlDrivenRiskThresholds:
             "  - [0.95, banana]\n"
         )
         configure_summary(yaml_path)
-        assert getattr(smod, "_RISK_THRESHOLDS") == ()
+        assert getattr(smod, "_RISK_THRESHOLDS") == getattr(
+            smod, "_DEFAULT_RISK_THRESHOLDS"
+        )
 
 
 class TestMissingYamlFallsBackToEmpty:

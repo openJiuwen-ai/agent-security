@@ -264,7 +264,7 @@ class TestFitPartsPrefixBranch:
         )
 
         assert len(text) <= 1000
-        assert omitted == ["a.py (partial)", "b.py (partial)"]
+        assert omitted == ["a.py (partial)", "b.py"]
         assert "a.py (partial)" in text
         assert "b.py (partial)" in text
         assert "A" * 10 in text

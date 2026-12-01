@@ -383,7 +383,8 @@ class TestSchemaValidation:
             ctx=ctx, upstream={"llm_tp4": [finding], "regex_txt": []}
         )
 
-        assert result == []  # invalid entry dropped
+        assert len(result) == 1
+        assert result[0].rule_id == "llm_validate.uncertain"
         assert any("invalid" in w or "verdict" in w for w in ctx.warnings)
 
     @pytest.mark.asyncio
@@ -407,7 +408,8 @@ class TestSchemaValidation:
             ctx=ctx, upstream={"llm_tp4": [finding], "regex_txt": []}
         )
 
-        assert result == []  # AGREE without severity → invalid → dropped
+        assert len(result) == 1
+        assert result[0].rule_id == "llm_validate.uncertain"
         assert ctx.warnings  # warning recorded
 
     @pytest.mark.asyncio
@@ -656,7 +658,8 @@ class TestLLMExceptionIsolation:
             ctx=ctx, upstream={"llm_tp4": [finding], "regex_txt": []}
         )
 
-        assert result == []
+        assert len(result) == 1
+        assert result[0].rule_id == "llm_validate.uncertain"
         assert any("LLM call failed" in w for w in ctx.warnings)
 
     @pytest.mark.asyncio
@@ -674,7 +677,8 @@ class TestLLMExceptionIsolation:
             ctx=ctx, upstream={"llm_tp4": [finding], "regex_txt": []}
         )
 
-        assert result == []
+        assert len(result) == 1
+        assert result[0].rule_id == "llm_validate.uncertain"
         assert any("non-JSON" in w for w in ctx.warnings)
 
 
