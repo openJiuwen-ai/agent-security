@@ -81,6 +81,8 @@ class RegexStage:
 
     def __init__(self, rules_path: Path | None = None) -> None:
         self._rules: list[dict] = []
+        self._compiled_patterns: dict[int, re.Pattern[str]] = {}
+        self._invalid_rule_warnings: list[str] = []
         self._rules_path = rules_path
         self._load_rules()
 
@@ -98,7 +100,38 @@ class RegexStage:
             raise ValueError(
                 f"Failed to parse rules file {self._rules_path}: {e}"
             ) from e
-        self._rules = rules_dict.get("rules", [])
+        raw_rules = rules_dict.get("rules")
+        if raw_rules is None:
+            raw_rules = []
+        if not isinstance(raw_rules, list):
+            raise ValueError(
+                f"Rules file {self._rules_path} must define a rules list"
+            )
+        self._rules = []
+        self._compiled_patterns = {}
+        self._invalid_rule_warnings = []
+        for rule in raw_rules:
+            if not isinstance(rule, dict):
+                continue
+            pattern = rule.get("pattern")
+            if pattern:
+                try:
+                    self._compiled_patterns[id(rule)] = re.compile(
+                        pattern, re.IGNORECASE | re.MULTILINE
+                    )
+                except re.error as exc:
+                    msg = (
+                        f"invalid regex pattern in rule "
+                        f"'{rule.get('id', '?')}': {exc}"
+                    )
+                    self._invalid_rule_warnings.append(msg)
+                    log.warning(
+                        "regex_pattern_invalid",
+                        rule_id=rule.get("id"),
+                        error=str(exc),
+                    )
+                    continue
+            self._rules.append(rule)
 
     def run(
         self,
@@ -110,6 +143,8 @@ class RegexStage:
         if ctx is None:
             return findings
 
+        for warning in self._invalid_rule_warnings:
+            ctx.warnings.append(warning)
         self._collect_truncated_warnings(ctx, chunk_filter=None)
         for rel_path, chunks in ctx.chunks.items():
             ext = extension_of(rel_path)
@@ -168,22 +203,8 @@ class RegexStage:
         for rule in self._rules:
             if language not in rule.get("languages", []):
                 continue
-            pattern = rule.get("pattern", "")
-            if not pattern:
-                continue
-            try:
-                regex = re.compile(pattern, re.IGNORECASE | re.MULTILINE)
-            except re.error as e:
-                msg = (
-                    f"invalid regex pattern in rule "
-                    f"'{rule.get('id', '?')}': {e}"
-                )
-                log.warning(
-                    "regex_pattern_invalid",
-                    rule_id=rule.get("id"),
-                    error=str(e),
-                )
-                ctx.warnings.append(msg)
+            regex = self._compiled_patterns.get(id(rule))
+            if regex is None:
                 continue
 
             for match in regex.finditer(chunk.content):

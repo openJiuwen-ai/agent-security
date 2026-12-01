@@ -82,9 +82,16 @@ def split_chunk_for_budget(
             return chunk.line_map.get(local_line, chunk.start_line + local_line - 1)
         return chunk.start_line + local_line - 1
 
-    def _emit(text: str, start_line: int, end_line: int) -> None:
+    def _emit(
+        text: str, start_line: int, end_line: int, local_start: int = 1
+    ) -> None:
         if not text:
             return
+        local_count = len(text.splitlines()) or 1
+        line_map = {
+            local: _map_line(local_start + local - 1)
+            for local in range(1, local_count + 1)
+        }
         pieces.append(
             FileChunk(
                 file_path=chunk.file_path,
@@ -96,7 +103,7 @@ def split_chunk_for_budget(
                 is_truncated=True,
                 compression_status=chunk.compression_status,
                 compressed_content=None,
-                line_map={},
+                line_map=line_map,
             )
         )
 
@@ -107,7 +114,7 @@ def split_chunk_for_budget(
         text = "".join(buffer)
         start = _map_line(buffer_start_line)
         end = _map_line(buffer_start_line + len(buffer) - 1)
-        _emit(text, start, end)
+        _emit(text, start, end, buffer_start_line)
         buffer = []
         buffer_len = 0
 
@@ -119,7 +126,12 @@ def split_chunk_for_budget(
             _flush_buffer()
             original_line = _map_line(offset)
             for start in range(0, len(line), body_budget):
-                _emit(line[start:start + body_budget], original_line, original_line)
+                _emit(
+                    line[start:start + body_budget],
+                    original_line,
+                    original_line,
+                    offset,
+                )
             buffer_start_line = offset + 1
             continue
 
@@ -136,7 +148,7 @@ def split_chunk_for_budget(
 
     # Defensive: never return an empty list for non-empty input.
     if not pieces:
-        _emit(content[:body_budget], chunk.start_line, chunk.end_line)
+        _emit(content[:body_budget], chunk.start_line, chunk.end_line, 1)
     return pieces
 
 

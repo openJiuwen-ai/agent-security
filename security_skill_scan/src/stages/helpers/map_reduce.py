@@ -19,10 +19,13 @@ Design intent:
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
 from security_skill_scan.core.types import FileChunk, Finding, SkillContext, SkillFile
+
+logger = logging.getLogger(__name__)
 from security_skill_scan.stages.helpers.batch import batch_chunks_by_budget
 
 # ─── Signature injection (optional dependency) ─────────────────────────────
@@ -87,6 +90,15 @@ async def _run_with_concurrency(
         *(_bounded(c) for c in coros), return_exceptions=True
     )
 
+    failures = [r for r in results if isinstance(r, BaseException)]
+    if failures:
+        logger.warning(
+            "map_reduce: %d of %d tasks failed; returning empty findings "
+            "for them (first error: %s)",
+            len(failures),
+            len(results),
+            failures[0],
+        )
     return [r if not isinstance(r, BaseException) else [] for r in results]
 
 

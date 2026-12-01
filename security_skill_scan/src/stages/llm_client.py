@@ -95,11 +95,22 @@ def load_config(config_path: str | Path | None = None) -> dict[str, Any]:
     """
     if config_path is None:
         config_path = llm_config_path()
-    with open(config_path) as f:
+    with open(config_path, encoding="utf-8") as f:
         raw = yaml.safe_load(f)
+    if not isinstance(raw, dict):
+        raise ValueError(
+            f"LLM config at {config_path} must be a mapping, "
+            f"got {type(raw).__name__}"
+        )
     config = _expand_env_vars(raw)
-    if isinstance(config.get("base_url"), str):
-        config["base_url"] = _normalize_base_url(config["base_url"])
+    if not isinstance(config, dict):
+        raise ValueError(f"LLM config at {config_path} must be a mapping")
+    base_url = config.get("base_url")
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise ValueError(
+            f"LLM config at {config_path} is missing a valid base_url"
+        )
+    config["base_url"] = _normalize_base_url(base_url)
     return config
 
 
@@ -155,7 +166,7 @@ class LLMClient:
         self._timeout = timeout_seconds
 
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(timeout_seconds))
-        self._sem = asyncio.Semaphore(max_concurrency)
+        self._sem = asyncio.Semaphore(max(1, max_concurrency))
 
     # -- context manager ---------------------------------------------------
 
@@ -209,8 +220,19 @@ class LLMClient:
                 },
             )
             resp.raise_for_status()
-            data = resp.json()
-            return data["choices"][0]["message"]["content"]
+            try:
+                data = resp.json()
+                content = data["choices"][0]["message"]["content"]
+            except (ValueError, KeyError, IndexError, TypeError) as exc:
+                raise ValueError(
+                    f"Invalid LLM response from {self._base_url}: {exc}"
+                ) from exc
+            if not isinstance(content, str):
+                raise ValueError(
+                    f"Invalid LLM response from {self._base_url}: "
+                    "message content is not a string"
+                )
+            return content
 
     async def compress(
         self,

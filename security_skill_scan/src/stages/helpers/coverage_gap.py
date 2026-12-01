@@ -206,8 +206,9 @@ def fit_parts_to_budget(
     # evidence is still evidence, and the omitted labels make the loss
     # explicit.
     if parts and not any(keep):
-        _first_label, first_text = parts[0]
-        omitted = [f"{label} (partial)" for label, _ in parts]
+        first_label, first_text = parts[0]
+        omitted = [f"{first_label} (partial)"]
+        omitted.extend(label for label, _ in parts[1:])
         marker = _truncation_marker(marker_prefix, omitted)
         body_budget = max(0, budget_chars - len(marker) - 2)
         body = first_text[:body_budget]
