@@ -246,6 +246,16 @@ def _walk(node: Node, source: bytes, ext: str) -> tuple[list[dict], list[dict], 
     def _enclosing_name(stack: list[str]) -> str | None:
         return stack[-1] if stack else None
 
+    def _is_assignment_target(n: Node) -> bool:
+        parent = n.parent
+        if parent is None:
+            return False
+        if parent.type == "variable_declarator":
+            return parent.child_by_field_name("name") == n
+        if parent.type in ("assignment_expression", "variable_assignment"):
+            return parent.child_by_field_name("left") == n
+        return False
+
     def _record_var_use(name: str, line: int) -> None:
         if name and len(name) > 1:
             uses.setdefault(name, []).append(line)
@@ -280,11 +290,9 @@ def _walk(node: Node, source: bytes, ext: str) -> tuple[list[dict], list[dict], 
         elif t in assign_types:
             _collect_ts_assignment(n, source, t, assign_types, assigns)
         elif t in _IDENTIFIER_NODE_TYPES:
-            # Use site (identifier read). Assignment LHS identifiers are also
-            # visited here but harmless — uses just records the line; assigns
-            # is the authoritative source for the name→value mapping.
-            name = _node_text(n, source).strip()
-            _record_var_use(name, n.start_point[0] + 1)
+            if not _is_assignment_target(n):
+                name = _node_text(n, source).strip()
+                _record_var_use(name, n.start_point[0] + 1)
         for child in n.children:
             visit(child, fn_stack)
         if pushed:

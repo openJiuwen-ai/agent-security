@@ -39,10 +39,9 @@ def _add_chunks_for_file(
     """
     try:
         source = fpath.read_text(errors="ignore")
-    except OSError:
+        rel = str(fpath.relative_to(skill_dir))
+    except (OSError, ValueError):
         return
-
-    rel = str(fpath.relative_to(skill_dir))
     full_ast = _extract_file_ast(fpath, source) if is_code else None
 
     lines = source.split("\n")

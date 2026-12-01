@@ -8,12 +8,8 @@ on compressed code can be remapped to original source locations.
 from __future__ import annotations
 
 import io
-import re
 import tokenize
 from dataclasses import dataclass, field
-from pathlib import Path
-
-from tree_sitter import Language, Parser
 
 from security_skill_scan.readers._ast_extract import _LANG_MAP, _get_tree_sitter_parser
 
@@ -122,6 +118,8 @@ def _serialize_python(source: str) -> tuple[str, dict[int, int]]:
     for sl, sc, el, ec in comment_ranges:
         line = lines[sl - 1] if 0 <= sl - 1 < len(lines) else ""
         line_action[sl] = "drop" if _is_pure_comment_line(line, ("#",)) else "strip"
+        for covered_line in range(sl + 1, el + 1):
+            line_action[covered_line] = "drop"
     new_lines: list[str] = []
     line_map: dict[int, int] = {}
     new_line_no = 0
@@ -136,6 +134,8 @@ def _serialize_python(source: str) -> tuple[str, dict[int, int]]:
                 if sl == old_line_no:
                     line = line[:sc].rstrip()
                     break
+            if not line.strip():
+                continue
         new_line_no += 1
         line_map[new_line_no] = old_line_no
         new_lines.append(line)
@@ -150,6 +150,8 @@ def _serialize_ts(ext: str, source: str) -> tuple[str, dict[int, int]]:
     for sl, sc, el, ec in comment_ranges:
         line = lines[sl - 1] if 0 <= sl - 1 < len(lines) else ""
         line_action[sl] = "drop" if _is_pure_comment_line(line, ("#", "//")) else "strip"
+        for covered_line in range(sl + 1, el + 1):
+            line_action[covered_line] = "drop"
     new_lines: list[str] = []
     line_map: dict[int, int] = {}
     new_line_no = 0
@@ -164,6 +166,8 @@ def _serialize_ts(ext: str, source: str) -> tuple[str, dict[int, int]]:
                 if sl == old_line_no:
                     line = line[:sc].rstrip()
                     break
+            if not line.strip():
+                continue
         new_line_no += 1
         line_map[new_line_no] = old_line_no
         new_lines.append(line)
