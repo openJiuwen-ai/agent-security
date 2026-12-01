@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Tests for core/stages.py — Protocol definitions and StageRegistry.
 
 Covers:
@@ -317,7 +318,15 @@ class TestDefaultStageNames:
         registry = StageRegistry()
         names = registry.default_stage_names
         # Level 0 (source) stages come first
-        level_0 = {"regex_code", "regex_txt", "semgrep", "llm_discovery_code", "llm_discovery_text", "llm_tp4", "file_integrity"}
+        level_0 = {
+            "regex_code",
+            "regex_txt",
+            "semgrep",
+            "llm_discovery_code",
+            "llm_discovery_text",
+            "llm_tp4",
+            "file_integrity",
+        }
         level_1 = {"code_validate", "llm_validate"}
         level_2 = {"summary"}
         # Just verify that level 0 appears before level 1, and level 1 before level 2

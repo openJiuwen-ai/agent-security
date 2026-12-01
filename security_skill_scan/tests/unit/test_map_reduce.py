@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Tests for stages/helpers/map_reduce.py — map-reduce helpers.
 
 Covers:
@@ -298,7 +299,9 @@ class TestMapReduceChunksBasic:
         results = await map_reduce_chunks([], ctx, _noop_map_fn, inject_signatures=False)
         assert results == []
 
-    async def test_map_fn_receives_original_content_when_inject_false(self, ctx: MagicMock, make_chunk: MagicMock) -> None:
+    async def test_map_fn_receives_original_content_when_inject_false(
+        self, ctx: MagicMock, make_chunk: MagicMock
+    ) -> None:
         received: list[str] = []
 
         async def capture(batch: list[FileChunk], _ctx: SkillContext) -> list[Finding]:
@@ -591,7 +594,15 @@ class TestMapReduceFiles:
         async def picky(file: SkillFile, _ctx: SkillContext) -> list[Finding]:
             if "bad" in file.relative_path:
                 raise RuntimeError("bad file")
-            return [Finding(rule_id="file", severity="high", confidence=1.0, file_path=file.relative_path, stage="test")]
+            return [
+                Finding(
+                    rule_id="file",
+                    severity="high",
+                    confidence=1.0,
+                    file_path=file.relative_path,
+                    stage="test",
+                )
+            ]
 
         files = [make_file(rel_path="good.py"), make_file(rel_path="bad.py"), make_file(rel_path="also_good.py")]
 

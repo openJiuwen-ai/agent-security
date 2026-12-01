@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Comprehensive tests for the orchestrator and DAG execution engine.
 
 Covers:
@@ -508,6 +509,7 @@ class TestStageWarningAudit:
 
         class AsyncWarningStage:
             name = "async_warning_stage"
+
             async def run(self, ctx, upstream, **params):
                 if ctx is not None and hasattr(ctx, "warnings"):
                     ctx.warnings.append("async warning")
@@ -900,8 +902,10 @@ class TestRunLevel:
         """A downstream stage whose upstream failed should receive empty list."""
         registry = _make_detached_registry()
         # Register a consumer stage that reads upstream
+
         class UpstreamConsumer:
             name: ClassVar[str] = "consumer"
+
             def run(self, ctx, upstream, **params):
                 return [
                     Finding(

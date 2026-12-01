@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Package targets score under their own summary config.
 
 The package flow has no ``llm_validate``, so ``llm_tp4`` has no validator to

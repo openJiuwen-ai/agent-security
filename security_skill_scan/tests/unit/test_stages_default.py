@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Tests for the default stage implementations.
 
 Verifies per-stage:

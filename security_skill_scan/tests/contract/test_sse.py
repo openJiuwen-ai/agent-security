@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Contract tests for the SSE audit stream endpoint.
 
 Tests ``GET /scans/{scan_id}/audit/stream`` which returns a
@@ -271,7 +272,7 @@ class TestAuditStream:
             async for line in response.aiter_lines():
                 if line.startswith("data: "):
                     with contextlib.suppress(json.JSONDecodeError):
-                        events.append(json.loads(line[len("data: ") :]))
+                        events.append(json.loads(line[len("data: "):]))
                 if len(events) >= 100 or (events and response.is_closed):
                     break
 

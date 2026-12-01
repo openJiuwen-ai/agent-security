@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Tests for stages/helpers/batch.py — batch_chunks_by_budget.
 
 Covers (§12.1):

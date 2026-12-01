@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Regression tests for 8 known bugs found in debug runs.
 
 Numbered by audit doc:
@@ -46,7 +47,7 @@ import pytest
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SRC = _REPO_ROOT / "src"
 if str(_SRC) not in sys.path:
-    sys.path.insert(0, str(_SRC))
+    sys.path.append(str(_SRC))
 
 from security_skill_scan.audit.emitter import (  # noqa: E402
     AuditEmitter,

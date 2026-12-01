@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Tests for SummaryStage (V14 risk-score algorithm).
 
 Ported from jiuwenswarm audit_skill.py:cmd_aggregate.

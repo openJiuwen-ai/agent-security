@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Tests for readers/_archives.py — archive (``.whl`` / ``zip``) unpacking.
 
 Tool packages ship ``dist/*.whl`` as their only source

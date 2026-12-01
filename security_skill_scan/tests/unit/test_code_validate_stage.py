@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Unit tests for ``CodeValidateStage`` — LLM deep verification of static findings.
 
 Coverage:

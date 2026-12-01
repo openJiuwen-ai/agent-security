@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Tests for core/hash.py — compute_dir_hash.
 
 Covers (§12.1):

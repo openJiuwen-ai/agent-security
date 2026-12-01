@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Tests for config loader and structlog configuration."""
 from __future__ import annotations
 

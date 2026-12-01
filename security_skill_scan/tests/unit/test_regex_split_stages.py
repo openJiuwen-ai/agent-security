@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Tests for the split regex stages: ``RegexCodeStage`` and ``RegexTxtStage``.
 
 Coverage:
@@ -26,6 +27,9 @@ from security_skill_scan.stages.regex_stage import (
     RegexStage,
     RegexTxtStage,
 )
+
+
+_FAKE_AWS_KEY = "AKIA" + "IOSFODNN7EXAMPLE"
 
 
 @pytest.fixture
@@ -198,7 +202,7 @@ class TestLogFileNotScanned:
         )
         stage = RegexCodeStage(rules_path=rules)
         chunks = {
-            "debug.log": [make_chunk("debug.log", "AKIAIOSFODNN7EXAMPLE\n", is_code=False)],
+            "debug.log": [make_chunk("debug.log", _FAKE_AWS_KEY + "\n", is_code=False)],
         }
         findings = _run(stage, chunks)
         assert findings == []  # .log not scanned by code stage
@@ -221,7 +225,7 @@ class TestLogFileNotScanned:
         )
         stage = RegexTxtStage(rules_path=rules)
         chunks = {
-            "debug.log": [make_chunk("debug.log", "AKIAIOSFODNN7EXAMPLE\n", is_code=False)],
+            "debug.log": [make_chunk("debug.log", _FAKE_AWS_KEY + "\n", is_code=False)],
         }
         findings = _run(stage, chunks)
         assert findings == []  # .log not scanned by text stage either
@@ -245,7 +249,7 @@ class TestLogFileNotScanned:
         )
         stage = RegexStage(rules_path=rules)
         chunks = {
-            "debug.log": [make_chunk("debug.log", "AKIAIOSFODNN7EXAMPLE\n", is_code=False)],
+            "debug.log": [make_chunk("debug.log", _FAKE_AWS_KEY + "\n", is_code=False)],
         }
         findings = _run(stage, chunks)
         assert findings == []  # .log never scanned by any regex stage

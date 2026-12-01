@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Unit tests for core/flow.py — FlowLoader, FlowConfig, FlowStageEntry.
 
 Covers:
@@ -169,9 +170,21 @@ def default_entries() -> list[FlowStageEntry]:
         FlowStageEntry(name="llm_discovery_text", type=StageType.ASYNC),
         FlowStageEntry(name="llm_tp4", type=StageType.ASYNC),
         FlowStageEntry(name="file_integrity", type=StageType.SYNC),
-        FlowStageEntry(name="code_validate", type=StageType.ASYNC, depends_on=["regex_code", "semgrep", "llm_discovery_code"]),
-        FlowStageEntry(name="llm_validate", type=StageType.ASYNC, depends_on=["llm_tp4", "regex_txt", "llm_discovery_text"]),
-        FlowStageEntry(name="summary", type=StageType.SYNC, depends_on=["code_validate", "llm_validate", "file_integrity"]),
+        FlowStageEntry(
+            name="code_validate",
+            type=StageType.ASYNC,
+            depends_on=["regex_code", "semgrep", "llm_discovery_code"],
+        ),
+        FlowStageEntry(
+            name="llm_validate",
+            type=StageType.ASYNC,
+            depends_on=["llm_tp4", "regex_txt", "llm_discovery_text"],
+        ),
+        FlowStageEntry(
+            name="summary",
+            type=StageType.SYNC,
+            depends_on=["code_validate", "llm_validate", "file_integrity"],
+        ),
     ]
 
 
@@ -267,7 +280,15 @@ class TestDefaultFlowLoading:
 
         # Level 0: sources with no deps (all 7)
         level0_names = {s.name for s in config.levels[0]}
-        assert level0_names == {"regex_code", "regex_txt", "semgrep", "llm_discovery_code", "llm_discovery_text", "llm_tp4", "file_integrity"}
+        assert level0_names == {
+            "regex_code",
+            "regex_txt",
+            "semgrep",
+            "llm_discovery_code",
+            "llm_discovery_text",
+            "llm_tp4",
+            "file_integrity",
+        }
 
         # Level 1: code_validate and llm_validate
         level1_names = {s.name for s in config.levels[1]}

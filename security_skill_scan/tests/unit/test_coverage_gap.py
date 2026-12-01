@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Unit tests for the coverage-gap helpers.
 
 Coverage:

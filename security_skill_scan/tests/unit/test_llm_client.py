@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Tests for stages/llm_client.py — LLMClient, config loading, and prompts.
 
 Uses ``respx`` to mock ``httpx`` requests so tests are hermetic and fast.

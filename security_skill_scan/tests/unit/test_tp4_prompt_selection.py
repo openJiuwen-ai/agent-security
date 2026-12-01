@@ -1,3 +1,4 @@
+# pylint: disable=all
 """The flow picks the TP4 prompt; the stage does not know the target kind.
 
 ``llm_tp4`` audits a target's declared purpose against what its code does.

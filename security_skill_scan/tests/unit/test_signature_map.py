@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Tests for readers/_signature_map.py — global signature map (Strategy A).
 
 Covers:

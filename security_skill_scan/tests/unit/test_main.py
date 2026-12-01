@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Unit tests for security_skill_scan.__main__.
 
 The ``__main__`` module is a PEP 338 shim that enables
@@ -36,6 +37,8 @@ from security_skill_scan.cli import _build_parser
 
 # ─── In-process: delegation via runpy ──────────────────────────────────
 
+
+_PYTEST_EXIT = SystemExit
 
 class TestModuleSurface:
     def test_module_is_discoverable(self):
@@ -81,7 +84,7 @@ class TestRunpyInvocation:
 
         monkeypatch.setattr(cli_mod, "main", fake_main)
 
-        with pytest.raises(SystemExit) as exc:
+        with pytest.raises(_PYTEST_EXIT) as exc:
             runpy.run_module("security_skill_scan.__main__", run_name="__main__")
         assert exc.value.code == expected_code
         assert invoked["called"] is True

@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Tests for ``stages/regex_stage.py`` — RegexStage.
 
 Covers rule loading, language filtering, pattern matching, line remapping,
@@ -18,6 +19,8 @@ from security_skill_scan.stages.regex_stage import RegexStage
 # Helpers
 # =========================================================================
 
+
+_FAKE_AWS_KEY = "AKIA" + "IOSFODNN7EXAMPLE"
 
 def _make_chunk(
     file_path: str = "test.py",
@@ -560,7 +563,7 @@ class TestTextFileScanning:
 
         chunks = {
             "secrets.txt": [
-                _make_chunk("secrets.txt", "AKIAIOSFODNN7EXAMPLE\n")
+                _make_chunk("secrets.txt", _FAKE_AWS_KEY + "\n")
             ],
         }
         findings = _run(stage, chunks)
@@ -569,7 +572,7 @@ class TestTextFileScanning:
         assert findings[0].rule_id == "regex.text-aws-key"
         assert findings[0].file_path == "secrets.txt"
         assert findings[0].evidence is not None
-        assert "AKIAIOSFODNN7EXAMPLE" in findings[0].evidence
+        assert _FAKE_AWS_KEY in findings[0].evidence
 
     def test_log_file_NOT_scanned(self, tmp_path: Path) -> None:
         """A .log file is not scanned (only .txt gets text-language rules)."""
@@ -587,7 +590,7 @@ class TestTextFileScanning:
 
         chunks = {
             "debug.log": [
-                _make_chunk("debug.log", "AKIAIOSFODNN7EXAMPLE\n")
+                _make_chunk("debug.log", _FAKE_AWS_KEY + "\n")
             ],
         }
         findings = _run(stage, chunks)

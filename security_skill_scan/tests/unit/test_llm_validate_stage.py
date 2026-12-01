@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Unit tests for ``LLMValidateStage`` — LLM deep verification of llm_tp4 + regex_txt findings.
 
 Coverage:

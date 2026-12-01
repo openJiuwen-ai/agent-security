@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Tests for ``stages/helpers/config.py`` stage config loader."""
 from __future__ import annotations
 

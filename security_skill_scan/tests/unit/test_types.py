@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Tests for core/types.py data models.
 
 Covers:

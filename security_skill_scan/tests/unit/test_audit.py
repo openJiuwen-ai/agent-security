@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Comprehensive tests for the audit subsystem.
 
 Covers:

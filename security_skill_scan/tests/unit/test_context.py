@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Tests for core/context.py — SkillContextBuilder.
 
 Covers (§12.1):

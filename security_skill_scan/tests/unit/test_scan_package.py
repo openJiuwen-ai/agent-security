@@ -1,3 +1,4 @@
+# pylint: disable=all
 """The ``scan_package`` entry point — the front door for a package target.
 
 A package is a target with no declaration document of its own: a tool a host

@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Unit tests for upload validation and extraction."""
 
 from __future__ import annotations

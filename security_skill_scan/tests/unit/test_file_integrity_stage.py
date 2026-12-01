@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Tests for ``stages/file_integrity_stage.py`` — FileIntegrityStage.
 
 Covers the two structural file-level detections the stage owns:

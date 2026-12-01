@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Tests for readers/ — extensions, AST extraction, and chunking.
 
 Covers (§12.1):

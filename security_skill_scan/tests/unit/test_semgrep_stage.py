@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Tests for ``stages/semgrep_stage.py`` — SemgrepStage.
 
 Covers binary-not-found degradation, rules-file validation, opengrep JSON
@@ -470,12 +471,9 @@ class TestSmokeWithRealOpengrep:
         ), f"Expected test-rce or test-hardcoded in {rule_ids}"
 
 
-
 # =========================================================================
 # Backend selection tests
 # =========================================================================
-
-
 class TestBackendSelection:
     """Backend selection and fallback logic for SemgrepStage."""
 

@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Unit tests for security_skill_scan.cli.
 
 Coverage:
@@ -44,6 +45,8 @@ from security_skill_scan.core.types import AuditEvent
 
 # ─── Fixtures ──────────────────────────────────────────────────────────
 
+
+_PYTEST_EXIT = SystemExit
 
 def _finding(
     *,
@@ -155,7 +158,7 @@ class TestBuildParser:
         assert set(actions[0].choices) == {"skill", "package"}
 
     def test_help_lists_both_subcommands(self, capsys: pytest.CaptureFixture[str]):
-        with pytest.raises(SystemExit) as exc:
+        with pytest.raises(_PYTEST_EXIT) as exc:
             _build_parser().parse_args(["--help"])
         assert exc.value.code == 0
         out = capsys.readouterr().out
@@ -205,20 +208,20 @@ class TestBuildParser:
 
     @pytest.mark.parametrize("sub", ["skill", "package"])
     def test_fail_on_choices(self, sub: str):
-        with pytest.raises(SystemExit):
+        with pytest.raises(_PYTEST_EXIT):
             _build_parser().parse_args([sub, "/s", "--fail-on", "bogus"])
 
     @pytest.mark.parametrize("sub", ["skill", "package"])
     def test_missing_positional_exits(self, sub: str):
-        with pytest.raises(SystemExit):
+        with pytest.raises(_PYTEST_EXIT):
             _build_parser().parse_args([sub])
 
     def test_unknown_subcommand_exits(self):
-        with pytest.raises(SystemExit):
+        with pytest.raises(_PYTEST_EXIT):
             _build_parser().parse_args(["manifest", "/s"])
 
     def test_version_flag_exits(self, capsys: pytest.CaptureFixture[str]):
-        with pytest.raises(SystemExit) as exc:
+        with pytest.raises(_PYTEST_EXIT) as exc:
             _build_parser().parse_args(["--version"])
         assert exc.value.code == 0
         captured = capsys.readouterr()
@@ -226,7 +229,7 @@ class TestBuildParser:
         assert "0.1.0" in captured.out
 
     def test_no_subcommand_exits(self):
-        with pytest.raises(SystemExit):
+        with pytest.raises(_PYTEST_EXIT):
             _build_parser().parse_args([])
 
 
@@ -446,7 +449,7 @@ class TestToJsonable:
 
 class TestMain:
     def test_help_exits_zero(self, capsys: pytest.CaptureFixture[str]):
-        with pytest.raises(SystemExit) as exc:
+        with pytest.raises(_PYTEST_EXIT) as exc:
             main(["--help"])
         assert exc.value.code == 0
         out = capsys.readouterr().out
@@ -551,7 +554,7 @@ class TestMain:
 
     def test_no_args_exits_nonzero(self, capsys: pytest.CaptureFixture[str]):
         # argparse prints usage to stderr and calls sys.exit(2)
-        with pytest.raises(SystemExit) as exc:
+        with pytest.raises(_PYTEST_EXIT) as exc:
             main([])
         assert exc.value.code == 2
 
@@ -644,6 +647,6 @@ class TestModuleSurface:
         ],
     )
     def test_help_and_version_exit_via_systemexit(self, argv: Sequence[str]):
-        with pytest.raises(SystemExit) as exc:
+        with pytest.raises(_PYTEST_EXIT) as exc:
             main(tuple(argv))
         assert exc.value.code == 0

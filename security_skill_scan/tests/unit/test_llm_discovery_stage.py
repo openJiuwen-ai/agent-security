@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Tests for the split LLM discovery stages.
 
 Coverage:

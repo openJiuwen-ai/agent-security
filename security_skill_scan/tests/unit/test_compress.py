@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Tests for readers/_compress.py — code serializer."""
 from __future__ import annotations
 

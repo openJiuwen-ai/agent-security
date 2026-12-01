@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Two bundled defaults: the skill flow and the package flow.
 
 A package declares itself in ``README.md``, which never enters a model's

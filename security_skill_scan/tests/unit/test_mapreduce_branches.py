@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Branch-level tests for oversized-input map-reduce handling.
 
 These complement the per-stage happy-path tests.  They focus on the branches

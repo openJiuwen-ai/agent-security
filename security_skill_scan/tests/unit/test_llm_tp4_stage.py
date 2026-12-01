@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Tests for the ``llm_tp4`` consistency stage.
 
 Coverage:

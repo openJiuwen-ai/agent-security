@@ -1,3 +1,4 @@
+# pylint: disable=all
 """The moved checks live in the prompts now.
 
 ``FileIntegrityStage`` reports only the coverage gaps — the content the

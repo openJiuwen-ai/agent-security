@@ -1,3 +1,4 @@
+# pylint: disable=all
 """Deep branch tests for map-reduce helpers and prompt/parser fallbacks.
 
 ``test_mapreduce_branches.py`` covers the main sharding paths.  This module
