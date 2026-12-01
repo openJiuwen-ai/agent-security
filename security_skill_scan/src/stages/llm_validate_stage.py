@@ -177,7 +177,9 @@ def _source_slices(
         if not full:
             continue
         src_lines = full.split("\n")
-        wanted = sorted(lines_by_file[path])
+        wanted = sorted(lines_by_file.get(path, []))
+        if not wanted:
+            continue
         # Merge hits that are close enough to share one excerpt.
         spans: list[tuple[int, int]] = []
         start = prev = wanted[0]
@@ -239,7 +241,7 @@ def _parse_llm_response(raw: str) -> list[dict[str, Any]] | None:
                 break
     if end == -1:
         return None
-    candidate = stripped[start : end + 1]
+    candidate = stripped[start:end + 1]
     try:
         data = json.loads(candidate)
     except json.JSONDecodeError:
@@ -288,7 +290,7 @@ def _salvage_entries(text: str) -> list[dict[str, Any]]:
         return []
     bounds = starts + [len(text)]
     for i in range(len(starts)):
-        chunk = text[bounds[i] : bounds[i + 1]]
+        chunk = text[bounds[i]:bounds[i + 1]]
         entry = _read_schema_entry(chunk)
         if entry is not None:
             entries.append(entry)
@@ -318,7 +320,7 @@ def _read_schema_entry(chunk: str) -> dict[str, Any] | None:
     reason = ""
     r_m = re.search(r'"reason"\s*:\s*"', chunk)
     if r_m:
-        reason = chunk[r_m.end() :]
+        reason = chunk[r_m.end():]
         # Strip the JSON closing of the string and of the object.
         reason = reason.rstrip()
         while reason and reason[-1] in "]}":
@@ -528,7 +530,7 @@ class LLMValidateStage:
         if sys_end != -1:
             system_prompt = self._prompt_template[:sys_end].strip()
             user_template = self._prompt_template[
-                sys_end + len(user_marker) :
+                sys_end + len(user_marker):
             ].strip()
         else:
             system_prompt = (
@@ -538,7 +540,7 @@ class LLMValidateStage:
             user_template = self._prompt_template
         sys_marker = "<<<SYSTEM>>>"
         if system_prompt.startswith(sys_marker):
-            system_prompt = system_prompt[len(sys_marker) :].strip()
+            system_prompt = system_prompt[len(sys_marker):].strip()
         return system_prompt, user_template
 
     def _user_template(self) -> str:
@@ -588,8 +590,9 @@ class LLMValidateStage:
             )
         return system_prompt, user
 
+    @staticmethod
     def _degrade(
-        self, findings: list[Finding], ctx: SkillContext
+        findings: list[Finding], ctx: SkillContext
     ) -> list[Finding]:
         """Build one UNCERTAIN validator finding per original finding."""
         degraded: list[Finding] = []

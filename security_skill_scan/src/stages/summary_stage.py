@@ -369,7 +369,8 @@ def configure_summary(config_path: Path | None = None) -> None:
             logger.warning(
                 "summary config not found at %s; using empty state", path
             )
-            return _apply_empty()
+            _apply_empty()
+            return
         with open(path) as f:
             data = yaml.safe_load(f) or {}
         if not isinstance(data, dict):
@@ -377,7 +378,8 @@ def configure_summary(config_path: Path | None = None) -> None:
                 "summary config at %s is not a mapping; using empty state",
                 path,
             )
-            return _apply_empty()
+            _apply_empty()
+            return
 
         (
             new_buckets,
@@ -387,7 +389,6 @@ def configure_summary(config_path: Path | None = None) -> None:
             fallback,
         ) = _parse_summary_yaml(data)
         _FALLBACK_BUCKET = fallback
-        _YAML_RISK_THRESHOLDS = yaml_thresholds  # noqa: N806
         _apply_summary_config(
             new_buckets,
             new_caps,
