@@ -364,25 +364,26 @@ async def _scan(
     # what was already reported keeps each warning in the audit log once.
     emitted_warnings: set[str] = set()
 
-    # Emit audit events for any files excluded during context building
-    for ef in ctx.excluded_files:
-        audit.emit(
-            "file_excluded",
-            relative_path=ef.relative_path,
-            reason=ef.reason,
-            size_bytes=ef.size_bytes,
-        )
-
-    audit.emit("scan_started", skill_dir=str(target_dir))
-
-    # Warnings raised while building the context (refused archive members,
-    # skipped symlinks, ...) are recorded before any stage runs, so no stage
-    # would ever report them.  Emit them here and remember them as reported.
-    for warning in list(ctx.warnings):
-        audit.emit("stage_warning", stage="context", warning=warning)
-        emitted_warnings.add(warning)
-
     try:
+        # Emit audit events for any files excluded during context building
+        for ef in ctx.excluded_files:
+            audit.emit(
+                "file_excluded",
+                relative_path=ef.relative_path,
+                reason=ef.reason,
+                size_bytes=ef.size_bytes,
+            )
+
+        audit.emit("scan_started", skill_dir=str(target_dir))
+
+        # Warnings raised while building the context (refused archive members,
+        # skipped symlinks, ...) are recorded before any stage runs, so no
+        # stage would ever report them.  Emit them here and remember them as
+        # reported.
+        for warning in list(ctx.warnings):
+            audit.emit("stage_warning", stage="context", warning=warning)
+            emitted_warnings.add(warning)
+
         # Execute DAG levels sequentially (each level runs concurrently).
         # Sink stages (no downstream consumers) run in the last level and
         # receive their depends_on upstream just like any other stage.
@@ -715,7 +716,7 @@ def _collect_upstream(entry: FlowStageEntry) -> UpstreamFindings:
     outputs = _stage_outputs.get()
     return {
         dep: dedup_findings(list(outputs.get(dep, [])))
-        for dep in entry.depends_on
+        for dep in (entry.depends_on or [])
     }
 
 
@@ -760,7 +761,9 @@ def _build_scan_result(
     dir_hash: str = getattr(ctx, "dir_hash", "")
 
     # Identify sink stages from pure DAG structure (no name hardcoding).
-    consumed = {dep for s in flow.stages for dep in s.depends_on}
+    consumed = {
+        dep for s in flow.stages for dep in (s.depends_on or [])
+    }
     sink_names = {s.name for s in flow.stages if s.name not in consumed}
     # Only a *single* sink can act as the overall verdict; with several sinks
     # there is no unambiguous answer, so their findings must stay visible in
@@ -781,9 +784,13 @@ def _build_scan_result(
     overall_risk_level: Severity = "none"
     overall_confidence: float = 0.0
     if sink_findings:
-        f = sink_findings[0]
-        overall_risk_level = f.severity
-        overall_confidence = f.confidence
+        primary = max(
+            sink_findings,
+            key=lambda f: _SEVERITY_RANK.get(f.severity, 0),
+        )
+        overall_risk_level = primary.severity
+        overall_confidence = primary.confidence
+        all_findings.extend(f for f in sink_findings if f is not primary)
 
     # Sort findings by severity descending
     all_findings.sort(

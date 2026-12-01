@@ -548,30 +548,15 @@ class _DiscoveryRunMixin:
             if stripped.endswith("```"):
                 stripped = stripped[: -3].rstrip()
 
-        start = stripped.find("[")
-        if start == -1:
-            return None
-        depth = 0
-        end = -1
-        for i in range(start, len(stripped)):
-            ch = stripped[i]
-            if ch == "[":
-                depth += 1
-            elif ch == "]":
-                depth -= 1
-                if depth == 0:
-                    end = i
-                    break
-        if end == -1:
-            return None
-        candidate = stripped[start:end + 1]
-        try:
-            data = json.loads(candidate)
-        except json.JSONDecodeError:
-            return None
-        if not isinstance(data, list):
-            return None
-        return [e for e in data if isinstance(e, dict)]
+        decoder = json.JSONDecoder()
+        for match in re.finditer(r"\[", stripped):
+            try:
+                data, _ = decoder.raw_decode(stripped, match.start())
+            except json.JSONDecodeError:
+                continue
+            if isinstance(data, list):
+                return [e for e in data if isinstance(e, dict)]
+        return None
 
     def _entries_to_findings(
         self,
