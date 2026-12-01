@@ -115,9 +115,16 @@ def _build_ctx(
     """
     ctx = MagicMock(spec=SkillContext)
     ctx.warnings: list[str] = []
-    ctx.get_raw.side_effect = lambda rel: skill_md if rel == "SKILL.md" else None
     chunks = chunks or {}
-    ctx.get_chunks.side_effect = lambda rel: chunks.get(rel, [])
+
+    def get_raw(rel: str) -> str | None:
+        return skill_md if rel == "SKILL.md" else None
+
+    def get_chunks(rel: str) -> list[FileChunk]:
+        return chunks.get(rel, [])
+
+    ctx.get_raw.side_effect = get_raw
+    ctx.get_chunks.side_effect = get_chunks
     ctx.chunks = chunks
     return ctx
 
@@ -168,7 +175,7 @@ class TestGracefulDegradation:
     async def test_empty_upstream_returns_empty(self, make_finding: Any) -> None:
         ctx = _build_ctx()
         stage = CodeValidateStage()
-        stage._llm = _make_llm_mock("[]")
+        setattr(stage, "_llm", _make_llm_mock("[]"))
         result = await stage.run(ctx=ctx, upstream={"regex_code": [], "semgrep": []})
         assert result == []
 
@@ -212,7 +219,7 @@ class TestVerdictMapping:
             }
         ])
         stage = CodeValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         result = await stage.run(
             ctx=ctx, upstream={"regex_code": [finding], "semgrep": []}
@@ -244,7 +251,7 @@ class TestVerdictMapping:
             }
         ])
         stage = CodeValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         result = await stage.run(
             ctx=ctx, upstream={"regex_code": [finding], "semgrep": []}
@@ -272,7 +279,7 @@ class TestVerdictMapping:
             }
         ])
         stage = CodeValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         result = await stage.run(
             ctx=ctx, upstream={"regex_code": [finding], "semgrep": []}
@@ -304,7 +311,7 @@ class TestVerdictMapping:
             {"rule_id": "r3", "verdict": "UNCERTAIN", "reason": "ambiguous"},
         ])
         stage = CodeValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         result = await stage.run(
             ctx=ctx, upstream={"regex_code": [f1, f2, f3], "semgrep": []}
@@ -359,7 +366,11 @@ class TestSourceRangeHelpers:
         make_chunk: Any
     ) -> None:
         ctx = _build_ctx(skill_md="raw fallback content\n")
-        ctx.get_raw.side_effect = lambda rel: "raw fallback content\n"
+
+        def get_raw(rel: str) -> str:
+            return "raw fallback content\n"
+
+        ctx.get_raw.side_effect = get_raw
         sliced = _slice_source(ctx, [("evil.py", 1, 1)])
         assert "raw fallback content" in sliced
 
@@ -533,7 +544,7 @@ class TestShardingDesign:
 
         llm.chat = _chat
         stage = CodeValidateStage()
-        stage._llm = llm
+        setattr(stage, "_llm", llm)
 
         result = await stage.run(
             ctx=ctx, upstream={"regex_code": [finding], "semgrep": []},
@@ -571,7 +582,7 @@ class TestShardingDesign:
 
         llm.chat = _chat
         stage = CodeValidateStage()
-        stage._llm = llm
+        setattr(stage, "_llm", llm)
 
         result = await stage.run(
             ctx=ctx, upstream={"regex_code": [f1, f2], "semgrep": []},
@@ -600,7 +611,7 @@ class TestSchemaValidation:
 
         llm_resp = "[]"  # LLM returned empty array — omitted everything.
         stage = CodeValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         result = await stage.run(
             ctx=ctx, upstream={"regex_code": [finding], "semgrep": []}
@@ -623,7 +634,7 @@ class TestSchemaValidation:
             {"rule_id": "regex.rce", "verdict": "MAYBE", "reason": "bad verdict"},
         ])
         stage = CodeValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         result = await stage.run(
             ctx=ctx, upstream={"regex_code": [finding], "semgrep": []}
@@ -645,7 +656,7 @@ class TestSchemaValidation:
              "confidence": 0.9, "reason": "no severity"},
         ])
         stage = CodeValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         result = await stage.run(
             ctx=ctx, upstream={"regex_code": [finding], "semgrep": []}
@@ -669,7 +680,7 @@ class TestSchemaValidation:
              "confidence": 0.9, "reason": "mismatch"},
         ])
         stage = CodeValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         result = await stage.run(
             ctx=ctx, upstream={"regex_code": [finding], "semgrep": []}
@@ -699,7 +710,7 @@ class TestSchemaValidation:
              "confidence": 0.9, "reason": "x" * (_MAX_REASON_CHARS + 1)},  # > current limit
         ])
         stage = CodeValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         result = await stage.run(
             ctx=ctx, upstream={"regex_code": [finding], "semgrep": []}
@@ -727,7 +738,7 @@ class TestSchemaValidation:
             {"rule_id": "regex.rce", "verdict": "DISAGREE", "reason": "FP"},
         ])
         stage = CodeValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         result = await stage.run(
             ctx=ctx, upstream={"regex_code": [f1, f2], "semgrep": []}
@@ -935,7 +946,7 @@ class TestLLMExceptionIsolation:
         llm = MagicMock()
         llm.chat = _chat
         stage = CodeValidateStage()
-        stage._llm = llm
+        setattr(stage, "_llm", llm)
 
         result = await stage.run(
             ctx=ctx, upstream={"regex_code": [f1, f2], "semgrep": []},
@@ -988,7 +999,7 @@ class TestPromptSubstitution:
         llm = MagicMock()
         llm.chat = _chat
         stage = CodeValidateStage()
-        stage._llm = llm
+        setattr(stage, "_llm", llm)
 
         await stage.run(ctx=ctx, upstream={"regex_code": [finding], "semgrep": []})
 
@@ -1040,7 +1051,7 @@ class TestPromptSubstitution:
         llm = MagicMock()
         llm.chat = _chat
         stage = CodeValidateStage()
-        stage._llm = llm
+        setattr(stage, "_llm", llm)
 
         await stage.run(
             ctx=ctx, upstream={"regex_code": [f1, f2], "semgrep": []},
@@ -1069,7 +1080,7 @@ class TestPromptSubstitution:
             "rule_id": "regex.rce", "verdict": "UNCERTAIN", "reason": "no source",
         }])
         stage = CodeValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         result = await stage.run(
             ctx=ctx, upstream={"regex_code": [finding], "semgrep": []}
@@ -1102,7 +1113,7 @@ class TestUpstreamMerging:
             {"rule_id": "semgrep.eval", "verdict": "DISAGREE", "reason": "FP"},
         ])
         stage = CodeValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         result = await stage.run(
             ctx=ctx,
@@ -1126,7 +1137,7 @@ class TestUpstreamMerging:
             "confidence": 0.9, "reason": "real",
         }])
         stage = CodeValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         # Only regex key present; semgrep key absent.
         result = await stage.run(
@@ -1147,7 +1158,7 @@ class TestUpstreamMerging:
             "severity": "not-a-severity", "confidence": 0.9, "reason": "x",
         }])
         stage = CodeValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         result = await stage.run(ctx=ctx, upstream={"regex_code": [finding]})
 
@@ -1186,7 +1197,7 @@ class TestReasonTruncation:
             "confidence": 0.85, "reason": self._long_reason(),
         }])
         stage = CodeValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         result = await stage.run(
             ctx=ctx, upstream={"regex_code": [finding], "semgrep": []}
@@ -1213,7 +1224,7 @@ class TestReasonTruncation:
             "confidence": 0.85, "reason": self._long_reason(),
         }])
         stage = CodeValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         result = await stage.run(
             ctx=ctx, upstream={"regex_code": [finding], "semgrep": []}
@@ -1242,7 +1253,7 @@ class TestReasonTruncation:
             "reason": self._long_reason(),
         }])
         stage = CodeValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         result = await stage.run(
             ctx=ctx, upstream={"regex_code": [finding], "semgrep": []}
@@ -1268,7 +1279,7 @@ class TestReasonTruncation:
             "confidence": 0.85, "reason": "short and precise",
         }])
         stage = CodeValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         result = await stage.run(
             ctx=ctx, upstream={"regex_code": [finding], "semgrep": []}

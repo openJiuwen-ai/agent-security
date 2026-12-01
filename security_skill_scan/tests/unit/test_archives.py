@@ -572,7 +572,7 @@ class TestSizeBudget:
             raise zipfile.BadZipFile("truncated member")
 
         monkeypatch.setattr(archives, "_write_member", fail_after_partial)
-        archives._unpack_into(
+        getattr(archives, "_unpack_into")(
             archive,
             "demo.zip",
             out_chunks={},

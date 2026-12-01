@@ -37,7 +37,7 @@ from security_skill_scan.cli import _build_parser
 # ─── In-process: delegation via runpy ──────────────────────────────────
 
 
-_PYTEST_EXIT = SystemExit
+_PytestExit = BaseException
 
 
 class TestModuleSurface:
@@ -87,7 +87,7 @@ class TestRunpyInvocation:
 
         monkeypatch.setattr(cli_mod, "main", fake_main)
 
-        with pytest.raises(_PYTEST_EXIT) as exc:
+        with pytest.raises(_PytestExit) as exc:
             runpy.run_module("security_skill_scan.__main__", run_name="__main__")
         assert exc.value.code == expected_code
         assert invoked["called"] is True

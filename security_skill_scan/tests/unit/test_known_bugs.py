@@ -271,6 +271,7 @@ class TestBugEmitterStageName:
     the kwargs and set it on ``AuditEvent.stage_name``.
     """
 
+    # pylint: disable=attribute-defined-outside-init
     def setup_method(self):
         # Use scan context so per-call assertions are deterministic.
         self._scan_tokens = set_scan_context("scan-x", "hash-y")

@@ -24,6 +24,8 @@ from typing import Any, ClassVar
 
 import pytest
 
+import security_skill_scan
+import security_skill_scan.entrypoints as entrypoints_pkg
 from security_skill_scan.audit.emitter import AuditEmitter
 from security_skill_scan.audit.subscribers import AuditSubscriber, SyncCallback
 from security_skill_scan.core.errors import FlowValidationError
@@ -1423,43 +1425,33 @@ class TestEntrypoints:
 
     @staticmethod
     def test_scan_package_reexported() -> None:
-        from security_skill_scan.entrypoints import scan_package as ep_scan_package
-        from security_skill_scan.core.orchestrator import scan_package as core_scan_package
-        assert ep_scan_package is core_scan_package
+        assert getattr(entrypoints_pkg, "scan_package") is scan_package
 
     @staticmethod
     def test_scan_skill_reexported() -> None:
-        from security_skill_scan.entrypoints import scan_skill as ep_scan_skill
-        from security_skill_scan.core.orchestrator import scan_skill as core_scan_skill
-        assert ep_scan_skill is core_scan_skill
+        assert getattr(entrypoints_pkg, "scan_skill") is scan_skill
 
     @staticmethod
     def test_finding_reexported() -> None:
-        from security_skill_scan.entrypoints import Finding
-        assert Finding is not None
+        assert getattr(entrypoints_pkg, "Finding", None) is not None
 
     @staticmethod
     def test_scan_result_reexported() -> None:
-        from security_skill_scan.entrypoints import ScanResult
-        assert ScanResult is not None
+        assert getattr(entrypoints_pkg, "ScanResult", None) is not None
 
     @staticmethod
     def test_skill_context_reexported() -> None:
-        from security_skill_scan.entrypoints import SkillContext
-        assert SkillContext is not None
+        assert getattr(entrypoints_pkg, "SkillContext", None) is not None
 
     @staticmethod
     def test_audit_reexports() -> None:
-        from security_skill_scan.entrypoints import (
-            AsyncQueueSubscriber,
-            AuditEmitter,
-            SyncCallback,
-            SSEBridge,
-        )
-        assert AsyncQueueSubscriber is not None
-        assert AuditEmitter is not None
-        assert SyncCallback is not None
-        assert SSEBridge is not None
+        for name in (
+            "AsyncQueueSubscriber",
+            "AuditEmitter",
+            "SyncCallback",
+            "SSEBridge",
+        ):
+            assert getattr(entrypoints_pkg, name, None) is not None
 
     @staticmethod
     def test_all_defined() -> None:
@@ -1488,31 +1480,24 @@ class TestPackageInit:
 
     @staticmethod
     def test_scan_package_importable() -> None:
-        from security_skill_scan import scan_package
-        assert scan_package is not None
+        assert getattr(security_skill_scan, "scan_package", None) is not None
 
     @staticmethod
     def test_scan_skill_importable() -> None:
-        from security_skill_scan import scan_skill
-        assert scan_skill is not None
+        assert getattr(security_skill_scan, "scan_skill", None) is not None
 
     @staticmethod
     def test_all_types_importable() -> None:
-        from security_skill_scan import (
-            AsyncQueueSubscriber,
-            AuditEmitter,
-            Finding,
-            SSEBridge,
-            ScanResult,
-            SkillContext,
-            SyncCallback,
-        )
-        assert AsyncQueueSubscriber is not None
-        assert AuditEmitter is not None
-        assert Finding is not None
-        assert SSEBridge is not None
-        assert ScanResult is not None
-        assert SkillContext is not None
+        for name in (
+            "AsyncQueueSubscriber",
+            "AuditEmitter",
+            "Finding",
+            "SSEBridge",
+            "ScanResult",
+            "SkillContext",
+            "SyncCallback",
+        ):
+            assert getattr(security_skill_scan, name, None) is not None
         assert SyncCallback is not None
 
     @staticmethod

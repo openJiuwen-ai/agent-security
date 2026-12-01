@@ -119,7 +119,11 @@ def _build_ctx(
     ctx.get_raw.side_effect = get_raw_side_effect
     ctx.declaration_doc = "SKILL.md"
     chunks = chunks or {}
-    ctx.get_chunks.side_effect = lambda rel: chunks.get(rel, [])
+
+    def get_chunks(rel: str) -> list[FileChunk]:
+        return chunks.get(rel, [])
+
+    ctx.get_chunks.side_effect = get_chunks
     ctx.chunks = chunks
     return ctx
 
@@ -169,7 +173,7 @@ class TestGracefulDegradation:
     async def test_empty_upstream_returns_empty(self, make_finding: Any) -> None:
         ctx = _build_ctx()
         stage = LLMValidateStage()
-        stage._llm = _make_llm_mock("[]")
+        setattr(stage, "_llm", _make_llm_mock("[]"))
         upstream: UpstreamFindings = {"llm_tp4": [], "regex_txt": []}
         result = await stage.run(ctx=ctx, upstream=upstream)
         assert result == []
@@ -214,7 +218,7 @@ class TestVerdictMapping:
             }
         ])
         stage = LLMValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         result = await stage.run(
             ctx=ctx, upstream={"llm_tp4": [finding], "regex_txt": []}
@@ -248,7 +252,7 @@ class TestVerdictMapping:
             }
         ])
         stage = LLMValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         result = await stage.run(
             ctx=ctx, upstream={"llm_tp4": [], "regex_txt": [finding]}
@@ -278,7 +282,7 @@ class TestVerdictMapping:
             }
         ])
         stage = LLMValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         result = await stage.run(
             ctx=ctx, upstream={"llm_tp4": [finding], "regex_txt": []}
@@ -319,7 +323,7 @@ class TestVerdictMapping:
             },
         ])
         stage = LLMValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         result = await stage.run(
             ctx=ctx,
@@ -354,7 +358,7 @@ class TestSchemaValidation:
 
         llm_resp = "[]"  # LLM returned empty array — omitted everything.
         stage = LLMValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         result = await stage.run(
             ctx=ctx, upstream={"llm_tp4": [finding], "regex_txt": []}
@@ -377,7 +381,7 @@ class TestSchemaValidation:
             {"rule_id": "llm_tp4.rce", "verdict": "MAYBE", "reason": "bad verdict"},
         ])
         stage = LLMValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         result = await stage.run(
             ctx=ctx, upstream={"llm_tp4": [finding], "regex_txt": []}
@@ -402,7 +406,7 @@ class TestSchemaValidation:
             }
         ])
         stage = LLMValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         result = await stage.run(
             ctx=ctx, upstream={"llm_tp4": [finding], "regex_txt": []}
@@ -433,7 +437,7 @@ class TestSchemaValidation:
             }
         ])
         stage = LLMValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         result = await stage.run(
             ctx=ctx, upstream={"llm_tp4": [finding], "regex_txt": []}
@@ -466,7 +470,7 @@ class TestSchemaValidation:
             },
         ])
         stage = LLMValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         result = await stage.run(
             ctx=ctx, upstream={"llm_tp4": [finding], "regex_txt": []}
@@ -494,7 +498,7 @@ class TestSchemaValidation:
             }
         ])
         stage = LLMValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         result = await stage.run(
             ctx=ctx, upstream={"llm_tp4": [finding], "regex_txt": []}
@@ -652,7 +656,7 @@ class TestLLMExceptionIsolation:
         llm.chat = AsyncMock(side_effect=RuntimeError("LLM down"))
 
         stage = LLMValidateStage()
-        stage._llm = llm
+        setattr(stage, "_llm", llm)
 
         result = await stage.run(
             ctx=ctx, upstream={"llm_tp4": [finding], "regex_txt": []}
@@ -671,7 +675,7 @@ class TestLLMExceptionIsolation:
         ctx = _build_ctx(chunks={finding.file_path: [chunk]})
 
         stage = LLMValidateStage()
-        stage._llm = _make_llm_mock("not json at all")
+        setattr(stage, "_llm", _make_llm_mock("not json at all"))
 
         result = await stage.run(
             ctx=ctx, upstream={"llm_tp4": [finding], "regex_txt": []}
@@ -715,7 +719,7 @@ class TestUpstreamMerging:
             },
         ])
         stage = LLMValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         result = await stage.run(
             ctx=ctx,
@@ -742,7 +746,7 @@ class TestUpstreamMerging:
             }
         ])
         stage = LLMValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         # Only llm_tp4 key present; regex_txt key absent.
         result = await stage.run(
@@ -774,7 +778,7 @@ class TestSizeLimit:
         ctx.chunks = {}
 
         stage = LLMValidateStage()
-        stage._llm = _make_llm_mock("[]")
+        setattr(stage, "_llm", _make_llm_mock("[]"))
 
         result = await stage.run(
             ctx=ctx,
@@ -815,7 +819,7 @@ class TestSizeLimit:
             }
         ])
         stage = LLMValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         result = await stage.run(
             ctx=ctx,
@@ -906,7 +910,7 @@ class TestPromptContent:
         llm = MagicMock()
         llm.chat = _chat
         stage = LLMValidateStage()
-        stage._llm = llm
+        setattr(stage, "_llm", llm)
 
         await stage.run(
             ctx=ctx, upstream={"llm_tp4": [finding], "regex_txt": []}
@@ -938,7 +942,7 @@ class TestPromptContent:
         llm = MagicMock()
         llm.chat = _chat
         stage = LLMValidateStage()
-        stage._llm = llm
+        setattr(stage, "_llm", llm)
 
         await stage.run(
             ctx=ctx, upstream={"llm_tp4": [finding], "regex_txt": []}
@@ -975,7 +979,7 @@ class TestPromptContent:
         llm = MagicMock()
         llm.chat = _chat
         stage = LLMValidateStage()
-        stage._llm = llm
+        setattr(stage, "_llm", llm)
 
         await stage.run(
             ctx=ctx, upstream={"llm_tp4": [finding], "regex_txt": []}
@@ -1010,7 +1014,7 @@ class TestPromptContent:
         llm = MagicMock()
         llm.chat = _chat
         stage = LLMValidateStage()
-        stage._llm = llm
+        setattr(stage, "_llm", llm)
 
         await stage.run(
             ctx=ctx, upstream={"llm_tp4": [finding], "regex_txt": []}
@@ -1041,7 +1045,7 @@ class TestPromptContent:
         llm = MagicMock()
         llm.chat = _chat
         stage = LLMValidateStage()
-        stage._llm = llm
+        setattr(stage, "_llm", llm)
 
         await stage.run(
             ctx=ctx, upstream={"llm_tp4": [finding], "regex_txt": []}
@@ -1075,7 +1079,7 @@ class TestPromptContent:
         llm = MagicMock()
         llm.chat = _chat
         stage = LLMValidateStage()
-        stage._llm = llm
+        setattr(stage, "_llm", llm)
 
         await stage.run(
             ctx=ctx, upstream={"llm_tp4": [finding], "regex_txt": []}
@@ -1161,7 +1165,7 @@ class TestReasonTruncation:
             "confidence": 0.85, "reason": self._long_reason(),
         }])
         stage = LLMValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         result = await stage.run(
             ctx=ctx, upstream={"llm_tp4": [finding], "regex_txt": []}
@@ -1186,7 +1190,7 @@ class TestReasonTruncation:
             "confidence": 0.85, "reason": self._long_reason(),
         }])
         stage = LLMValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         result = await stage.run(
             ctx=ctx, upstream={"llm_tp4": [finding], "regex_txt": []}
@@ -1212,7 +1216,7 @@ class TestReasonTruncation:
             "reason": self._long_reason(),
         }])
         stage = LLMValidateStage()
-        stage._llm = _make_llm_mock(llm_resp)
+        setattr(stage, "_llm", _make_llm_mock(llm_resp))
 
         result = await stage.run(
             ctx=ctx, upstream={"llm_tp4": [finding], "regex_txt": []}

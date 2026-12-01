@@ -227,11 +227,6 @@ class TestNoDataLoss:
 
     @staticmethod
     def test_empty_chunks_no_pinned_returns_empty():
-        from security_skill_scan.stages.helpers.batch import (
-    batch_chunks_by_budget,
-    split_chunk_for_budget,
-)
-        from security_skill_scan.core.types import FileChunk
 
         result = batch_chunks_by_budget([], pinned=None)
         assert result == []
@@ -239,11 +234,6 @@ class TestNoDataLoss:
     @staticmethod
     def test_empty_chunks_with_pinned_returns_pinned_batch():
         """Pinned SKILL.md MUST appear in at least one batch even when no other chunks exist."""
-        from security_skill_scan.stages.helpers.batch import (
-    batch_chunks_by_budget,
-    split_chunk_for_budget,
-)
-        from security_skill_scan.core.types import FileChunk
 
         md = FileChunk(
             file_path="SKILL.md", start_line=1, end_line=10, is_code=False,
@@ -256,11 +246,6 @@ class TestNoDataLoss:
     @staticmethod
     def test_oversized_single_chunk_processed_in_own_batch():
         """A single chunk larger than budget must NOT be silently dropped."""
-        from security_skill_scan.stages.helpers.batch import (
-    batch_chunks_by_budget,
-    split_chunk_for_budget,
-)
-        from security_skill_scan.core.types import FileChunk
 
         huge = FileChunk(
             file_path="big.py", start_line=1, end_line=5000, is_code=True,
@@ -272,11 +257,6 @@ class TestNoDataLoss:
 
     @staticmethod
     def test_pinned_oversized_each_regular_gets_own_batch():
-        from security_skill_scan.stages.helpers.batch import (
-    batch_chunks_by_budget,
-    split_chunk_for_budget,
-)
-        from security_skill_scan.core.types import FileChunk
 
         huge_md = FileChunk(
             file_path="SKILL.md", start_line=1, end_line=5000, is_code=False,
@@ -316,11 +296,6 @@ class TestNoDataLoss:
     @staticmethod
     def test_all_chunks_appear_in_some_batch(tmp_path):
         """Exhaustive: no chunk is dropped across various configs."""
-        from security_skill_scan.stages.helpers.batch import (
-    batch_chunks_by_budget,
-    split_chunk_for_budget,
-)
-        from security_skill_scan.core.types import FileChunk
 
         chunks = [
             FileChunk(

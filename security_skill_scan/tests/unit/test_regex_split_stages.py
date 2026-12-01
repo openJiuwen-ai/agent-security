@@ -204,7 +204,6 @@ class TestLogFileNotScanned:
     def test_regex_code_does_not_scan_log(
         make_chunk, tmp_path: Path
     ) -> None:
-        from security_skill_scan.stages.regex_stage import RegexCodeStage
         rules = _write_rules(
             tmp_path / "rules.yaml",
             [
@@ -228,7 +227,6 @@ class TestLogFileNotScanned:
     def test_regex_txt_does_not_scan_log(
         make_chunk, tmp_path: Path
     ) -> None:
-        from security_skill_scan.stages.regex_stage import RegexTxtStage
         rules = _write_rules(
             tmp_path / "rules.yaml",
             [
@@ -253,7 +251,6 @@ class TestLogFileNotScanned:
         make_chunk, tmp_path: Path
     ) -> None:
         """Backward-compat: legacy RegexStage also skips .log."""
-        from security_skill_scan.stages.regex_stage import RegexStage
         rules = _write_rules(
             tmp_path / "rules.yaml",
             [

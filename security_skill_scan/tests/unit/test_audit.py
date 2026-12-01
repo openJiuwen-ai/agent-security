@@ -17,6 +17,7 @@ from dataclasses import asdict
 
 import pytest
 
+import security_skill_scan.audit as audit_pkg
 from security_skill_scan.audit import (
     AuditEvent,
     AuditEventType,
@@ -470,36 +471,23 @@ class TestAuditInit:
 
     @staticmethod
     def test_audit_imports_event_types() -> None:
-        from security_skill_scan.audit import AuditEvent, AuditEventType
-
-        assert AuditEvent is not None
-        assert AuditEventType is not None
+        assert getattr(audit_pkg, "AuditEvent", None) is not None
+        assert getattr(audit_pkg, "AuditEventType", None) is not None
 
     @staticmethod
     def test_audit_imports_subscribers() -> None:
-        from security_skill_scan.audit import (
-            AsyncQueueSubscriber,
-            AuditSubscriber,
-            SSEBridge,
-            SyncCallback,
-        )
-
-        assert SyncCallback is not None
-        assert AsyncQueueSubscriber is not None
-        assert SSEBridge is not None
-        assert AuditSubscriber is not None
+        for name in (
+            "AsyncQueueSubscriber",
+            "AuditSubscriber",
+            "SSEBridge",
+            "SyncCallback",
+        ):
+            assert getattr(audit_pkg, name, None) is not None
 
     @staticmethod
     def test_audit_imports_emitter_and_context() -> None:
-        from security_skill_scan.audit import (
-            AuditEmitter,
-            reset_scan_context,
-            set_scan_context,
-        )
-
-        assert AuditEmitter is not None
-        assert set_scan_context is not None
-        assert reset_scan_context is not None
+        for name in ("AuditEmitter", "reset_scan_context", "set_scan_context"):
+            assert getattr(audit_pkg, name, None) is not None
 
     @staticmethod
     def test_audit_all_defined() -> None:

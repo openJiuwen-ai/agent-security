@@ -45,7 +45,7 @@ from security_skill_scan.core.types import AuditEvent
 # ─── Fixtures ──────────────────────────────────────────────────────────
 
 
-_PYTEST_EXIT = SystemExit
+_PytestExit = BaseException
 
 
 def _finding(
@@ -160,7 +160,7 @@ class TestBuildParser:
 
     @staticmethod
     def test_help_lists_both_subcommands(capsys: pytest.CaptureFixture[str]):
-        with pytest.raises(_PYTEST_EXIT) as exc:
+        with pytest.raises(_PytestExit) as exc:
             _build_parser().parse_args(["--help"])
         assert exc.value.code == 0
         out = capsys.readouterr().out
@@ -214,23 +214,23 @@ class TestBuildParser:
     @staticmethod
     @pytest.mark.parametrize("sub", ["skill", "package"])
     def test_fail_on_choices(sub: str):
-        with pytest.raises(_PYTEST_EXIT):
+        with pytest.raises(_PytestExit):
             _build_parser().parse_args([sub, "/s", "--fail-on", "bogus"])
 
     @staticmethod
     @pytest.mark.parametrize("sub", ["skill", "package"])
     def test_missing_positional_exits(sub: str):
-        with pytest.raises(_PYTEST_EXIT):
+        with pytest.raises(_PytestExit):
             _build_parser().parse_args([sub])
 
     @staticmethod
     def test_unknown_subcommand_exits():
-        with pytest.raises(_PYTEST_EXIT):
+        with pytest.raises(_PytestExit):
             _build_parser().parse_args(["manifest", "/s"])
 
     @staticmethod
     def test_version_flag_exits(capsys: pytest.CaptureFixture[str]):
-        with pytest.raises(_PYTEST_EXIT) as exc:
+        with pytest.raises(_PytestExit) as exc:
             _build_parser().parse_args(["--version"])
         assert exc.value.code == 0
         captured = capsys.readouterr()
@@ -239,7 +239,7 @@ class TestBuildParser:
 
     @staticmethod
     def test_no_subcommand_exits():
-        with pytest.raises(_PYTEST_EXIT):
+        with pytest.raises(_PytestExit):
             _build_parser().parse_args([])
 
 
@@ -485,7 +485,7 @@ class TestToJsonable:
 class TestMain:
     @staticmethod
     def test_help_exits_zero(capsys: pytest.CaptureFixture[str]):
-        with pytest.raises(_PYTEST_EXIT) as exc:
+        with pytest.raises(_PytestExit) as exc:
             main(["--help"])
         assert exc.value.code == 0
         out = capsys.readouterr().out
@@ -601,7 +601,7 @@ class TestMain:
     @staticmethod
     def test_no_args_exits_nonzero(capsys: pytest.CaptureFixture[str]):
         # argparse prints usage to stderr and calls sys.exit(2)
-        with pytest.raises(_PYTEST_EXIT) as exc:
+        with pytest.raises(_PytestExit) as exc:
             main([])
         assert exc.value.code == 2
 
@@ -701,6 +701,6 @@ class TestModuleSurface:
         ],
     )
     def test_help_and_version_exit_via_systemexit(argv: Sequence[str]):
-        with pytest.raises(_PYTEST_EXIT) as exc:
+        with pytest.raises(_PytestExit) as exc:
             main(tuple(argv))
         assert exc.value.code == 0

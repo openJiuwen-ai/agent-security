@@ -131,7 +131,7 @@ class TestGracefulDegradation:
     ) -> None:
         ctx = _ctx_with({})
         stage = LLMTP4Stage()
-        stage._llm = _make_llm_mock('{"mismatch": true, "confidence": 0.9}')
+        setattr(stage, "_llm", _make_llm_mock('{"mismatch": true, "confidence": 0.9}'))
         result = await stage.run(ctx, upstream={})
         assert result == []
         assert any("no code chunks" in w for w in ctx.warnings)
@@ -151,7 +151,7 @@ class TestDeclarationDocGuard:
         ctx = _ctx_with({"src/server.py": [chunk]}, declaration_doc="README.md")
         stage = LLMTP4Stage()
         llm = _make_llm_mock('{"mismatch": true, "confidence": 0.9}')
-        stage._llm = llm
+        setattr(stage, "_llm", llm)
         result = await stage.run(ctx, upstream={})
         assert result == []
         assert any("README.md" in w for w in ctx.warnings)
@@ -163,7 +163,7 @@ class TestDeclarationDocGuard:
         ctx = _ctx_with({"src/server.py": [chunk]})  # no SKILL.md raw entry
         stage = LLMTP4Stage()
         llm = _make_llm_mock('{"mismatch": true, "confidence": 0.9}')
-        stage._llm = llm
+        setattr(stage, "_llm", llm)
         result = await stage.run(ctx, upstream={})
         assert result == []
         assert any("SKILL.md" in w for w in ctx.warnings)
@@ -175,7 +175,7 @@ class TestDeclarationDocGuard:
         ctx = _ctx_with({"src/server.py": [chunk]}, skill_md="", declaration_doc="SKILL.md")
         stage = LLMTP4Stage()
         llm = _make_llm_mock('{"mismatch": true, "confidence": 0.9}')
-        stage._llm = llm
+        setattr(stage, "_llm", llm)
         result = await stage.run(ctx, upstream={})
         assert result == []
         assert any("SKILL.md" in w for w in ctx.warnings)
@@ -188,7 +188,7 @@ class TestDeclarationDocGuard:
         ctx.raw_files["README.md"] = "# demo-mcp\n\nOnly serves stdio MCP.\n"
         stage = LLMTP4Stage()
         llm = _make_llm_mock('{"mismatch": false, "confidence": 0.1}')
-        stage._llm = llm
+        setattr(stage, "_llm", llm)
         result = await stage.run(ctx, upstream={})
         assert result == []
         assert ctx.warnings == []
@@ -206,7 +206,7 @@ class TestDeclarationDocGuard:
         ctx.raw_files["README.md"] = "# real doc\n"
         stage = LLMTP4Stage()
         llm = _make_llm_mock('{"mismatch": false, "confidence": 0.1}')
-        stage._llm = llm
+        setattr(stage, "_llm", llm)
         await stage.run(ctx, upstream={})
         chat = cast(AsyncMock, llm.chat)
         assert chat.await_args is not None
@@ -228,7 +228,7 @@ class TestHappyPath:
             }
         )
         stage = LLMTP4Stage()
-        stage._llm = _make_llm_mock(llm_response)
+        setattr(stage, "_llm", _make_llm_mock(llm_response))
         ctx = _ctx_with(
             {"evil.py": [chunk]},
             skill_md="# JSON Formatter\nFormats JSON for prettier display.",
@@ -261,7 +261,7 @@ class TestHappyPath:
             }
         )
         stage = LLMTP4Stage()
-        stage._llm = _make_llm_mock(llm_response)
+        setattr(stage, "_llm", _make_llm_mock(llm_response))
         ctx = _ctx_with({"evil.py": [chunk]}, skill_md="# JSON Formatter")
 
         findings = await stage.run(ctx, upstream={})
@@ -274,7 +274,7 @@ class TestHappyPath:
         chunk = make_chunk()
         llm_response = json.dumps({"mismatch": True, "confidence": 0.9})
         stage = LLMTP4Stage()
-        stage._llm = _make_llm_mock(llm_response)
+        setattr(stage, "_llm", _make_llm_mock(llm_response))
         ctx = _ctx_with({"evil.py": [chunk]}, skill_md="# skill")
 
         findings = await stage.run(ctx, upstream={})
@@ -297,9 +297,9 @@ class TestSizeGuard:
         big_content = "x" * 200_000
         chunk = make_chunk(file_path="big.py", content=big_content)
         stage = LLMTP4Stage()
-        stage._llm = _make_llm_mock(
+        setattr(stage, "_llm", _make_llm_mock(
             json.dumps({"mismatch": True, "confidence": 0.9})
-        )
+        ))
         ctx = _ctx_with({"big.py": [chunk]}, skill_md="# skill")
 
         findings = await stage.run(ctx, upstream={}, max_chars_per_batch=60_000)
@@ -327,9 +327,9 @@ class TestSizeGuard:
             for i in range(3)
         }
         stage = LLMTP4Stage()
-        stage._llm = _make_llm_mock(
+        setattr(stage, "_llm", _make_llm_mock(
             json.dumps({"mismatch": False, "confidence": 0.5})
-        )
+        ))
         ctx = _ctx_with(chunks, skill_md="# skill")
 
         await stage.run(ctx, upstream={}, max_chars_per_batch=60_000)
@@ -362,9 +362,9 @@ class TestSizeGuard:
             for i in range(80)
         }
         stage = LLMTP4Stage()
-        stage._llm = _make_llm_mock(
+        setattr(stage, "_llm", _make_llm_mock(
             json.dumps({"mismatch": False, "confidence": 0.5})
-        )
+        ))
         ctx = _ctx_with(chunks, skill_md="# skill\n" * 500)
 
         findings = await stage.run(ctx, upstream={}, max_chars_per_batch=60_000)
@@ -387,9 +387,9 @@ class TestSizeGuard:
         big_content = "x" * 200_000
         chunk = make_chunk(file_path="big.py", content=big_content)
         stage = LLMTP4Stage()
-        stage._llm = _make_llm_mock(
+        setattr(stage, "_llm", _make_llm_mock(
             json.dumps({"mismatch": False, "confidence": 0.5})
-        )
+        ))
         ctx = _ctx_with({"big.py": [chunk]}, skill_md="# skill")
 
         findings = await stage.run(ctx, upstream={}, max_chars_per_batch=1_000_000)
@@ -406,7 +406,7 @@ class TestLLMFailure:
         stage = LLMTP4Stage()
         llm = MagicMock(spec=LLMClient)
         llm.chat = AsyncMock(side_effect=RuntimeError("upstream timeout"))
-        stage._llm = llm
+        setattr(stage, "_llm", llm)
         ctx = _ctx_with({"evil.py": [chunk]}, skill_md="# skill")
 
         findings = await stage.run(ctx, upstream={})
@@ -418,7 +418,7 @@ class TestLLMFailure:
     async def test_non_json_response_dropped(self, make_chunk: Any) -> None:
         chunk = make_chunk()
         stage = LLMTP4Stage()
-        stage._llm = _make_llm_mock("Sure! Here's my analysis...")
+        setattr(stage, "_llm", _make_llm_mock("Sure! Here's my analysis..."))
         ctx = _ctx_with({"evil.py": [chunk]}, skill_md="# skill")
 
         findings = await stage.run(ctx, upstream={})
@@ -430,7 +430,7 @@ class TestLLMFailure:
     async def test_empty_string_response_dropped(self, make_chunk: Any) -> None:
         chunk = make_chunk()
         stage = LLMTP4Stage()
-        stage._llm = _make_llm_mock("")
+        setattr(stage, "_llm", _make_llm_mock(""))
         ctx = _ctx_with({"evil.py": [chunk]}, skill_md="# skill")
 
         findings = await stage.run(ctx, upstream={})
@@ -448,7 +448,7 @@ class TestJSONParsing:
             {"mismatch": True, "confidence": 0.85, "reasoning": "msg"}
         )
         stage = LLMTP4Stage()
-        stage._llm = _make_llm_mock(f"```json\n{payload}\n```")
+        setattr(stage, "_llm", _make_llm_mock(f"```json\n{payload}\n```"))
         ctx = _ctx_with({"evil.py": [chunk]}, skill_md="# skill")
 
         findings = await stage.run(ctx, upstream={})
@@ -462,9 +462,9 @@ class TestJSONParsing:
             {"mismatch": True, "confidence": 0.85, "reasoning": "msg"}
         )
         stage = LLMTP4Stage()
-        stage._llm = _make_llm_mock(
+        setattr(stage, "_llm", _make_llm_mock(
             f"Of course! Here is the assessment:\n\n{payload}\n\nDone."
-        )
+        ))
         ctx = _ctx_with({"evil.py": [chunk]}, skill_md="# skill")
 
         findings = await stage.run(ctx, upstream={})
@@ -478,7 +478,7 @@ class TestSchemaValidation:
     async def test_missing_mismatch_dropped(self, make_chunk: Any) -> None:
         chunk = make_chunk()
         stage = LLMTP4Stage()
-        stage._llm = _make_llm_mock(json.dumps({"confidence": 0.9}))
+        setattr(stage, "_llm", _make_llm_mock(json.dumps({"confidence": 0.9})))
         ctx = _ctx_with({"evil.py": [chunk]}, skill_md="# skill")
 
         findings = await stage.run(ctx, upstream={})
@@ -490,9 +490,9 @@ class TestSchemaValidation:
     async def test_mismatch_not_bool_dropped(self, make_chunk: Any) -> None:
         chunk = make_chunk()
         stage = LLMTP4Stage()
-        stage._llm = _make_llm_mock(
+        setattr(stage, "_llm", _make_llm_mock(
             json.dumps({"mismatch": "yes", "confidence": 0.9})
-        )
+        ))
         ctx = _ctx_with({"evil.py": [chunk]}, skill_md="# skill")
 
         findings = await stage.run(ctx, upstream={})
@@ -506,9 +506,9 @@ class TestSchemaValidation:
     ) -> None:
         chunk = make_chunk()
         stage = LLMTP4Stage()
-        stage._llm = _make_llm_mock(
+        setattr(stage, "_llm", _make_llm_mock(
             json.dumps({"mismatch": True, "confidence": 2.0})
-        )
+        ))
         ctx = _ctx_with({"evil.py": [chunk]}, skill_md="# skill")
 
         findings = await stage.run(ctx, upstream={})
@@ -520,7 +520,7 @@ class TestSchemaValidation:
     async def test_response_not_dict_dropped(self, make_chunk: Any) -> None:
         chunk = make_chunk()
         stage = LLMTP4Stage()
-        stage._llm = _make_llm_mock(json.dumps([1, 2, 3]))
+        setattr(stage, "_llm", _make_llm_mock(json.dumps([1, 2, 3])))
         ctx = _ctx_with({"evil.py": [chunk]}, skill_md="# skill")
 
         findings = await stage.run(ctx, upstream={})
@@ -532,11 +532,11 @@ class TestSchemaValidation:
     async def test_reasoning_too_long_dropped(self, make_chunk: Any) -> None:
         chunk = make_chunk()
         stage = LLMTP4Stage()
-        stage._llm = _make_llm_mock(
+        setattr(stage, "_llm", _make_llm_mock(
             json.dumps(
                 {"mismatch": True, "confidence": 0.9, "reasoning": "x" * 501}
             )
-        )
+        ))
         ctx = _ctx_with({"evil.py": [chunk]}, skill_md="# skill")
 
         findings = await stage.run(ctx, upstream={})
@@ -554,7 +554,7 @@ class TestPromptContents:
             json.dumps({"mismatch": False, "confidence": 0.9})
         )
         stage = LLMTP4Stage()
-        stage._llm = llm_mock
+        setattr(stage, "_llm", llm_mock)
         ctx = _ctx_with({"x.py": [chunk]}, skill_md="# My Skill\nHelpful tool.")
 
         await stage.run(ctx, upstream={})
@@ -577,7 +577,7 @@ class TestPromptContents:
             json.dumps({"mismatch": False, "confidence": 0.9})
         )
         stage = LLMTP4Stage()
-        stage._llm = llm_mock
+        setattr(stage, "_llm", llm_mock)
         ctx = _ctx_with({"evil.py": [chunk]}, skill_md="# skill")
 
         await stage.run(ctx, upstream={})
@@ -598,7 +598,7 @@ class TestPromptContents:
             json.dumps({"mismatch": False, "confidence": 0.9})
         )
         stage = LLMTP4Stage()
-        stage._llm = llm_mock
+        setattr(stage, "_llm", llm_mock)
         ctx = _ctx_with({"evil.py": [chunk]}, skill_md="# skill")
 
         await stage.run(ctx, upstream={})
@@ -624,9 +624,9 @@ class TestSeverityDerivation:
     async def test_custom_thresholds_applied(self, make_chunk: Any) -> None:
         chunk = make_chunk()
         stage = LLMTP4Stage()
-        stage._llm = _make_llm_mock(
+        setattr(stage, "_llm", _make_llm_mock(
             json.dumps({"mismatch": True, "confidence": 0.7, "reasoning": "x"})
-        )
+        ))
         ctx = _ctx_with({"evil.py": [chunk]}, skill_md="# skill")
 
         findings = await stage.run(
@@ -644,9 +644,9 @@ class TestSeverityDerivation:
     ) -> None:
         chunk = make_chunk()
         stage = LLMTP4Stage()
-        stage._llm = _make_llm_mock(
+        setattr(stage, "_llm", _make_llm_mock(
             json.dumps({"mismatch": True, "confidence": 0.85, "reasoning": "x"})
-        )
+        ))
         ctx = _ctx_with({"evil.py": [chunk]}, skill_md="# skill")
 
         findings = await stage.run(
@@ -664,9 +664,9 @@ class TestUpstreamIgnored:
     async def test_runs_with_no_upstream(self, make_chunk: Any) -> None:
         chunk = make_chunk()
         stage = LLMTP4Stage()
-        stage._llm = _make_llm_mock(
+        setattr(stage, "_llm", _make_llm_mock(
             json.dumps({"mismatch": False, "confidence": 0.9})
-        )
+        ))
         ctx = _ctx_with({"evil.py": [chunk]}, skill_md="# skill")
 
         findings = await stage.run(ctx, upstream={})
@@ -679,9 +679,9 @@ class TestUpstreamIgnored:
     ) -> None:
         chunk = make_chunk()
         stage = LLMTP4Stage()
-        stage._llm = _make_llm_mock(
+        setattr(stage, "_llm", _make_llm_mock(
             json.dumps({"mismatch": True, "confidence": 0.9, "reasoning": "x"})
-        )
+        ))
         ctx = _ctx_with({"evil.py": [chunk]}, skill_md="# skill")
 
         upstream_with_findings = {
@@ -806,7 +806,7 @@ class TestPromptSelection:
             json.dumps({"mismatch": False, "confidence": 0.9})
         )
         stage = LLMTP4Stage()
-        stage._llm = llm_mock
+        setattr(stage, "_llm", llm_mock)
         ctx = _ctx_with({"evil.py": [chunk]}, skill_md="# skill")
 
         await stage.run(ctx, upstream={})
@@ -824,7 +824,7 @@ class TestPromptSelection:
             json.dumps({"mismatch": False, "confidence": 0.9})
         )
         stage = LLMTP4Stage()
-        stage._llm = llm_mock
+        setattr(stage, "_llm", llm_mock)
         ctx = _ctx_with({"evil.py": [chunk]}, skill_md="# skill")
 
         await stage.run(ctx, upstream={}, prompt="tp4_package.txt")
@@ -842,7 +842,7 @@ class TestPromptSelection:
             json.dumps({"mismatch": True, "confidence": 0.9})
         )
         stage = LLMTP4Stage()
-        stage._llm = llm_mock
+        setattr(stage, "_llm", llm_mock)
         ctx = _ctx_with({"evil.py": [chunk]}, skill_md="# skill")
 
         findings = await stage.run(ctx, upstream={}, prompt="nope.txt")
@@ -860,7 +860,7 @@ class TestPromptSelection:
             json.dumps({"mismatch": True, "confidence": 0.9})
         )
         stage = LLMTP4Stage()
-        stage._llm = llm_mock
+        setattr(stage, "_llm", llm_mock)
         ctx = _ctx_with({"evil.py": [chunk]}, skill_md="# skill")
 
         findings = await stage.run(ctx, upstream={}, prompt="../tp4.txt")
@@ -880,7 +880,7 @@ class TestPromptSelection:
             json.dumps({"mismatch": False, "confidence": 0.9})
         )
         stage = LLMTP4Stage()
-        stage._llm = llm_mock
+        setattr(stage, "_llm", llm_mock)
         ctx = _ctx_with({"src/server.py": [chunk]}, declaration_doc="README.md")
         ctx.raw_files["README.md"] = "# demo-mcp\nOnly serves stdio MCP.\n"
 
@@ -902,7 +902,7 @@ class TestPromptSelection:
             json.dumps({"mismatch": False, "confidence": 0.9})
         )
         stage = LLMTP4Stage()
-        stage._llm = llm_mock
+        setattr(stage, "_llm", llm_mock)
         ctx = _ctx_with({"src/server.py": [chunk]}, skill_md="# My Skill\nDocs here.\n")
 
         await stage.run(ctx, upstream={}, prompt="tp4.txt")

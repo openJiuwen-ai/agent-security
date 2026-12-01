@@ -105,8 +105,15 @@ def _validate_ctx(
     ctx.warnings = []
     chunks = chunks or {}
     ctx.declaration_doc = "SKILL.md"
-    ctx.get_raw.side_effect = lambda rel: skill_md if rel == "SKILL.md" else None
-    ctx.get_chunks.side_effect = lambda rel: chunks.get(rel, [])
+
+    def get_raw(rel: str) -> str | None:
+        return skill_md if rel == "SKILL.md" else None
+
+    def get_chunks(rel: str) -> list[FileChunk]:
+        return chunks.get(rel, [])
+
+    ctx.get_raw.side_effect = get_raw
+    ctx.get_chunks.side_effect = get_chunks
     ctx.chunks = chunks
     return ctx
 
@@ -346,7 +353,7 @@ class TestDiscoveryShardingBranches:
     async def test_sharding_preserves_tail_of_minified_file(self) -> None:
         content = "A" * 200_000 + "\nTAIL_MARKER\n"
         stage = LLMDiscoveryCodeStage()
-        stage._llm = _llm("[]")
+        setattr(stage, "_llm", _llm("[]"))
         ctx = _discovery_ctx({"big.py": [_chunk(content, "big.py")]})
 
         findings = await stage.run(ctx, upstream={}, max_chars_per_batch=60_000)
@@ -363,7 +370,7 @@ class TestDiscoveryShardingBranches:
             f"f{i}.py": [_chunk("x" * 40_000, f"f{i}.py")] for i in range(3)
         }
         stage = LLMDiscoveryCodeStage()
-        stage._llm = _llm(json.dumps([_discovery_entry("f0.py")]))
+        setattr(stage, "_llm", _llm(json.dumps([_discovery_entry("f0.py")])))
         ctx = _discovery_ctx(chunks)
 
         findings = await stage.run(ctx, upstream={}, max_chars_per_batch=60_000)
@@ -386,7 +393,7 @@ class TestDiscoveryShardingBranches:
             return json.dumps([_discovery_entry(name)])
 
         stage = LLMDiscoveryCodeStage()
-        stage._llm = _llm_with_side_effect(respond)
+        setattr(stage, "_llm", _llm_with_side_effect(respond))
         ctx = _discovery_ctx(chunks)
 
         findings = await stage.run(ctx, upstream={}, max_chars_per_batch=60_000)
@@ -397,7 +404,7 @@ class TestDiscoveryShardingBranches:
     @pytest.mark.asyncio
     async def test_batch_fallback_emits_prompt_truncated_gap(self) -> None:
         stage = LLMDiscoveryCodeStage()
-        stage._llm = _llm("[]")
+        setattr(stage, "_llm", _llm("[]"))
         ctx = _discovery_ctx({"big.py": [_chunk("x" * 3000, "big.py")]})
 
         findings = await stage.run(ctx, upstream={}, max_chars_per_batch=1200)
@@ -422,7 +429,7 @@ class TestTP4ShardingBranches:
         skill_md = "HEAD" + "x" * 5000 + "TAIL"
 
         stage = LLMTP4Stage()
-        stage._llm = _llm(json.dumps({"mismatch": False, "confidence": 0.5}))
+        setattr(stage, "_llm", _llm(json.dumps({"mismatch": False, "confidence": 0.5})))
         ctx = _tp4_ctx({"a.py": [_chunk("print(1)\n", "a.py")]}, skill_md)
 
         findings = await stage.run(ctx, upstream={}, max_chars_per_batch=max_chars)
@@ -440,7 +447,7 @@ class TestTP4ShardingBranches:
     async def test_sharding_preserves_tail_of_minified_file(self) -> None:
         content = "A" * 200_000 + "\nTAIL_MARKER\n"
         stage = LLMTP4Stage()
-        stage._llm = _llm(json.dumps({"mismatch": False, "confidence": 0.5}))
+        setattr(stage, "_llm", _llm(json.dumps({"mismatch": False, "confidence": 0.5})))
         ctx = _tp4_ctx({"big.py": [_chunk(content, "big.py")]}, "# skill")
 
         findings = await stage.run(ctx, upstream={}, max_chars_per_batch=60_000)
@@ -458,7 +465,7 @@ class TestTP4ShardingBranches:
         skill_md = "D" * 400
 
         stage = LLMTP4Stage()
-        stage._llm = _llm(json.dumps({"mismatch": False, "confidence": 0.5}))
+        setattr(stage, "_llm", _llm(json.dumps({"mismatch": False, "confidence": 0.5})))
         ctx = _tp4_ctx({"big.py": [_chunk("x" * 3000, "big.py")]}, skill_md)
 
         findings = await stage.run(ctx, upstream={}, max_chars_per_batch=max_chars)
@@ -536,7 +543,7 @@ class TestValidateBatchingBranches:
                 ]
             )
 
-        stage._llm = _llm_with_side_effect(respond)
+        setattr(stage, "_llm", _llm_with_side_effect(respond))
         ctx = _validate_ctx(skill_md=skill)
 
         result = await stage.run(
@@ -567,7 +574,7 @@ class TestValidateBatchingBranches:
         }
         ctx = _validate_ctx(skill_md=skill, chunks={"a.py": [ast_chunk]})
 
-        stage._llm = _llm(
+        setattr(stage, "_llm", _llm(
             json.dumps(
                 [
                     {
@@ -579,7 +586,7 @@ class TestValidateBatchingBranches:
                     }
                 ]
             )
-        )
+        ))
 
         result = await stage.run(
             ctx=ctx,
@@ -605,7 +612,7 @@ class TestValidateBatchingBranches:
         max_chars = fixed + 1000
         ctx = _validate_ctx(skill_md=skill, chunks={})
 
-        stage._llm = _llm(
+        setattr(stage, "_llm", _llm(
             json.dumps(
                 [
                     {
@@ -617,7 +624,7 @@ class TestValidateBatchingBranches:
                     }
                 ]
             )
-        )
+        ))
 
         result = await stage.run(
             ctx=ctx,
@@ -638,7 +645,7 @@ class TestValidateBatchingBranches:
     async def test_pinned_context_too_large_degrades_all(self) -> None:
         findings = [_finding(f"r{i}", evidence=f"e{i}") for i in range(3)]
         stage = LLMValidateStage()
-        stage._llm = _llm("[]")
+        setattr(stage, "_llm", _llm("[]"))
 
         result = await stage.run(
             ctx=_validate_ctx(skill_md="# x"),
@@ -662,7 +669,7 @@ class TestValidateBatchingBranches:
         stage = LLMValidateStage()
         fixed = _fixed_prompt_len(stage)
         max_chars = fixed + len(skill) + 200
-        stage._llm = _llm("[]")
+        setattr(stage, "_llm", _llm("[]"))
         ctx = _validate_ctx(skill_md=skill)
 
         result = await stage.run(

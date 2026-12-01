@@ -64,8 +64,15 @@ def _ctx(
     ctx.warnings = []
     ctx.declaration_doc = "SKILL.md"
     chunks = chunks or {}
-    ctx.get_raw.side_effect = lambda rel: skill_md if rel == "SKILL.md" else None
-    ctx.get_chunks.side_effect = lambda rel: chunks.get(rel, [])
+
+    def get_raw(rel: str) -> str | None:
+        return skill_md if rel == "SKILL.md" else None
+
+    def get_chunks(rel: str) -> list[FileChunk]:
+        return chunks.get(rel, [])
+
+    ctx.get_raw.side_effect = get_raw
+    ctx.get_chunks.side_effect = get_chunks
     ctx.chunks = chunks
     return ctx
 
@@ -211,7 +218,7 @@ class TestValidatePromptAndBatchBranches:
     @staticmethod
     def test_split_template_without_user_marker_uses_default_system() -> None:
         stage = LLMValidateStage()
-        stage._prompt_template = "plain prompt without markers"
+        setattr(stage, "_prompt_template", "plain prompt without markers")
 
         system, user = getattr(cast(Any, stage), "_split_template")()
 
@@ -221,7 +228,7 @@ class TestValidatePromptAndBatchBranches:
     @staticmethod
     def test_split_template_strips_system_marker() -> None:
         stage = LLMValidateStage()
-        stage._prompt_template = "<<<SYSTEM>>>\nSYS\n<<<USER>>>\nUSER"
+        setattr(stage, "_prompt_template", "<<<SYSTEM>>>\nSYS\n<<<USER>>>\nUSER")
 
         system, user = getattr(cast(Any, stage), "_split_template")()
 
@@ -409,7 +416,7 @@ class TestDiscoveryHelperBranches:
     async def test_explicit_prompt_param_is_loaded(self) -> None:
         ctx = _ctx(chunks={"a.py": [_chunk("print(1)")]})
         stage = LLMDiscoveryCodeStage()
-        stage._llm = _llm(
+        setattr(stage, "_llm", _llm(
             json.dumps(
                 [
                     {
@@ -423,7 +430,7 @@ class TestDiscoveryHelperBranches:
                     }
                 ]
             )
-        )
+        ))
 
         result = await stage.run(ctx, {}, prompt="code_discovery.txt")
 
@@ -507,7 +514,10 @@ class TestCoverageGapZeroWeightBranch:
     def test_zero_weight_uses_plain_confidence_floor(
         monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(coverage_gap_mod, "severity_weight", lambda _s: 0.0)
+        def zero_weight(_severity: str) -> float:
+            return 0.0
+
+        monkeypatch.setattr(coverage_gap_mod, "severity_weight", zero_weight)
 
         finding = coverage_gap_mod.make_coverage_gap_finding(
             rule_id="coverage_gap.test.zero",

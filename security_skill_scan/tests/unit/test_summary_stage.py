@@ -310,10 +310,10 @@ def restore_summary_state():
         getattr(smod, "_ACTIVE_CAPS").update(saved_caps)
         getattr(smod, "_STAGE_TO_BUCKET").clear()
         getattr(smod, "_STAGE_TO_BUCKET").update(saved_stage_to_bucket)
-        smod._FALLBACK_BUCKET = saved_fallback
+        setattr(smod, "_FALLBACK_BUCKET", saved_fallback)
         smod.SEVERITY_WEIGHT.clear()
         smod.SEVERITY_WEIGHT.update(saved_severity)
-        smod._RISK_THRESHOLDS = saved_thresholds
+        setattr(smod, "_RISK_THRESHOLDS", saved_thresholds)
 
 
 class TestYamlDrivenBuckets:

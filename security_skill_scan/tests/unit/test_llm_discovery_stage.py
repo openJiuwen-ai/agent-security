@@ -242,7 +242,7 @@ class TestHappyPath:
         )
 
         stage = LLMDiscoveryCodeStage()
-        stage._llm = _make_llm_mock(llm_response)
+        setattr(stage, "_llm", _make_llm_mock(llm_response))
         ctx = _ctx_with_llm({"evil.py": [chunk]}, skill_md="# Safe skill")
 
         findings = await stage.run(ctx, upstream={})
@@ -283,7 +283,7 @@ class TestHappyPath:
             ]
         )
         stage = LLMDiscoveryTextStage()
-        stage._llm = _make_llm_mock(llm_response)
+        setattr(stage, "_llm", _make_llm_mock(llm_response))
         ctx = _ctx_with_llm({"docs.md": [chunk]})
 
         findings = await stage.run(ctx, upstream={})
@@ -296,7 +296,7 @@ class TestHappyPath:
     async def test_empty_array_is_clean(self, make_chunk: Any) -> None:
         chunk = make_chunk(file_path="ok.py", content="print('hi')\n", is_code=True)
         stage = LLMDiscoveryCodeStage()
-        stage._llm = _make_llm_mock("[]")
+        setattr(stage, "_llm", _make_llm_mock("[]"))
         ctx = _ctx_with_llm({"ok.py": [chunk]})
 
         findings = await stage.run(ctx, upstream={})
@@ -322,7 +322,7 @@ class TestSizeGuard:
         big_content = "x" * 200_000
         chunk = make_chunk(file_path="big.py", content=big_content, is_code=True)
         stage = LLMDiscoveryCodeStage()
-        stage._llm = _make_llm_mock("[]")
+        setattr(stage, "_llm", _make_llm_mock("[]"))
         ctx = _ctx_with_llm({"big.py": [chunk]})
 
         findings = await stage.run(ctx, upstream={}, max_chars_per_batch=60_000)
@@ -348,7 +348,7 @@ class TestSizeGuard:
             for i in range(3)
         }
         stage = LLMDiscoveryCodeStage()
-        stage._llm = _make_llm_mock("[]")
+        setattr(stage, "_llm", _make_llm_mock("[]"))
         ctx = _ctx_with_llm(chunks)
 
         await stage.run(ctx, upstream={}, max_chars_per_batch=60_000)
@@ -380,7 +380,7 @@ class TestSizeGuard:
             for i in range(80)
         }
         stage = LLMDiscoveryCodeStage()
-        stage._llm = _make_llm_mock("[]")
+        setattr(stage, "_llm", _make_llm_mock("[]"))
         ctx = _ctx_with_llm(chunks)
 
         findings = await stage.run(ctx, upstream={}, max_chars_per_batch=60_000)
@@ -404,7 +404,7 @@ class TestSizeGuard:
         # guard is the only check; the actual LLM response is mocked).
         chunk = make_chunk(file_path="big.py", content="x" * 200_000, is_code=True)
         stage = LLMDiscoveryCodeStage()
-        stage._llm = _make_llm_mock("[]")
+        setattr(stage, "_llm", _make_llm_mock("[]"))
         ctx = _ctx_with_llm({"big.py": [chunk]})
 
         # 1 MB budget — well over the actual prompt size.
@@ -428,7 +428,7 @@ class TestLLMFailure:
         stage = LLMDiscoveryCodeStage()
         llm = MagicMock(spec=LLMClient)
         llm.chat = AsyncMock(side_effect=RuntimeError("upstream timeout"))
-        stage._llm = llm
+        setattr(stage, "_llm", llm)
         ctx = _ctx_with_llm({"x.py": [chunk]})
 
         findings = await stage.run(ctx, upstream={})
@@ -440,7 +440,7 @@ class TestLLMFailure:
     async def test_non_json_response_dropped(self, make_chunk: Any) -> None:
         chunk = make_chunk(file_path="x.py", content="x\n", is_code=True)
         stage = LLMDiscoveryCodeStage()
-        stage._llm = _make_llm_mock("I cannot assist with that request.")
+        setattr(stage, "_llm", _make_llm_mock("I cannot assist with that request."))
         ctx = _ctx_with_llm({"x.py": [chunk]})
 
         findings = await stage.run(ctx, upstream={})
@@ -452,7 +452,7 @@ class TestLLMFailure:
     async def test_empty_string_response_dropped(self, make_chunk: Any) -> None:
         chunk = make_chunk(file_path="x.py", content="x\n", is_code=True)
         stage = LLMDiscoveryCodeStage()
-        stage._llm = _make_llm_mock("")
+        setattr(stage, "_llm", _make_llm_mock(""))
         ctx = _ctx_with_llm({"x.py": [chunk]})
 
         findings = await stage.run(ctx, upstream={})
@@ -464,7 +464,7 @@ class TestLLMFailure:
     async def test_unbalanced_brackets_dropped(self, make_chunk: Any) -> None:
         chunk = make_chunk(file_path="x.py", content="x\n", is_code=True)
         stage = LLMDiscoveryCodeStage()
-        stage._llm = _make_llm_mock('["unterminated')
+        setattr(stage, "_llm", _make_llm_mock('["unterminated'))
         ctx = _ctx_with_llm({"x.py": [chunk]})
 
         findings = await stage.run(ctx, upstream={})
@@ -507,7 +507,7 @@ class TestJSONParsing:
             ]
         )
         stage = LLMDiscoveryCodeStage()
-        stage._llm = _make_llm_mock(f"```json\n{payload}\n```")
+        setattr(stage, "_llm", _make_llm_mock(f"```json\n{payload}\n```"))
         ctx = _ctx_with_llm({"x.py": [chunk]})
 
         findings = await stage.run(ctx, upstream={})
@@ -532,9 +532,9 @@ class TestJSONParsing:
             ]
         )
         stage = LLMDiscoveryCodeStage()
-        stage._llm = _make_llm_mock(
+        setattr(stage, "_llm", _make_llm_mock(
             f"Sure! Here you go:\n\n{payload}\n\nHope that helps."
-        )
+        ))
         ctx = _ctx_with_llm({"x.py": [chunk]})
 
         findings = await stage.run(ctx, upstream={})
@@ -565,7 +565,7 @@ class TestJSONParsing:
         stage = LLMDiscoveryCodeStage()
         # String entry with an unbalanced ``[`` is impossible at the JSON
         # level (it must be escaped), so we just verify the balanced case.
-        stage._llm = _make_llm_mock(f"noise {inner} more noise")
+        setattr(stage, "_llm", _make_llm_mock(f"noise {inner} more noise"))
         ctx = _ctx_with_llm({"x.py": [chunk]})
 
         findings = await stage.run(ctx, upstream={})
@@ -647,7 +647,7 @@ class TestSchemaValidation:
             ]
         )
         stage = LLMDiscoveryCodeStage()
-        stage._llm = _make_llm_mock(bad)
+        setattr(stage, "_llm", _make_llm_mock(bad))
         ctx = _ctx_with_llm({"x.py": [chunk]})
 
         findings = await stage.run(ctx, upstream={})
@@ -680,7 +680,7 @@ class TestSchemaValidation:
             ]
         )
         stage = LLMDiscoveryCodeStage()
-        stage._llm = _make_llm_mock(bad)
+        setattr(stage, "_llm", _make_llm_mock(bad))
         ctx = _ctx_with_llm({"x.py": [chunk]})
         findings = await stage.run(ctx, upstream={})
         assert findings[0].severity == "critical"
@@ -702,7 +702,7 @@ class TestPromptContents:
         )
         llm_mock = _make_llm_mock("[]")
         stage = LLMDiscoveryCodeStage()
-        stage._llm = llm_mock
+        setattr(stage, "_llm", llm_mock)
         ctx = _ctx_with_llm({"x.py": [chunk]}, skill_md="# My Skill\nDoes useful things.")
 
         await stage.run(ctx, upstream={})
@@ -723,7 +723,7 @@ class TestPromptContents:
         chunk = make_chunk(file_path="x.py", content="x = 1\n", is_code=True)
         llm_mock = _make_llm_mock("[]")
         stage = LLMDiscoveryCodeStage()
-        stage._llm = llm_mock
+        setattr(stage, "_llm", llm_mock)
         ctx = _ctx_with_llm({"x.py": [chunk]})  # no SKILL.md
         findings = await stage.run(ctx, upstream={})
         assert findings == []
@@ -739,7 +739,7 @@ class TestPromptContents:
         )
         llm_mock = _make_llm_mock("[]")
         stage = LLMDiscoveryCodeStage()
-        stage._llm = llm_mock
+        setattr(stage, "_llm", llm_mock)
         ctx = _ctx_with_llm({"evil.py": [chunk]})
 
         await stage.run(ctx, upstream={})
@@ -757,7 +757,7 @@ class TestPromptContents:
         chunk = make_chunk(file_path="x.py", content="x\n", is_code=True)
         llm_mock = _make_llm_mock("[]")
         stage = LLMDiscoveryCodeStage()
-        stage._llm = llm_mock
+        setattr(stage, "_llm", llm_mock)
         ctx = _ctx_with_llm({"x.py": [chunk]})
 
         await stage.run(ctx, upstream={})
@@ -776,7 +776,7 @@ class TestPromptContents:
         )
         llm_mock = _make_llm_mock("[]")
         stage = LLMDiscoveryTextStage()
-        stage._llm = llm_mock
+        setattr(stage, "_llm", llm_mock)
         ctx = _ctx_with_llm({"README.md": [chunk]})
 
         await stage.run(ctx, upstream={})
@@ -793,7 +793,7 @@ class TestPromptContents:
         chunk = make_chunk(file_path="x.py", content="x\n", is_code=True)
         llm_mock = _make_llm_mock("[]")
         stage = LLMDiscoveryCodeStage()
-        stage._llm = llm_mock
+        setattr(stage, "_llm", llm_mock)
         ctx = _ctx_with_llm({"x.py": [chunk]})
 
         await stage.run(ctx, upstream={})
@@ -818,7 +818,7 @@ class TestPromptContents:
         chunk = make_chunk(file_path="x.py", content="x\n", is_code=True)
         llm_mock = _make_llm_mock("[]")
         stage = LLMDiscoveryCodeStage()
-        stage._llm = llm_mock
+        setattr(stage, "_llm", llm_mock)
         ctx = _ctx_with_llm({"x.py": [chunk]})
 
         await stage.run(ctx, upstream={})
@@ -849,7 +849,7 @@ class TestPredicateFilter:
         )
         llm_mock = _make_llm_mock("[]")
         stage = LLMDiscoveryCodeStage()
-        stage._llm = llm_mock
+        setattr(stage, "_llm", llm_mock)
         ctx = _ctx_with_llm({"a.py": [code_chunk], "b.md": [text_chunk]})
 
         await stage.run(ctx, upstream={})
@@ -870,7 +870,7 @@ class TestPredicateFilter:
         )
         llm_mock = _make_llm_mock("[]")
         stage = LLMDiscoveryTextStage()
-        stage._llm = llm_mock
+        setattr(stage, "_llm", llm_mock)
         ctx = _ctx_with_llm({"a.py": [code_chunk], "b.md": [text_chunk]})
 
         await stage.run(ctx, upstream={})
@@ -884,7 +884,7 @@ class TestPredicateFilter:
         """Sanity: when no chunks pass the predicate, no LLM call is made."""
         llm_mock = _make_llm_mock("[]")
         stage = LLMDiscoveryCodeStage()
-        stage._llm = llm_mock
+        setattr(stage, "_llm", llm_mock)
         ctx = _ctx_with_llm({})
 
         await stage.run(ctx, upstream={})
@@ -996,7 +996,7 @@ class TestRunSignature:
     async def test_run_accepts_params_keyword(self, make_chunk: Any) -> None:
         chunk = make_chunk(file_path="x.py", content="x\n", is_code=True)
         stage = LLMDiscoveryCodeStage()
-        stage._llm = _make_llm_mock("[]")
+        setattr(stage, "_llm", _make_llm_mock("[]"))
         ctx = _ctx_with_llm({"x.py": [chunk]})
 
         # Must accept **params without raising TypeError.
@@ -1027,7 +1027,7 @@ class TestMessageTruncation:
             "message": "m" * (_MAX_MESSAGE_CHARS + 1),
         }])
         stage = LLMDiscoveryCodeStage()
-        stage._llm = _make_llm_mock(payload)
+        setattr(stage, "_llm", _make_llm_mock(payload))
         ctx = _ctx_with_llm({"x.py": [chunk]})
 
         findings = await stage.run(ctx, upstream={})
@@ -1049,7 +1049,7 @@ class TestMessageTruncation:
             "message": "m" * (_MAX_MESSAGE_CHARS + 1),
         }])
         stage = LLMDiscoveryCodeStage()
-        stage._llm = _make_llm_mock(payload)
+        setattr(stage, "_llm", _make_llm_mock(payload))
         ctx = _ctx_with_llm({"x.py": [chunk]})
 
         findings = await stage.run(ctx, upstream={})
@@ -1075,7 +1075,7 @@ class TestMessageTruncation:
             "message": "short",
         }])
         stage = LLMDiscoveryCodeStage()
-        stage._llm = _make_llm_mock(payload)
+        setattr(stage, "_llm", _make_llm_mock(payload))
         ctx = _ctx_with_llm({"x.py": [chunk]})
 
         findings = await stage.run(ctx, upstream={})

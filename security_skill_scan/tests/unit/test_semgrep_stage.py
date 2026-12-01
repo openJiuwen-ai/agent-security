@@ -996,7 +996,6 @@ class TestWriteChunksToTempReconstructs:
     @staticmethod
     def test_multi_chunk_file_is_concatenated(tmp_path: Path) -> None:
         """Multi-chunk file: chunks joined with \n, full file restored."""
-        from security_skill_scan.stages.semgrep_stage import SemgrepStage
 
         chunk1 = FileChunk(
             file_path='evil.py', start_line=1, end_line=2, is_code=True,
@@ -1018,7 +1017,6 @@ class TestWriteChunksToTempReconstructs:
     @staticmethod
     def test_cross_chunk_pattern_visible(tmp_path: Path) -> None:
         """Pattern that spans chunk boundary must be visible in reconstruction."""
-        from security_skill_scan.stages.semgrep_stage import SemgrepStage
 
         chunk1 = FileChunk(
             file_path='cross.py', start_line=1, end_line=1, is_code=True,
@@ -1041,7 +1039,6 @@ class TestWriteChunksToTempReconstructs:
     @staticmethod
     def test_non_code_chunks_skipped(tmp_path: Path) -> None:
         """Non-code chunks (e.g. .txt) are not written to temp dir."""
-        from security_skill_scan.stages.semgrep_stage import SemgrepStage
 
         code_chunk = FileChunk(
             file_path='evil.py', start_line=1, end_line=1, is_code=True,
