@@ -48,6 +48,7 @@ from security_skill_scan.core.types import AuditEvent
 
 _PYTEST_EXIT = SystemExit
 
+
 def _finding(
     *,
     rule_id: str = "regex.cmd_injection",
