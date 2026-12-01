@@ -42,7 +42,7 @@ def compute_dir_hash(skill_path: Path) -> str:
                 for block in iter(lambda: fh.read(_HASH_BLOCK_BYTES), b""):
                     hasher.update(block)
                 hasher.update(b"\0")
-        except (OSError, PermissionError, ValueError):
+        except (OSError, ValueError):
             # Permission denied, broken symlink, or path outside root
             continue
 

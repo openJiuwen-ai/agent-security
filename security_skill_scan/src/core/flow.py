@@ -166,7 +166,8 @@ class FlowLoader:
         """Read and parse a user flow YAML file (without merging)."""
         return self._load_yaml(user_path)
 
-    def _load_yaml(self, path: Path) -> FlowConfig:
+    @staticmethod
+    def _load_yaml(path: Path) -> FlowConfig:
         """Parse a flow YAML file into a :class:`FlowConfig`.
 
         Args:
@@ -333,8 +334,9 @@ class FlowLoader:
 
     # ─── Topological sort (Kahn's algorithm) ───────────────────────────────
 
+    @staticmethod
     def _topological_levels(
-        self, stages: list[FlowStageEntry]
+        stages: list[FlowStageEntry]
     ) -> list[list[FlowStageEntry]]:
         """Kahn's algorithm — group stages into parallelisable levels.
 

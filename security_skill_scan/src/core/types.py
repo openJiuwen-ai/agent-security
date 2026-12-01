@@ -381,7 +381,7 @@ class SkillContext:
             CompressionStatus.FAILED: 2,
             CompressionStatus.LLM_COMPRESSED: 3,
         }
-        return max(chunks, key=lambda c: order[c.compression_status]).compression_status
+        return max(chunks, key=lambda c: order.get(c.compression_status, 0)).compression_status
 
 
 # ─── §3.3 AuditEvent + ScanResult ────────────────────────────────────────
