@@ -335,7 +335,7 @@ def _trace_call_chain(
                 if not isinstance(name, str) or not isinstance(info, dict):
                     continue
                 # Only pull vars that actually appear in this finding's evidence.
-                if not re.search(r"\b" + re.escape(name) + r"\b", ev):
+                if not re.search(rf"\b{re.escape(name)}\b", ev):
                     continue
                 for key in ("assigned_at_lines", "used_at_lines"):
                     for ln2 in info.get(key) or []:
@@ -914,7 +914,7 @@ class CodeValidateStage:
                     break
         if end == -1:
             return None
-        candidate = stripped[start : end + 1]
+        candidate = stripped[start:end + 1]
         try:
             data = json.loads(candidate)
         except json.JSONDecodeError:
