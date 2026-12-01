@@ -27,6 +27,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport
 from security_skill_scan.api import create_app
+from security_skill_scan.api import routes as api_routes
 from security_skill_scan.api.registry import ScanEntry
 from security_skill_scan.core.types import ScanResult
 
@@ -195,17 +196,31 @@ class TestCreateScanTargetKinds:
         assert skill_resp.json()["scan_id"] != pkg_resp.json()["scan_id"]
 
     async def test_user_flow_overrides_flow_used_in_payload(
+        self, client: httpx.AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A flow inside the bundled flow dir is echoed as ``flow_used``."""
+        flow = tmp_path / "flow.yaml"
+        flow.write_text("stages: []\n")
+        monkeypatch.setattr(api_routes, "DEFAULT_FLOW_PATH", flow)
+
+        resp = await _post_target(
+            client, "/scans", _CLEAN_SKILL, user_flow=flow.name
+        )
+        assert resp.status_code == 202
+        assert resp.json()["flow_used"] == str(flow.resolve())
+
+    async def test_user_flow_outside_flow_dir_is_rejected(
         self, client: httpx.AsyncClient, tmp_path: Path
     ) -> None:
-        """When a user flow is supplied it is echoed as ``flow_used``."""
+        """A path outside the bundled flow dir must not be read by the server."""
         flow = tmp_path / "flow.yaml"
         flow.write_text("stages: []\n")
 
         resp = await _post_target(
             client, "/scans", _CLEAN_SKILL, user_flow=str(flow)
         )
-        assert resp.status_code == 202
-        assert resp.json()["flow_used"] == str(flow)
+        assert resp.status_code == 400
+        assert resp.json()["error"] == "invalid_user_flow"
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -238,7 +253,7 @@ class TestGetScan:
         for _ in range(60):
             await asyncio.sleep(0.5)
             resp = await client.get(f"/scans/{scan_id}")
-            if resp.status_code == 200:
+            if resp.status_code == 200 and "risks" in resp.json():
                 result = resp.json()
                 break
 
@@ -270,7 +285,7 @@ class TestGetScan:
         for _ in range(60):
             await asyncio.sleep(0.5)
             resp = await client.get(f"/scans/{scan_id}")
-            if resp.status_code == 200:
+            if resp.status_code == 200 and "risks" in resp.json():
                 result = resp.json()
                 break
 
@@ -289,7 +304,7 @@ class TestGetScan:
         for _ in range(60):
             await asyncio.sleep(0.5)
             resp = await client.get(f"/scans/{scan_id}")
-            if resp.status_code == 200:
+            if resp.status_code == 200 and "risks" in resp.json():
                 result = resp.json()
                 break
 
@@ -331,7 +346,7 @@ class TestGetAudit:
         for _ in range(60):
             await asyncio.sleep(0.5)
             resp = await client.get(f"/scans/{scan_id}")
-            if resp.status_code == 200:
+            if resp.status_code == 200 and "risks" in resp.json():
                 break
 
         # Get audit log
