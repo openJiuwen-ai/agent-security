@@ -1,0 +1,1055 @@
+"""Code validation stage — LLM deep verification of static findings.
+
+Receives findings from the ``regex`` and ``semgrep`` stages and uses an LLM
+to perform **deep verification** of each finding — tracing reachability, data
+flow, net effect, and benign-counterexample presence — yielding a verdict
+(``agree`` / ``disagree`` / ``uncertain``) per finding.
+
+Spec §9 — default stage, **async**, validator.
+Upstream: ``{"regex": [...], "semgrep": [...]}``
+
+Map-reduce design (§11):
+- The "scan objects" for this stage are the upstream **findings** (not file
+  chunks).  Findings are sharded into **batches** by a character budget so
+  the LLM receives multiple related findings in one call (cross-finding
+  context, lower token cost).
+- **No hard truncation** (project rule): each finding's evidence and the
+  surrounding chunk ``effective_content`` are emitted in full.  Batches are
+  bounded only by *budget*; a single oversized finding forms its own batch
+  and is still sent whole.  Chunks are already line-capped by the reader
+  (``_chunking``) and optionally LLM-compressed by ``llm_discovery``.
+- **No pinned context**: this stage does NOT read the declaration document
+  (``SKILL.md`` / ``README.md``) — see the class docstring note below.
+  "Declared-vs-actual" judgment belongs to ``llm_tp4``; here the LLM traces
+  execution paths, which need source + AST, not documentation.
+- **Reduce**: flat concatenation of per-batch verdicts; malformed LLM entries
+  are dropped (with a ``ctx.warnings`` entry) rather than aborting the scan.
+- Validator findings are built via :func:`make_validator_finding` so the
+  severity-preservation contract (§9.0.1) is honoured automatically.
+
+LLM-client injection:
+- The orchestrator may set ``stage._llm`` to a shared :class:`LLMClient`
+  after construction.  When absent, the stage returns empty findings with a
+  warning rather than raising — so a missing LLM endpoint never blocks the
+  scan DAG.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Awaitable
+from pathlib import Path
+from typing import Any, ClassVar
+
+from security_skill_scan.core.logging import get_logger
+from security_skill_scan.core.stages import UpstreamFindings
+from security_skill_scan.core.types import (
+    FileChunk,
+    Finding,
+    SkillContext,
+    Verdict,
+    make_validator_finding,
+)
+# Re-use the helpers' semaphore-bounded gather (§11: stages should NOT
+# reimplement concurrency control).  Imported at module top so the symbol is
+# available before the class body is evaluated.
+from security_skill_scan.stages.helpers.coverage_gap import make_coverage_gap_finding
+from security_skill_scan.stages.helpers.dedup import dedup_findings
+from security_skill_scan.stages.helpers.map_reduce import _run_with_concurrency
+from security_skill_scan.stages.llm_client import LLMClient
+
+log = get_logger(__name__)
+
+
+# ─── Prompt loading ────────────────────────────────────────────────────────
+
+_PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "code_validate.txt"
+
+
+def _load_prompt() -> str:
+    """Load and return the code_validate prompt text.
+
+    The prompt file uses ``{findings}``-style placeholders.  We return it raw
+    and let the caller substitute — Python ``str.format`` would choke on the
+    JSON braces in the schema, so we use ``str.replace`` instead.
+    """
+    return _PROMPT_PATH.read_text(encoding="utf-8")
+
+
+# ─── Schema validation (LLM output entries) ────────────────────────────────
+
+_SEVERITY_VALUES = {"critical", "high", "medium", "low"}
+_VERDICT_VALUES: dict[str, Verdict] = {
+    "AGREE": "agree",
+    "DISAGREE": "disagree",
+    "UNCERTAIN": "uncertain",
+}
+
+_MAX_REASON_CHARS = 1000
+"""Maximum validator-evidence length kept in a :class:`Finding`.
+
+A longer ``reason`` is **truncated**, not rejected — rejecting it made the
+entry invalid, and an invalid entry causes the stage to drop the finding
+outright (``continue`` in ``_pair_verdicts_to_findings``).  That silently
+removed confirmed AGREE verdicts (critical findings, confidence 0.82-0.85 in
+the measured runs) from the report: the scanner said "nothing found" where it
+had actually found something it could not fit into the old 400-character limit.
+"""
+
+
+def _validate_entry(
+    entry: Any,
+    expected_rule_id: str,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Structurally validate one LLM verdict entry.
+
+    Returns ``(parsed_dict, error_message)`` — exactly one is ``None``.
+    The parsed dict has keys: ``rule_id``, ``verdict`` (lowercase),
+    ``severity`` (may be ``None`` for non-AGREE), ``confidence`` (float,
+    may be ``None`` for non-AGREE), ``reason`` (str).
+
+    Args:
+        entry: Raw decoded JSON object (expected dict).
+        expected_rule_id: The rule_id this entry should match (round-trip
+            guard — LLMs sometimes shuffle or rename rule_ids).
+    """
+    if not isinstance(entry, dict):
+        return None, "entry is not a dict"
+
+    rid = entry.get("rule_id")
+    if not isinstance(rid, str) or not rid.strip():
+        return None, "rule_id missing or empty"
+    if rid != expected_rule_id:
+        return None, f"rule_id mismatch: got {rid!r}, expected {expected_rule_id!r}"
+
+    raw_verdict = entry.get("verdict")
+    if not isinstance(raw_verdict, str):
+        return None, "verdict missing or not a string"
+    verdict = _VERDICT_VALUES.get(raw_verdict)
+    if verdict is None:
+        return None, f"verdict {raw_verdict!r} not in AGREE/DISAGREE/UNCERTAIN"
+
+    reason = entry.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        return None, "reason missing or empty"
+    # Clip, don't reject: an over-long reason must not cost us the verdict.
+    reason_original_length = len(reason)
+    reason_truncated = reason_original_length > _MAX_REASON_CHARS
+    if reason_truncated:
+        reason = reason[: _MAX_REASON_CHARS - 1].rstrip() + "…"
+
+    severity: Any = None
+    confidence: Any = None
+
+    if verdict == "agree":
+        sev = entry.get("severity")
+        if sev not in _SEVERITY_VALUES:
+            return None, f"AGREE requires severity in {sorted(_SEVERITY_VALUES)}, got {sev!r}"
+        severity = sev
+        conf = entry.get("confidence")
+        if not isinstance(conf, (int, float)) or not (0.0 <= float(conf) <= 1.0):
+            return None, "AGREE requires confidence float in [0.0, 1.0]"
+        confidence = float(conf)
+    else:
+        # DISAGREE / UNCERTAIN: severity/confidence optional; validate if present.
+        sev = entry.get("severity")
+        if sev is not None and sev not in _SEVERITY_VALUES:
+            return None, f"severity {sev!r} not in {sorted(_SEVERITY_VALUES)}"
+        severity = sev
+        conf = entry.get("confidence")
+        if conf is not None:
+            if not isinstance(conf, (int, float)) or not (0.0 <= float(conf) <= 1.0):
+                return None, "confidence must be float in [0.0, 1.0]"
+            confidence = float(conf)
+
+    return {
+        "rule_id": rid,
+        "verdict": verdict,
+        "severity": severity,
+        "confidence": confidence,
+        "reason": reason,
+        "reason_truncated": reason_truncated,
+        "reason_original_length": reason_original_length,
+    }, None
+
+
+# ─── Call-chain tracing (map-reduce on source, not on findings) ──────────────
+#
+# Design intent (§11 map-reduce, reworked):
+# The unit of sharding is NOT a single finding.  semgrep/regex already run on
+# *reconstructed whole files* (semgrep_stage._write_chunks_to_temp joins all
+# chunks of a file back together), so findings already carry whole-file line
+# coordinates and the "source too big" problem was solved upstream at the
+# reader's chunking step — not here.
+#
+# The job of THIS stage is deep verification: trace each finding's execution
+# path (reachability / data-flow / net-effect).  That requires the call chain
+# AROUND the finding — upstream callers, variable definition→use sites, sibling
+# calls in the same function.  These evidence sites are spread across the
+# source.  If we shard by finding and give each batch only ±20 lines around
+# the finding, the LLM cannot trace end-to-end.
+#
+# So the unit of sharding is a *call-chain cluster*: a group of findings plus
+# ALL source ranges their call chains touch.  Two findings whose evidence
+# ranges overlap MUST be in the same batch (so the LLM sees the shared context
+# once, not split).  var_flow evidence shared between findings is rendered ONCE
+# per batch (range merge + dedup) — not duplicated per finding, which would
+# bloat the batch and force needless extra LLM calls.
+#
+# Critically: when the whole skill fits in one batch (the common case for small
+# skills — malicious_skill is ~1k chars total), we do ONE LLM call with
+# everything.  We only shard when the budget is genuinely exceeded.  This
+# avoids the anti-pattern of splitting a self-contained skill into many calls.
+
+
+# A source range to extract: (relative_path, start_line, end_line) — 1-based,
+# inclusive.  Used both for finding sites and call-chain evidence sites.
+SourceRange = tuple[str, int, int]
+
+
+def _dedup_ranges(ranges: list[SourceRange]) -> list[SourceRange]:
+    """Merge overlapping/adjacent ranges per file.
+
+    var_flow and call-chain evidence often overlap between findings in the
+    same function.  Without dedup, the same source lines would be rendered
+    once per finding, bloating the batch and risking needless extra LLM calls.
+    After merge, each source region appears at most once per batch.
+
+    Args:
+        ranges: ``(file, start_line, end_line)`` tuples (1-based, inclusive).
+
+    Returns:
+        Sorted, merged ranges — no two overlap or touch adjacently.
+    """
+    if not ranges:
+        return []
+    by_file: dict[str, list[tuple[int, int]]] = {}
+    for f, s, e in ranges:
+        by_file.setdefault(f, []).append((s, e))
+    merged: list[SourceRange] = []
+    for f in sorted(by_file):
+        spans = sorted(by_file[f], key=lambda x: (x[0], x[1]))
+        cur_s, cur_e = spans[0]
+        for s, e in spans[1:]:
+            if s <= cur_e + 1:
+                # Overlap or adjacent → extend.
+                cur_e = max(cur_e, e)
+            else:
+                merged.append((f, cur_s, cur_e))
+                cur_s, cur_e = s, e
+        merged.append((f, cur_s, cur_e))
+    return merged
+
+
+def _slice_source(ctx: SkillContext, ranges: list[SourceRange]) -> str:
+    """Render source slices for the given ranges, joined for prompt use.
+
+    Source is pulled from chunks (``chunk.content``); when a file is not
+    chunked (e.g. oversized raw) we fall back to ``ctx.get_raw``.  No range is
+    truncated — if a range exceeds chunk bounds we return the chunk's full
+    content.  The caller is expected to have bounded ranges via budget.
+
+    Args:
+        ctx: Scan context.
+        ranges: Already-deduped ranges (caller should pass ``_dedup_ranges`` output).
+    """
+    if not ranges:
+        return ""
+    parts: list[str] = []
+    for f, s, e in ranges:
+        chunks = ctx.get_chunks(f)
+        if chunks:
+            # Concatenate chunk contents (chunks split a file at line boundaries).
+            full = "\n".join(c.content for c in chunks)
+        else:
+            full = ctx.get_raw(f) or ""
+        if not full:
+            continue
+        lines = full.split("\n")
+        # Clamp to available lines.  Ranges are 1-based inclusive.
+        lo = max(0, s - 1)
+        hi = min(len(lines), e)
+        if lo >= len(lines):
+            slice_text = full
+        else:
+            slice_text = "\n".join(lines[lo:hi])
+        parts.append(f"--- {f}:{s}-{e} ---\n{slice_text}")
+    return "\n\n".join(parts)
+
+
+def _trace_call_chain(
+    finding: Finding,
+    ast_json: str,
+    ctx: SkillContext,
+) -> list[SourceRange]:
+    """Trace the source ranges a finding's verification needs.
+
+    Returns the set of ``(file, start, end)`` ranges the LLM must SEE to
+    trace this finding end-to-end: the finding's own site (±a few lines), the
+    enclosing function's full body, and var_flow definition→use sites for
+    variables appearing in the finding's evidence.  Cross-file uses are
+    included when var_flow names a definition site in another file.
+
+    The AST JSON is the aggregated summary (``_aggregate_ast_summary`` output)
+    covering at least the finding's file; we parse it lazily here rather than
+    building an index, since finding counts are modest.
+
+    Args:
+        finding: The finding to trace.
+        ast_json: Aggregated AST summary JSON (may cover multiple files).
+        ctx: Scan context (unused now; reserved for future inter-file calls).
+    """
+    if not finding.file_path:
+        return []
+    ranges: list[SourceRange] = []
+    ln = finding.line_number or 1
+
+    # 1. Finding site ±5 lines (enough to see the call + its immediate args).
+    ranges.append((finding.file_path, max(1, ln - 5), ln + 5))
+
+    # 2. Enclosing function body — find the function whose [line,end_line]
+    #    covers the finding line; include its full range.
+    try:
+        ast = json.loads(ast_json)
+    except (ValueError, TypeError):
+        ast = {}
+    for fe in ast.get("files", []) if isinstance(ast, dict) else []:
+        if fe.get("file_path") != finding.file_path:
+            continue
+        for fn in fe.get("functions", []) if isinstance(fe, dict) else []:
+            if not isinstance(fn, dict):
+                continue
+            fl = fn.get("line")
+            el = fn.get("end_line") or fl
+            if isinstance(fl, int) and isinstance(el, int) and fl <= ln <= el:
+                ranges.append((finding.file_path, fl, el))
+                break  # enclosing function found
+        # 3. var_flow: pull definition + use lines for vars in the finding's
+        #    evidence.  evidence is a code snippet; we match whole-word var
+        #    names so we don't false-match substrings.
+        flow = fe.get("var_flow") or {}
+        if isinstance(flow, dict):
+            ev = finding.evidence or ""
+            for name, info in flow.items():
+                if not isinstance(name, str) or not isinstance(info, dict):
+                    continue
+                # Only pull vars that actually appear in this finding's evidence.
+                if not re.search(r"\b" + re.escape(name) + r"\b", ev):
+                    continue
+                for key in ("assigned_at_lines", "used_at_lines"):
+                    for ln2 in info.get(key) or []:
+                        if isinstance(ln2, int):
+                            ranges.append((finding.file_path, ln2, ln2))
+        break
+    return ranges
+
+
+def _merge_overlapping_clusters(
+    finding_ranges: list[list[SourceRange]],
+    *,
+    max_chars_per_batch: int,
+    ctx: SkillContext,
+) -> list[list[int]]:
+    """Merge findings whose evidence ranges overlap into shared batches.
+
+    Two findings whose call-chain ranges touch MUST be in the same batch —
+    otherwise the LLM sees the shared context split across calls and cannot
+    reconcile.  We union overlapping ranges, then greedily pack clusters into
+    budget-bounded batches.  After union + ``_slice_source`` dedup, shared
+    var_flow / shared function bodies count ONCE toward batch size, not once
+    per finding — this prevents the "var_flow repeats bloat batch → needless
+    extra calls" failure mode.
+
+    A cluster that alone exceeds budget forms its own batch (source is NEVER
+    truncated — the caller sends whole evidence ranges).
+
+    Args:
+        finding_ranges: Per-finding list of traced ranges (indices align with findings).
+        max_chars_per_batch: Source-char budget per LLM call.
+        ctx: Scan context (to measure actual dedup'd source cost per cluster).
+
+    Returns:
+        List of batches, each a ``list[int]`` of finding indices.
+    """
+    n = len(finding_ranges)
+    if n == 0:
+        return []
+
+    # Union-Find: merge findings whose ranges touch.
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[ra] = rb
+
+    # Bucket ranges by file for overlap check.
+    by_file: dict[str, list[tuple[int, int, int]]] = {}  # file -> [(start,end,finding_idx)]
+    for i, ranges in enumerate(finding_ranges):
+        for f, s, e in ranges:
+            by_file.setdefault(f, []).append((s, e, i))
+
+    for f, spans in by_file.items():
+        spans.sort()
+        cur_s, cur_e, cur_owner = spans[0]
+        for s, e, idx in spans[1:]:
+            if s <= cur_e:  # overlap → union owners
+                union(cur_owner, idx)
+                cur_e = max(cur_e, e)
+            else:
+                cur_s, cur_e, cur_owner = s, e, idx
+
+    # Group findings by cluster root.
+    clusters: dict[int, list[int]] = {}
+    for i in range(n):
+        clusters.setdefault(find(i), []).append(i)
+
+    # Measure each cluster's dedup'd source cost.
+    cluster_list = list(clusters.values())
+    cluster_chars: list[int] = []
+    for cl in cluster_list:
+        all_ranges: list[SourceRange] = []
+        for i in cl:
+            all_ranges.extend(finding_ranges[i])
+        deduped = _dedup_ranges(all_ranges)
+        cluster_chars.append(len(_slice_source(ctx, deduped)))
+
+    # Greedy pack clusters into budget-bounded batches.  A cluster larger than
+    # budget still forms its own batch (no truncation).
+    batches: list[list[int]] = []
+    current: list[int] = []
+    current_size = 0
+    for cl, sz in zip(cluster_list, cluster_chars):
+        if current and current_size + sz > max_chars_per_batch:
+            batches.append(current)
+            current = []
+            current_size = 0
+        current.extend(cl)
+        current_size += sz
+    if current:
+        batches.append(current)
+    return batches
+
+
+def _total_input_chars(
+    findings: list[Finding],
+    all_ranges: list[SourceRange],
+    ast_json: str,
+    ctx: SkillContext,
+) -> int:
+    """Estimate the single-batch cost of sending everything at once.
+
+    Used to decide whether the common-case "whole skill in one LLM call" path
+    applies.  When this ≤ ``max_chars_per_batch`` we skip sharding entirely —
+    one call, all findings, all source.  This is the key guard against the
+    anti-pattern of splitting a self-contained small skill into many calls.
+
+    NOTE: in the single-batch path the AST summary is NOT sent (SOURCE alone
+    covers the whole skill; AST would be redundant — see ``run``).  So this
+    estimate counts SOURCE + findings, not AST.  When the budget IS exceeded
+    we shard and then AST replaces per-batch SOURCE as the cross-batch
+    structural view.
+
+    Args:
+        findings: All upstream findings (finding-block render cost ~per finding).
+        all_ranges: Dedup'd source ranges covering every finding's call chain.
+        ast_json: Aggregated AST summary (unused on the single-batch path; kept
+            in the signature so callers don't branch on sharding decision).
+        ctx: Scan context (to measure actual dedup'd source cost via _slice_source).
+    """
+    finding_block = len(findings) * 120  # ~120 chars per finding JSON entry
+    source_chars = len(_slice_source(ctx, all_ranges))
+    return finding_block + source_chars
+
+
+# ─── Context rendering (no truncation) ─────────────────────────────────────
+
+
+def _render_findings_block(
+    findings: list[Finding],
+    indices: list[int],
+) -> str:
+    """Render a JSON array describing each finding for the LLM prompt.
+
+    Each entry: rule_id, scanner_severity, scanner_confidence, file:line,
+    evidence (full).  Source code is NOT inlined here — it is rendered
+    separately via ``_slice_source`` so shared ranges dedup across findings
+    in the same batch.  No field is truncated.
+
+    Args:
+        findings: Full findings list.
+        indices: Batch indices into *findings*.
+    """
+    parts: list[str] = []
+    for i in indices:
+        f = findings[i]
+        entry = {
+            "rule_id": f.rule_id,
+            "scanner_severity": f.severity,
+            "scanner_confidence": (
+                "N/A (untested rule — no bench measurement, treat confidence as unknown)"
+                if isinstance(f.confidence, (int, float)) and f.confidence < 0
+                else f.confidence
+            ),
+            "file_path": f.file_path,
+            "line_number": f.line_number,
+            "evidence": f.evidence or "",
+        }
+        parts.append(json.dumps(entry, ensure_ascii=False))
+    return "[\n  " + ",\n  ".join(parts) + "\n]"
+
+
+def _strip_sentinel_section(text: str, begin_sentinel: str, end_sentinel: str) -> str:
+    """Remove a sentinel-delimited block from *text*, including the sentinels.
+
+    Used to drop the optional AST section from the prompt when the single-batch
+    path sends SOURCE alone (AST would be redundant).  Everything from
+    *begin_sentinel* up to and including *end_sentinel* is removed; surrounding
+    blank lines collapse so no triple-blank-gap reaches the LLM.
+
+    Args:
+        text: The prompt text with sentinels still present.
+        begin_sentinel: Opening sentinel marker.
+        end_sentinel: Closing sentinel marker.
+    """
+    start = text.find(begin_sentinel)
+    if start == -1:
+        return text
+    end = text.find(end_sentinel, start)
+    if end == -1:
+        return text
+    end += len(end_sentinel)
+    removed = text[:start] + text[end:]
+    # Collapse the blank lines the removed block left behind.
+    while "\n\n\n" in removed:
+        removed = removed.replace("\n\n\n", "\n\n")
+    return removed
+
+
+def _aggregate_ast_summary(
+    files: set[str],
+    ctx: SkillContext,
+) -> str:
+    """Aggregate per-chunk ``ast_summary`` dicts for the given *files*.
+
+    Returns a compact JSON string.  Empty when no AST data is available
+    (non-code files, or AST extraction unavailable for the language).
+
+    Args:
+        files: Relative file paths to aggregate AST data for.
+        ctx: Scan context with ``ctx.chunks``.
+    """
+    merged: dict[str, Any] = {"files": []}
+    for rel in sorted(files):
+        chunks = ctx.get_chunks(rel)
+        if not chunks:
+            continue
+        file_entry: dict[str, Any] = {
+            "file_path": rel,
+            "dangerous_calls": [],
+            "functions": [],
+            "imports": [],
+            # var_flow is the cross-chunk data-flow evidence the prompt relies
+            # on for reachability/data-flow tracing.  Per-chunk ast_summary
+            # already carries it (readers/_ast_extract.py); we aggregate it
+            # here so the LLM sees the whole-file variable definition→use
+            # graph, not just one chunk's slice.
+            "var_flow": {},
+        }
+        for ch in chunks:
+            ast = ch.ast_summary
+            if not ast:
+                continue
+            # AST summary shape is defined by readers/_ast_extract.py; be
+            # tolerant — gather any list-typed dangerous-call-like keys.
+            for key in ("dangerous_calls", "calls", "dangerous"):
+                vals = ast.get(key) if isinstance(ast, dict) else None
+                if isinstance(vals, list):
+                    file_entry["dangerous_calls"].extend(vals)
+            for key in ("functions", "function_defs", "functions_defined"):
+                vals = ast.get(key) if isinstance(ast, dict) else None
+                if isinstance(vals, list):
+                    file_entry["functions"].extend(vals)
+            for key in ("imports", "import_statements"):
+                vals = ast.get(key) if isinstance(ast, dict) else None
+                if isinstance(vals, list):
+                    file_entry["imports"].extend(vals)
+            # var_flow: dict[name -> {assigned_at_lines, values, used_at_lines}].
+            # Merge by variable name (union of lines across chunks, dedup'd —
+            # multi-chunk files repeat a line's number once per chunk).
+            flow = ast.get("var_flow") if isinstance(ast, dict) else None
+            if isinstance(flow, dict):
+                for name, info in flow.items():
+                    if not isinstance(info, dict):
+                        continue
+                    cur = file_entry["var_flow"].setdefault(
+                        name,
+                        {"assigned_at_lines": [], "values": [], "used_at_lines": []},
+                    )
+                    for dst_key, src_key in (
+                        ("assigned_at_lines", "assigned_at_lines"),
+                        ("used_at_lines", "used_at_lines"),
+                    ):
+                        seen = set(cur[dst_key])
+                        for v in info.get(src_key) or []:
+                            # assigned_at_lines may carry (line, value) tuples
+                            # in some shapes; normalise to ints and dedup.
+                            ln = v[0] if isinstance(v, (tuple, list)) and v else v
+                            if isinstance(ln, int) and ln not in seen:
+                                cur[dst_key].append(ln)
+                                seen.add(ln)
+                    # values dedup by string identity.
+                    seen_vals = set(cur["values"])
+                    for v in info.get("values") or []:
+                        if isinstance(v, str) and v not in seen_vals:
+                            cur["values"].append(v)
+                            seen_vals.add(v)
+        # var_flow {} is falsy but the file is still worth including if it has
+        # any of the other keys.  Drop a file only when ALL keys are empty.
+        if any(
+            file_entry[k]
+            for k in ("dangerous_calls", "functions", "imports")
+        ) or file_entry["var_flow"]:
+            merged["files"].append(file_entry)
+    return json.dumps(merged, ensure_ascii=False, default=str)
+
+
+# ─── Stage ─────────────────────────────────────────────────────────────────
+
+
+class CodeValidateStage:
+    """Async stage that validates regex / semgrep findings via LLM.
+
+    For each upstream finding the stage asks the LLM whether the match is a
+    true positive (``agree``), a false positive (``disagree``), or ambiguous
+    (``uncertain``).  Findings produced by this stage carry a ``verdict``
+    field and reference the original finding's ``rule_id`` via ``refers_to``.
+
+    Map-reduce on SOURCE, not on findings (§11, reworked):
+    semgrep/regex already run on reconstructed whole files, so findings carry
+    whole-file coordinates and the LLM deep-verifies by tracing each finding's
+    execution path.  We shard by *call-chain cluster*: a group of findings
+    plus ALL source ranges their verification needs (finding site, enclosing
+    function, var-flow definition→use sites).  Findings whose evidence ranges
+    overlap MUST share a batch (so the LLM sees shared context once, not split
+    across calls).  Shared var-flow / function bodies are rendered ONCE per
+    batch via range dedup — never once per finding, which would bloat the
+    batch and force needless extra calls.
+
+    When the whole skill fits one batch (the common small-skill case), we do
+    ONE LLM call with everything.  We shard only when the budget is genuinely
+    exceeded.  No source is ever truncated — an oversized cluster forms its
+    own batch and is sent whole.  Verdicts are wrapped via
+    :func:`make_validator_finding` to honour the severity-preservation
+    contract (§9.0.1).
+
+    Note: this stage does NOT use the declaration document (``SKILL.md`` for
+    skills, ``README.md`` for packages).  "Declared-vs-actual"
+    judgment belongs to ``llm_tp4`` (theory-vs-practice cross-check).  Here
+    the LLM traces execution paths, which need source + AST, not
+    documentation.
+    """
+
+    name: ClassVar[str] = "code_validate"
+
+    # Default knobs (overridable via flow YAML ``params:``).
+    _DEFAULT_MAX_CHARS_PER_BATCH: int = 60_000
+    _DEFAULT_MAX_CONCURRENCY: int = 2
+
+    def __init__(self) -> None:
+        # Orchestrator may inject an LLMClient instance after construction.
+        self._llm: LLMClient | None = None
+        self._prompt_template: str = _load_prompt()
+
+    # ─── Public API ──────────────────────────────────────────────────────────
+
+    async def run(
+        self,
+        ctx: SkillContext,
+        upstream: UpstreamFindings,
+        **params: Any,
+    ) -> list[Finding]:
+        """Validate upstream regex/semgrep findings with LLM verdicts.
+
+        Args:
+            ctx: Scan context (used for chunk lookups + ``ctx.warnings``).
+            upstream: Findings from dependent stages.
+                Keys: ``"regex_code"``, ``"semgrep"``.
+            **params: Optional configuration overrides from flow YAML.
+                Supported keys:
+                - ``max_chars_per_batch``: source-char budget per LLM call
+                  (default 60_000).  Exceeded only → shard.
+                - ``max_concurrency``: parallel LLM calls (default 2).
+
+        Returns:
+            List of verdict findings.  Empty when upstream has no findings
+            or when no LLM client is configured (with a ``ctx.warnings`` entry).
+        """
+        findings: list[Finding] = []
+
+        if ctx is None:
+            return findings
+
+        # 1. Collect upstream findings (regex + semgrep), preserving stage.
+        upstream_findings = self._collect_upstream(upstream)
+        if not upstream_findings:
+            return findings
+
+        # 2. Resolve LLM client — graceful when absent.
+        llm = self._llm
+        if llm is None:
+            ctx.warnings.append(
+                "code_validate: no LLM client configured; skipping validation"
+            )
+            log.warning("code_validate_no_llm")
+            return findings
+
+        max_chars = int(
+            params.get("max_chars_per_batch", self._DEFAULT_MAX_CHARS_PER_BATCH)
+        )
+        max_concurrency = int(
+            params.get("max_concurrency", self._DEFAULT_MAX_CONCURRENCY)
+        )
+
+        # 3. Aggregate AST summary (with var_flow) for every finding's file.
+        #    This is the cross-file structural graph the LLM traces against.
+        ast_summary = _aggregate_ast_summary(
+            {f.file_path for f in upstream_findings if f.file_path},
+            ctx,
+        )
+
+        # 4. Trace each finding's call-chain → evidence ranges.
+        finding_ranges = [
+            _trace_call_chain(f, ast_summary, ctx) for f in upstream_findings
+        ]
+
+        # 5. Decide sharding.  Common case: whole skill fits one batch →
+        #    single LLM call with everything (no needless splitting of a
+        #    self-contained small skill).  Only when the budget is genuinely
+        #    exceeded do we shard by call-chain cluster.
+        #
+        #    SOURCE vs AST is an EITHER/OR (not both):
+        #    - single-batch: SOURCE covers the whole skill → AST is redundant,
+        #      not sent (saves ~AST size worth of tokens).
+        #    - sharded: SOURCE is per-batch slices (cross-batch invisible) →
+        #      AST goes in EVERY batch as the cross-batch structural view.
+        all_ranges = _dedup_ranges([r for rs in finding_ranges for r in rs])
+        total = _total_input_chars(upstream_findings, all_ranges, ast_summary, ctx)
+        single_batch = total <= max_chars
+        if single_batch:
+            batch_indices = [list(range(len(upstream_findings)))]
+            send_ast = False
+        else:
+            batch_indices = _merge_overlapping_clusters(
+                finding_ranges,
+                max_chars_per_batch=max_chars,
+                ctx=ctx,
+            )
+            send_ast = True
+
+        if not batch_indices:
+            return findings
+
+        # 6. Map phase — one coroutine per batch (bounded concurrency).
+        coros: list[Awaitable[list[Finding]]] = [
+            self._validate_batch(
+                upstream_findings,
+                indices,
+                finding_ranges,
+                ast_summary if send_ast else "",
+                ctx,
+                llm,
+            )
+            for indices in batch_indices
+        ]
+        per_batch_results = await _run_with_concurrency(coros, max_concurrency)
+
+        # 7. Reduce phase — flat concatenation.
+        for batch_result in per_batch_results:
+            findings.extend(batch_result)
+
+        return findings
+
+    # ─── Helpers ─────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _collect_upstream(upstream: UpstreamFindings) -> list[Finding]:
+        """Flatten all upstream findings into a single deduplicated list.
+
+        Iterates over every key in ``upstream`` (not just expected ones), so
+        user-defined stages inserted between detectors and this validator are
+        automatically picked up without any code change.
+
+        Findings are sorted by stage key for deterministic order, then
+        deduplicated by ``(file_path, line_number, evidence)``.
+        """
+        all_findings: list[Finding] = []
+        for stage_key in sorted(upstream.keys()):
+            all_findings.extend(upstream[stage_key])
+        return dedup_findings(all_findings)
+
+    async def _validate_batch(
+        self,
+        findings: list[Finding],
+        indices: list[int],
+        finding_ranges: list[list[SourceRange]],
+        ast_summary: str,
+        ctx: SkillContext,
+        llm: LLMClient,
+    ) -> list[Finding]:
+        """Run one LLM call for a batch of findings; return verdict findings.
+
+        Args:
+            findings: Full findings list.
+            indices: Indices into *findings* for this batch.
+            finding_ranges: Per-finding traced ranges (full list, indexed by finding).
+            ast_summary: Aggregated AST summary JSON (with var_flow).
+            ctx: Scan context (for source slicing + ``ctx.warnings``).
+            llm: The LLM client to call.
+
+        Returns:
+            List of validator ``Finding`` instances built via
+            :func:`make_validator_finding`.  Malformed LLM entries are dropped
+            (with a warning appended to ``ctx.warnings``).
+        """
+        findings_block = _render_findings_block(findings, indices)
+
+        # Collect this batch's source ranges, dedup so shared var-flow /
+        # shared function bodies render ONCE (not once per finding).
+        batch_ranges: list[SourceRange] = []
+        for i in indices:
+            batch_ranges.extend(finding_ranges[i])
+        source_slice = _slice_source(ctx, _dedup_ranges(batch_ranges))
+
+        # Substitute placeholders via str.replace (NOT str.format — the JSON
+        # braces in the OUTPUT SCHEMA would crash .format).
+        user = (
+            self._prompt_template
+            .replace("<<<SOURCE>>>", source_slice)
+            .replace("<<<FINDINGS>>>", findings_block)
+        )
+        # AST section is EITHER/OR with SOURCE (not both):
+        # - single-batch (ast_summary == ""): SOURCE covers the whole skill →
+        #   drop the entire AST section block so the LLM isn't told to expect
+        #   a cross-batch view it won't get, nor asked to flag AST-only calls
+        #   as new findings (those calls are already in SOURCE).
+        # - sharded (ast_summary != ""): inject AST and strip the sentinel
+        #   markers so only the section body reaches the LLM.
+        if ast_summary:
+            user = (
+                user.replace("<<<AST_SUMMARY>>>", ast_summary)
+                .replace("<<<AST_SECTION_BEGIN>>>", "")
+                .replace("<<<AST_SECTION_END>>>", "")
+            )
+        else:
+            user = _strip_sentinel_section(user, "<<<AST_SECTION_BEGIN>>>", "<<<AST_SECTION_END>>>")
+
+        system = "You are a strict security auditor. Output only the JSON array requested."
+        try:
+            raw = await llm.chat(system=system, user=user)
+        except Exception as e:
+            ctx.warnings.append(
+                f"code_validate: LLM call failed for batch of {len(indices)} findings: {e}"
+            )
+            log.warning("code_validate_llm_failed", error=str(e), batch_size=len(indices))
+            return []
+
+        # Parse + schema-validate each entry; pair back to original finding.
+        parsed = self._parse_llm_response(raw)
+        if parsed is None:
+            ctx.warnings.append(
+                f"code_validate: LLM returned non-JSON response for batch of {len(indices)} findings"
+            )
+            return []
+
+        return self._pair_verdicts_to_findings(parsed, findings, indices, ctx)
+
+    @staticmethod
+    def _parse_llm_response(raw: str) -> list[dict[str, Any]] | None:
+        """Parse the LLM's raw response text into a list of entry dicts.
+
+        Tolerates leading/trailing prose and markdown fences (`` ```json ``)
+        by extracting the first balanced ``[...]`` block.  Returns ``None``
+        when no JSON array can be located.
+
+        Args:
+            raw: The raw LLM response text.
+
+        Returns:
+            Parsed list of dicts, or ``None`` on parse failure.
+        """
+        if not raw or not raw.strip():
+            return None
+        # Strip markdown fences if present.
+        stripped = raw.strip()
+        if stripped.startswith("```"):
+            # Remove the opening fence (with optional language label) and
+            # the closing fence.
+            stripped = re.sub(r"^```[a-zA-Z]*\n", "", stripped)
+            if stripped.endswith("```"):
+                stripped = stripped[: -3].rstrip()
+
+        # Locate the outermost JSON array via brace matching (tolerates nested
+        # objects inside array entries).
+        start = stripped.find("[")
+        if start == -1:
+            return None
+        depth = 0
+        end = -1
+        for i in range(start, len(stripped)):
+            ch = stripped[i]
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    end = i
+                    break
+        if end == -1:
+            return None
+        candidate = stripped[start : end + 1]
+        try:
+            data = json.loads(candidate)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(data, list):
+            return None
+        return [e for e in data if isinstance(e, dict)]
+
+    @staticmethod
+    def _pair_verdicts_to_findings(
+        parsed: list[dict[str, Any]],
+        findings: list[Finding],
+        indices: list[int],
+        ctx: SkillContext,
+    ) -> list[Finding]:
+        """Pair schema-validated LLM verdicts back to their original findings.
+
+        Builds validator ``Finding`` instances via
+        :func:`make_validator_finding` so the severity-preservation contract
+        (§9.0.1) is honoured.  Malformed entries are dropped (with a warning
+        appended to ``ctx.warnings``) — never aborting the whole scan.
+
+        Args:
+            parsed: LLM response entries (already dict-filtered).
+            findings: Full findings list.
+            indices: Batch indices into *findings*.
+            ctx: Scan context (for ``ctx.warnings``).
+
+        Returns:
+            List of validator ``Finding`` instances (one per valid verdict).
+        """
+        # Index parsed entries by rule_id for round-trip matching.  When the
+        # LLM omits or duplicates a rule_id, we drop with a warning.
+        verdicts_by_rid: dict[str, dict[str, Any]] = {}
+        duplicates: list[str] = []
+        for entry in parsed:
+            rid = entry.get("rule_id")
+            if not isinstance(rid, str) or not rid:
+                continue
+            if rid in verdicts_by_rid:
+                duplicates.append(rid)
+                continue
+            verdicts_by_rid[rid] = entry
+
+        results: list[Finding] = []
+        for i in indices:
+            original = findings[i]
+            entry = verdicts_by_rid.get(original.rule_id)
+            if entry is None:
+                ctx.warnings.append(
+                    f"code_validate: LLM omitted finding {original.rule_id!r}; "
+                    "treating as UNCERTAIN"
+                )
+                results.append(
+                    make_validator_finding(
+                        original,
+                        "uncertain",
+                        rule_id="code_validate.uncertain",
+                        confidence=0.3,
+                        evidence="LLM omitted this finding; defaulting to UNCERTAIN.",
+                        risk_point="LLM omitted finding during validation",
+                        stage="code_validate",
+                    )
+                )
+                continue
+
+            parsed_entry, err = _validate_entry(entry, original.rule_id)
+            if err is not None or parsed_entry is None:
+                ctx.warnings.append(
+                    f"code_validate: invalid LLM entry for {original.rule_id!r}: {err}"
+                )
+                # Drop — do NOT fabricate a verdict for invalid data.
+                continue
+
+            verdict = parsed_entry["verdict"]  # type: ignore[index]
+            rid_suffix = f"code_validate.{verdict}"
+            confidence = parsed_entry.get("confidence")  # type: ignore[union-attr]
+            if confidence is None:
+                # Non-AGREE: validator's own confidence is optional; default
+                # to a conservative 0.5 (genuinely uncertain / disagree).
+                confidence = 0.5
+            reason = parsed_entry["reason"]  # type: ignore[index]
+
+            if parsed_entry.get("reason_truncated"):  # type: ignore[union-attr]
+                original_length = parsed_entry.get(  # type: ignore[union-attr]
+                    "reason_original_length", 0
+                )
+                ctx.warnings.append(
+                    f"code_validate: validator reason for {original.rule_id!r} "
+                    f"was {original_length} chars; truncated to "
+                    f"{_MAX_REASON_CHARS} (verdict preserved)"
+                )
+                if verdict != "disagree":
+                    # §coverage: the verdict survived, but the evidence the
+                    # operator reads is clipped.  Report the gap as a direct
+                    # finding so a clipped explanation can never silently
+                    # under-weight a confirmed finding.  A DISAGREE verdict
+                    # is left alone — a rejected finding is not resurrected.
+                    results.append(
+                        make_coverage_gap_finding(
+                            rule_id="coverage_gap.code_validate.reason_truncated",
+                            risk_point=(
+                                "Validator evidence was truncated; the finding "
+                                "was not fully explained"
+                            ),
+                            evidence=(
+                                f"validator reason for {original.rule_id!r} was "
+                                f"{original_length} characters and was clipped to "
+                                f"{_MAX_REASON_CHARS}; verdict={verdict}"
+                            ),
+                            severity=original.severity,
+                            confidence=confidence,
+                            file_path=original.file_path,
+                            line_number=original.line_number,
+                        )
+                    )
+
+            results.append(
+                make_validator_finding(
+                    original,
+                    verdict,
+                    rule_id=rid_suffix,
+                    confidence=confidence,
+                    evidence=reason,
+                    risk_point=f"LLM deep-verification verdict: {verdict}",
+                    stage="code_validate",
+                )
+            )
+
+        if duplicates:
+            ctx.warnings.append(
+                f"code_validate: LLM returned duplicate verdicts for rule_ids: {duplicates}"
+            )
+
+        return results
+
+
+__all__ = ["CodeValidateStage"]
