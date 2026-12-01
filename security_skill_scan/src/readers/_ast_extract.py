@@ -128,10 +128,14 @@ def _extract_file_ast(fpath: Path, source: str) -> dict | None:
             return None
     if ext in _LANG_MAP:
         ts_result = _extract_with_tree_sitter(ext, source)
-        if ts_result is not None and (
-            ts_result.get("functions") or ts_result.get("dangerous_calls") or ts_result.get("imports")
-        ):
-            return ts_result
+        if ts_result is not None:
+            has_findings = (
+                ts_result.get("functions")
+                or ts_result.get("dangerous_calls")
+                or ts_result.get("imports")
+            )
+            if has_findings:
+                return ts_result
         return _extract_other_ast_regex(fpath, source)
     return None
 
@@ -170,7 +174,7 @@ def _get_tree_sitter_parser(ext: str) -> Parser | None:
 
 
 def _node_text(node: Node, source: bytes) -> str:
-    return source[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
+    return source[node.start_byte:node.end_byte].decode("utf-8", errors="replace")
 
 
 def _extract_function_name(node: Node, source: bytes) -> str | None:
@@ -382,10 +386,10 @@ def _build_ts_var_flow(
     Same shape as the Python ``_var_flow``: ``{name: {"assigned": [...],
     "used_at": [...]}}``, only names that are both assigned AND used elsewhere.
     """
-    SKIP = {"self", "cls", "args", "kwargs", "_", "__", "this"}
+    skip_names = {"self", "cls", "args", "kwargs", "_", "__", "this"}
     out: dict[str, dict[str, list]] = {}
     for name, a in assigns.items():
-        if name in SKIP or len(name) <= 1 or name not in uses:
+        if name in skip_names or len(name) <= 1 or name not in uses:
             continue
         out[name] = {
             "assigned": a[:10],
@@ -521,7 +525,7 @@ def _functions(tree: ast.AST) -> list[dict[str, Any]]:
                     try:
                         calls.append(ast.unparse(c.func))
                     except Exception:
-                        pass
+                        continue
             out.append({
                 "name": n.name,
                 "line": n.lineno,
@@ -592,12 +596,12 @@ def _var_flow(tree: ast.AST) -> dict[str, dict[str, list]]:
     syntax the unparser cannot roundtrip) is skipped, not propagated, so a
     single bad statement cannot drop the entire file's var_flow.
     """
-    SKIP = {"self", "cls", "args", "kwargs", "_", "__"}
+    skip_names = {"self", "cls", "args", "kwargs", "_", "__"}
     assigns: dict[str, list[tuple[int, str]]] = {}
     uses: dict[str, list[int]] = {}
 
     def _record_assign(name: str, line: int, value_repr: str) -> None:
-        if name and name not in SKIP and len(name) > 1:
+        if name and name not in skip_names and len(name) > 1:
             assigns.setdefault(name, []).append((line, value_repr))
 
     def _safe_unparse(node: ast.AST) -> str:
@@ -657,11 +661,11 @@ def _var_flow(tree: ast.AST) -> dict[str, dict[str, list]]:
                 if value_repr:
                     _record_targets([n.target], n.lineno, value_repr)
             elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
-                if n.id not in SKIP and len(n.id) > 1:
+                if n.id not in skip_names and len(n.id) > 1:
                     uses.setdefault(n.id, []).append(n.lineno)
             elif isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Load):
                 attr_id = _safe_unparse(n)
-                if attr_id and attr_id not in SKIP:
+                if attr_id and attr_id not in skip_names:
                     uses.setdefault(attr_id, []).append(n.lineno)
         except Exception:
             # Defensive: never let one malformed node kill the whole walk.
@@ -676,7 +680,7 @@ def _var_flow(tree: ast.AST) -> dict[str, dict[str, list]]:
             "used_at": sorted(set(uses.get(name, [])))[:25],
         }
         for name, a in assigns.items()
-        if name not in SKIP and len(name) > 1
+        if name not in skip_names and len(name) > 1
     }
 
 
@@ -761,7 +765,7 @@ def _regex_var_flow(lines: list[str]) -> dict[str, dict[str, list]]:
     mirroring ``_var_flow`` / ``_build_ts_var_flow`` shapes.  Only names that
     are both assigned AND used elsewhere are kept (same invariant as AST path).
     """
-    SKIP = {"self", "cls", "args", "kwargs", "_", "__", "this", "function",
+    skip_names = {"self", "cls", "args", "kwargs", "_", "__", "this", "function",
             "const", "let", "var", "return", "if", "else", "for", "while", "true", "false", "null", "undefined"}
     assigns: dict[str, list[tuple[int, str]]] = {}
     uses: dict[str, list[int]] = {}
@@ -770,18 +774,18 @@ def _regex_var_flow(lines: list[str]) -> dict[str, dict[str, list]]:
         if m:
             name = m.group(1)
             value = m.group(2).strip()[:200]
-            if name not in SKIP and len(name) > 1:
+            if name not in skip_names and len(name) > 1:
                 assigns.setdefault(name, []).append((line_no, value))
                 # RHS identifiers are use sites of other vars.
                 for um in _IDENT_RE.finditer(value):
                     nm = um.group(1)
-                    if nm not in SKIP and nm != name:
+                    if nm not in skip_names and nm != name:
                         uses.setdefault(nm, []).append(line_no)
             continue
         # Non-assignment lines: every identifier is a use site.
         for um in _IDENT_RE.finditer(line):
             nm = um.group(1)
-            if nm not in SKIP and len(nm) > 1:
+            if nm not in skip_names and len(nm) > 1:
                 uses.setdefault(nm, []).append(line_no)
     out: dict[str, dict[str, list]] = {}
     for name, a in assigns.items():

@@ -60,6 +60,8 @@ TEXT_EXTENSIONS: frozenset[str] = frozenset({
 # ``FileIntegrityStage`` flag ALL non-scanned files uniformly; binary files
 # get a low-severity finding (noise) rather than being silently dropped.
 # Callers that previously imported UNKNOWN_SKIP should remove the import.
+
+
 def extension_of(path: str | PurePosixPath) -> str:
     """Return the lowercase extension of *path* in a dotfile-aware way.
 

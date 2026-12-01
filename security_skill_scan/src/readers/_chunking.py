@@ -39,7 +39,7 @@ def _add_chunks_for_file(
     """
     try:
         source = fpath.read_text(errors="ignore")
-    except (OSError, PermissionError):
+    except OSError:
         return
 
     rel = str(fpath.relative_to(skill_dir))
