@@ -18,7 +18,7 @@ performable before the scan starts.
 from __future__ import annotations
 
 import asyncio
-import sys
+import logging
 import uuid
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -38,6 +38,8 @@ from security_skill_scan.paths import CONFIG_DIR
 
 _DEFAULT_FLOW_PATH = CONFIG_DIR / "flow" / "default_flow.yaml"
 """Default flow YAML bundled with the project."""
+
+logger = logging.getLogger(__name__)
 
 
 def _create_default_stage_registry() -> object:
@@ -84,9 +86,7 @@ def create_app(
     try:
         loader.load(None)
     except FlowValidationError as exc:
-        sys.stderr.write(
-            f"FATAL: default flow validation failed: {exc}\n"
-        )
+        logger.error("FATAL: default flow validation failed: %s", exc)
         raise
 
     # ── Lifespan ────────────────────────────────────────────────────────
@@ -181,8 +181,11 @@ def create_app(
     ) -> JSONResponse:
         """Handle unexpected exceptions with a 500 response and trace ID."""
         trace_id = str(uuid.uuid4())
-        sys.stderr.write(
-            f"ERROR [trace_id={trace_id}]: {type(exc).__name__}: {exc}\n"
+        logger.error(
+            "ERROR [trace_id=%s]: %s: %s",
+            trace_id,
+            type(exc).__name__,
+            exc,
         )
         return JSONResponse(
             status_code=500,

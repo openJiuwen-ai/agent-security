@@ -113,12 +113,12 @@ def _count_from_tail(fh, tail: bytes) -> int | None:
         if index < 0:
             return None
         if index + _EOCD_SIZE <= len(tail):
-            comment_len = int.from_bytes(tail[index + 20 : index + 22], "little")
+            comment_len = int.from_bytes(tail[index + 20:index + 22], "little")
             if index + _EOCD_SIZE + comment_len == len(tail):
                 break
         search_end = index
-    count = int.from_bytes(tail[index + 10 : index + 12], "little")
-    cd_size = int.from_bytes(tail[index + 12 : index + 16], "little")
+    count = int.from_bytes(tail[index + 10:index + 12], "little")
+    cd_size = int.from_bytes(tail[index + 12:index + 16], "little")
     if count == 0xFFFF:
         zip64_count = _zip64_member_count(fh, tail, index)
         if zip64_count is None:
@@ -138,7 +138,7 @@ def _zip64_member_count(fh, tail: bytes, eocd_index: int) -> int | None:
     index = eocd_index - _ZIP64_LOCATOR_SIZE
     if index < 0 or not tail.startswith(_ZIP64_LOCATOR_SIGNATURE, index):
         return None
-    offset = int.from_bytes(tail[index + 8 : index + 16], "little")
+    offset = int.from_bytes(tail[index + 8:index + 16], "little")
     try:
         fh.seek(0, 2)
         archive_size = fh.tell()
@@ -221,9 +221,6 @@ def extract_archive(
         zipfile.LargeZipFile,
         RuntimeError,
         NotImplementedError,
-        FileExistsError,
-        IsADirectoryError,
-        NotADirectoryError,
         OSError,
         zlib.error,
         EOFError,

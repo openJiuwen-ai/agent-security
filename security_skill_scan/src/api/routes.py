@@ -50,6 +50,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from sse_starlette.sse import EventSourceResponse
 from security_skill_scan.api.registry import ScanEntry
 from security_skill_scan.api.sse import audit_stream_generator
 from security_skill_scan.api.uploads import (
@@ -71,7 +72,6 @@ from security_skill_scan.core.types import (
     AuditEvent,
     ScanResult,
 )
-from sse_starlette.sse import EventSourceResponse
 
 if TYPE_CHECKING:
     from security_skill_scan.api.registry import ScanRegistry
@@ -369,7 +369,7 @@ async def _run_scan_task(
             if entry is not None:
                 entry.events.append(event)
         except Exception:
-            pass
+            logger.debug("audit collector failed", exc_info=True)
 
     # Build subscribers: SSE bridge for real-time streaming + collector
     # for storing in the entry
