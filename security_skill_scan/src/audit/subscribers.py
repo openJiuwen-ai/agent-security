@@ -10,6 +10,7 @@ Provides:
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import asdict
 from typing import AsyncIterator, Callable, Protocol, runtime_checkable
 
@@ -106,12 +107,15 @@ class AsyncQueueSubscriber:
             yield await self.queue.get()
 
 
+logger = logging.getLogger(__name__)
+
+
 def _invoke_safely(callback: Callable[[dict], None], payload: dict) -> None:
     """Call *callback* and swallow its exceptions (other clients are unaffected)."""
     try:
         callback(payload)
     except Exception:
-        return
+        logger.debug("audit subscriber callback failed", exc_info=True)
 
 
 class SSEBridge:
