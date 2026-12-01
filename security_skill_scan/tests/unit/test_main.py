@@ -40,6 +40,7 @@ from security_skill_scan.cli import _build_parser
 
 _PYTEST_EXIT = SystemExit
 
+
 class TestModuleSurface:
     def test_module_is_discoverable(self):
         spec = importlib.util.find_spec("security_skill_scan.__main__")

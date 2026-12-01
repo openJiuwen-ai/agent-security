@@ -22,6 +22,7 @@ from security_skill_scan.stages.regex_stage import RegexStage
 
 _FAKE_AWS_KEY = "AKIA" + "IOSFODNN7EXAMPLE"
 
+
 def _make_chunk(
     file_path: str = "test.py",
     content: str = "",
