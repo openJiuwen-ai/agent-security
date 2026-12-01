@@ -1,0 +1,54 @@
+# configs/default_flow.yaml
+# This file is version-controlled and must not be modified.
+#
+# Default DAG (topological order):
+#   Level 0: regex_code / regex_txt / semgrep / llm_discovery_code / llm_discovery_text
+#            / llm_tp4 / file_integrity
+#            (7 parallel source stages)
+#   Level 1: code_validate(← regex_code, semgrep, llm_discovery_code)
+#            llm_validate(← llm_tp4, regex_txt, llm_discovery_text)
+#   Level 2: summary(← code_validate, llm_validate, file_integrity)
+#
+# Note: llm_discovery_code, llm_discovery_text and llm_tp4 have no upstream
+# dependencies (compression is handled by SkillContextBuilder during build;
+# llm_tp4 reads the declaration document and the chunks, not discovery
+# findings). The topological sort places them in level 0.
+# file_integrity is a Level 0 source (reads ctx.files / ctx.excluded_files
+# directly, no upstream findings) and a direct dependency of summary — its
+# findings bypass the validator stages so coverage gaps (symlink escape,
+# unknown ext, nested archive too deep to unpack) cannot be suppressed by a
+# misfiring validator.
+
+schema_version: 1
+extends: null
+stages:
+  # ─── Source stages (Level 0, no dependencies) ───
+  - name: regex_code
+    type: sync
+  - name: regex_txt
+    type: sync
+  - name: semgrep
+    type: sync
+    params: { backend: auto }
+  - name: llm_discovery_code
+    type: async
+  - name: llm_discovery_text
+    type: async
+  - name: llm_tp4
+    type: async
+    params: { prompt: "tp4.txt" }
+  - name: file_integrity
+    type: sync
+
+  # ─── Validator stages (Level 1) ───
+  - name: code_validate
+    type: async
+    depends_on: [regex_code, semgrep, llm_discovery_code]
+  - name: llm_validate
+    type: async
+    depends_on: [llm_tp4, regex_txt, llm_discovery_text]
+
+  # ─── Aggregator stage (Level 2) ───
+  - name: summary
+    type: sync
+    depends_on: [code_validate, llm_validate, file_integrity]
