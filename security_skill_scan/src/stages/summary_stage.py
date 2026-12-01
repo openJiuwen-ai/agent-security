@@ -101,6 +101,12 @@ SEVERITY_WEIGHT: dict[str, float] = {}
 _RISK_THRESHOLDS: tuple[tuple[float, Severity], ...] = ()
 """Live risk-to-severity thresholds (rebound by ``configure_summary()``)."""
 
+_DEFAULT_RISK_THRESHOLDS: tuple[tuple[float, Severity], ...] = (
+    (0.95, "critical"),
+    (0.70, "high"),
+    (0.35, "medium"),
+)
+
 
 @dataclass(frozen=True)
 class _ActiveConfig:
@@ -371,7 +377,7 @@ def configure_summary(config_path: Path | None = None) -> None:
             )
             _apply_empty()
             return
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             data = yaml.safe_load(f) or {}
         if not isinstance(data, dict):
             logger.warning(
@@ -389,11 +395,18 @@ def configure_summary(config_path: Path | None = None) -> None:
             fallback,
         ) = _parse_summary_yaml(data)
         _FALLBACK_BUCKET = fallback
+        if yaml_thresholds is None:
+            logger.warning(
+                "summary config at %s has missing or invalid risk_thresholds; "
+                "using built-in defaults",
+                path,
+            )
+            yaml_thresholds = _DEFAULT_RISK_THRESHOLDS
         _apply_summary_config(
             new_buckets,
             new_caps,
             severity_weights,
-            yaml_thresholds if yaml_thresholds is not None else (),
+            yaml_thresholds,
         )
     except Exception as exc:
         logger.warning(

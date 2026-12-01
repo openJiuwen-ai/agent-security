@@ -73,7 +73,15 @@ def _load_prompt() -> str:
     it raw and let the caller split and substitute — ``str.format`` would
     choke on the JSON braces in the schema.
     """
-    return _PROMPT_PATH.read_text(encoding="utf-8")
+    try:
+        return _PROMPT_PATH.read_text(encoding="utf-8")
+    except OSError as exc:
+        log.warning(
+            "llm_validate_prompt_missing",
+            path=str(_PROMPT_PATH),
+            error=str(exc),
+        )
+        return ""
 
 
 # ─── Context rendering (single batch, no indices) ──────────────────────────
@@ -592,7 +600,10 @@ class LLMValidateStage:
 
     @staticmethod
     def _degrade(
-        findings: list[Finding], ctx: SkillContext
+        findings: list[Finding],
+        ctx: SkillContext,
+        *,
+        reason: str = "input exceeded max_chars_per_batch",
     ) -> list[Finding]:
         """Build one UNCERTAIN validator finding per original finding."""
         degraded: list[Finding] = []
@@ -604,13 +615,11 @@ class LLMValidateStage:
                     rule_id="llm_validate.uncertain",
                     confidence=original.confidence,
                     evidence=(
-                        "llm_validate oversized: input exceeded "
-                        "max_chars_per_batch; defaulting to UNCERTAIN "
-                        "(no deep verification performed)."
+                        f"llm_validate degraded: {reason}; defaulting to "
+                        "UNCERTAIN (no deep verification performed)."
                     ),
                     risk_point=(
-                        "LLM validation skipped due to oversized input; "
-                        "no deep verification performed"
+                        f"LLM validation degraded: {reason}"
                     ),
                     stage="llm_validate",
                 )
@@ -686,7 +695,7 @@ class LLMValidateStage:
                 f"llm_validate: batch of {len(batch)} findings still exceeds "
                 f"max_chars_per_batch {max_chars}; degrading this batch"
             )
-            return self._degrade(batch, ctx)
+            return self._degrade(batch, ctx, reason="input exceeded max_chars_per_batch")
 
         system_prompt, user = self._build_prompt(
             skill_md, ast_summary, batch, source
@@ -702,7 +711,7 @@ class LLMValidateStage:
                 error=str(e),
                 batch_size=len(batch),
             )
-            return []
+            return self._degrade(batch, ctx, reason=f"LLM call failed: {e}")
 
         parsed = _parse_llm_response(raw)
         if parsed is None:
@@ -710,7 +719,7 @@ class LLMValidateStage:
                 f"llm_validate: LLM returned non-JSON response for "
                 f"{len(batch)} findings"
             )
-            return []
+            return self._degrade(batch, ctx, reason="LLM returned non-JSON response")
 
         return self._pair_verdicts_to_findings(parsed, batch, ctx)
 
@@ -811,7 +820,20 @@ class LLMValidateStage:
                     f"llm_validate: invalid LLM entry for "
                     f"{original.rule_id!r}: {err}"
                 )
-                # Drop — do NOT fabricate a verdict for invalid data.
+                results.append(
+                    make_validator_finding(
+                        original,
+                        "uncertain",
+                        rule_id="llm_validate.uncertain",
+                        confidence=original.confidence,
+                        evidence=(
+                            "LLM returned an invalid entry "
+                            f"({err}); defaulting to UNCERTAIN."
+                        ),
+                        risk_point="LLM produced invalid validator output",
+                        stage="llm_validate",
+                    )
+                )
                 continue
 
             verdict = parsed_entry["verdict"]
