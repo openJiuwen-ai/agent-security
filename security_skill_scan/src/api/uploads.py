@@ -220,7 +220,6 @@ def extract_archive(
         zipfile.BadZipFile,
         zipfile.LargeZipFile,
         RuntimeError,
-        NotImplementedError,
         OSError,
         zlib.error,
         EOFError,
