@@ -190,7 +190,9 @@ class TestGracefulDegradation:
             "regex_txt": [],
         }
         result = await stage.run(ctx=ctx, upstream=upstream)
-        assert result == []
+        assert len(result) == 1
+        assert result[0].rule_id == "llm_validate.uncertain"
+        assert result[0].severity == "critical"
         assert any("no LLM client" in w for w in ctx.warnings)
 
 

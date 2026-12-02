@@ -191,7 +191,9 @@ class TestGracefulDegradation:
             "semgrep": [],
         }
         result = await stage.run(ctx=ctx, upstream=upstream)
-        assert result == []
+        assert len(result) == 1
+        assert result[0].rule_id == "code_validate.uncertain"
+        assert result[0].severity == "critical"
         assert any("no LLM client" in w for w in ctx.warnings)
 
 
@@ -953,9 +955,12 @@ class TestLLMExceptionIsolation:
             max_chars_per_batch=10,  # force two batches (disjoint clusters)
         )
 
-        # r1's batch failed → empty; r2's batch succeeded.
-        assert len(result) == 1
-        assert result[0].rule_id == "code_validate.agree"
+        # r1's batch failed → degraded to uncertain; r2's batch succeeded.
+        assert len(result) == 2
+        by_rule = {f.rule_id: f for f in result}
+        assert set(by_rule) == {"code_validate.uncertain", "code_validate.agree"}
+        assert by_rule["code_validate.uncertain"].verdict == "uncertain"
+        assert by_rule["code_validate.agree"].verdict == "agree"
         assert any("LLM call failed" in w for w in ctx.warnings)
 
 
