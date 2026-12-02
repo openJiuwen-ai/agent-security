@@ -5,7 +5,7 @@ Spec §11 — fail-fast startup:
 - If ``FlowValidationError`` is raised, the service fails immediately.
 
 Spec §8.3 — Error responses:
-- 400 ``invalid_archive`` — upload is empty, not a ZIP, or unsafe
+- 400 ``invalid_archive`` — upload is empty or over the size budget
 - 404 ``scan_not_found`` — scan_id not found
 - 500 ``internal`` — unexpected internal error
 
@@ -21,18 +21,20 @@ import asyncio
 import logging
 import uuid
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from security_skill_scan.api.registry import ScanRegistry
-from security_skill_scan.api.routes import router
+from security_skill_scan.api.registry import DEFAULT_TTL_SECONDS, ScanRegistry
+from security_skill_scan.api.routes import build_endpoint_specs, router
 from security_skill_scan.core.errors import FlowValidationError, SkillNotFoundError
 from security_skill_scan.core.flow import FlowLoader
 from security_skill_scan.core.orchestrator import _create_default_registry
 from security_skill_scan.paths import CONFIG_DIR
+
+logger = logging.getLogger(__name__)
 
 # ─── Package paths ──────────────────────────────────────────────────────────
 
@@ -51,6 +53,22 @@ def _create_default_stage_registry() -> object:
     return _create_default_registry()
 
 
+async def _ttl_sweeper(registry: ScanRegistry, ttl_seconds: float) -> None:
+    """Periodically drop expired scan results.
+
+    Args:
+        registry: The registry to purge.
+        ttl_seconds: Retention window configured on the registry.
+    """
+    interval = max(1.0, min(ttl_seconds, 60.0))
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            await registry.purge_expired()
+        except Exception:
+            logger.exception("scan registry TTL sweep failed")
+
+
 # ─── App factory ────────────────────────────────────────────────────────────
 
 
@@ -58,6 +76,8 @@ def create_app(
     default_flow_path: Path | None = None,
     stage_registry: object | None = None,
     max_concurrent_scans: int = 4,
+    scan_registry_ttl_seconds: float | None = DEFAULT_TTL_SECONDS,
+    stage_timeout_seconds: float | None = 900.0,
 ) -> FastAPI:
     """Create a configured FastAPI application.
 
@@ -65,11 +85,18 @@ def create_app(
     is invalid, the function raises ``FlowValidationError`` (fail-fast).
 
     Args:
-        default_flow_path: Path to the default flow YAML.  Defaults to
-            the bundled ``configs/default_flow.yaml``.
+        default_flow_path: Path to the flow directory (or to any flow YAML
+            inside it).  That directory must contain ``default_flow.yaml``
+            and ``package_flow.yaml``; one path configures both endpoints.
+            Defaults to the bundled flow directory.
         stage_registry: A ``StageRegistry`` instance.  Defaults to a
             registry with all 7 default stages.
         max_concurrent_scans: Maximum scans running at once in this process.
+        scan_registry_ttl_seconds: Retention window for finished scan
+            results.  Defaults to one hour; ``None`` keeps them for the life
+            of the process.
+        stage_timeout_seconds: How long a single stage may run before it is
+            abandoned (default 900s).  ``None`` disables the budget.
 
     Returns:
         A fully configured ``FastAPI`` instance.
@@ -77,23 +104,54 @@ def create_app(
     Raises:
         FlowValidationError: If the default flow configuration is
             invalid (fail-fast — service won't start).
+        ValueError: If ``scan_registry_ttl_seconds`` or
+            ``stage_timeout_seconds`` is not positive, the configured flow
+            path does not exist, or a flow file is missing from it.
     """
-    flow_path = default_flow_path or _DEFAULT_FLOW_PATH
-    registry = stage_registry or _create_default_stage_registry()
+    if stage_timeout_seconds is not None and stage_timeout_seconds <= 0:
+        raise ValueError("stage_timeout_seconds must be positive or None")
+    if default_flow_path is None:
+        flow_dir = _DEFAULT_FLOW_PATH.parent
+    else:
+        given = Path(default_flow_path)
+        if not given.exists():
+            raise ValueError(f"flow path not found: {given}")
+        flow_dir = given if given.is_dir() else given.parent
 
-    # ── Fail-fast: validate default flow at startup ─────────────────────
-    loader = FlowLoader(flow_path, registry)  # type: ignore[arg-type]
-    try:
-        loader.load(None)
-    except FlowValidationError as exc:
-        logger.error("FATAL: default flow validation failed: %s", exc)
-        raise
+    registry = stage_registry or _create_default_stage_registry()
+    endpoints = build_endpoint_specs(flow_dir)
+
+    # ── Fail-fast: validate both flows at startup ───────────────────────
+    loader = None
+    for spec in endpoints.values():
+        if not spec.default_flow.is_file():
+            raise ValueError(f"flow file not found: {spec.default_flow}")
+        spec_loader = FlowLoader(spec.default_flow, registry)  # type: ignore[arg-type]
+        try:
+            spec_loader.load(None)
+        except FlowValidationError as exc:
+            logger.error(
+                "FATAL: flow validation failed for %s: %s", spec.default_flow, exc
+            )
+            raise FlowValidationError(f"{spec.default_flow}: {exc}") from exc
+        if loader is None:
+            loader = spec_loader
 
     # ── Lifespan ────────────────────────────────────────────────────────
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-        # Startup: nothing to do (validation already passed in create_app)
-        yield
+        sweeper: asyncio.Task | None = None
+        if scan_registry_ttl_seconds is not None:
+            sweeper = asyncio.create_task(
+                _ttl_sweeper(app.state.scan_registry, scan_registry_ttl_seconds)
+            )
+        try:
+            yield
+        finally:
+            if sweeper is not None:
+                sweeper.cancel()
+                with suppress(asyncio.CancelledError):
+                    await sweeper
 
     # ── Create app ──────────────────────────────────────────────────────
     app = FastAPI(
@@ -105,11 +163,13 @@ def create_app(
 
     # Store shared state
     app.state.flow_loader = loader
-    app.state.scan_registry = ScanRegistry()
+    app.state.endpoints = endpoints
+    app.state.stage_timeout_seconds = stage_timeout_seconds
+    app.state.scan_registry = ScanRegistry(scan_registry_ttl_seconds)
     app.state.scan_semaphore = asyncio.Semaphore(max(1, max_concurrent_scans))
     # Separate gate for saving/extracting uploads: a queued upload must not
     # wait behind long-running scans, but the number of concurrent extractions
-    # (each up to 1 GB) still has to be bounded.
+    # (each up to 100 MB) still has to be bounded.
     app.state.upload_semaphore = asyncio.Semaphore(max(1, max_concurrent_scans))
 
     # Register routes

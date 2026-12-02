@@ -5,7 +5,7 @@ temporary directory, so the caller never needs to share a filesystem with the
 scanner.  The archive is validated and extracted with the same safety rules
 the reader applies to archives found inside a target -- no traversal, no
 absolute paths, no symlinks, bounded member count / expanded size -- with
-larger budgets, because this is the top-level upload rather than a nested
+the same budget as the reader's total scan cap, because this is the top-level upload rather than a nested
 archive inside an already-trusted tree.
 """
 
@@ -18,11 +18,22 @@ from pathlib import Path, PurePosixPath
 
 from fastapi import UploadFile
 
-MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
-"""Largest accepted upload (compressed bytes)."""
+MAX_ARCHIVE_BYTES = 100_000_000
+"""Largest accepted upload (compressed bytes).
 
-MAX_EXTRACTED_BYTES = 1024 * 1024 * 1024
-"""Decompression-bomb guard for the whole archive."""
+Matches ``SkillContextBuilder.MAX_TOTAL_SCAN_SIZE`` so an upload cannot be
+larger than a whole scan budget.  (Nested archives still expand against that
+budget at scan time, so this is a size bound, not a promise that every byte
+inside the archive will be read.)
+"""
+
+MAX_EXTRACTED_BYTES = 100_000_000
+"""Decompression-bomb guard for the whole archive.
+
+Deliberately equal to ``MAX_ARCHIVE_BYTES``: the extractor never writes more
+bytes than a scan is allowed to look at.  Content nested inside an archive
+still competes for the scan budget, so this bounds disk use rather than
+guaranteeing coverage."""
 
 MAX_ARCHIVE_MEMBERS = 20_000
 # The EOCD member count is attacker-controlled, so a low count cannot be
@@ -33,8 +44,8 @@ _MAX_CD_ENTRY_HINT = 100_000
 _MIN_CD_RECORD_BYTES = 46
 """Member-count bomb guard."""
 
-MAX_MEMBER_BYTES = 512 * 1024 * 1024
-"""Guard for a single oversized member."""
+MAX_MEMBER_BYTES = 100_000_000
+"""Guard for a single oversized member (never larger than the total cap)."""
 
 _COPY_CHUNK_BYTES = 64 * 1024
 
@@ -77,6 +88,16 @@ async def save_upload(
 
 
 _EOCD_SIGNATURE = b"PK\x05\x06"
+_ZIP64_COUNT_MARKER = 0xFFFF
+"""EOCD member-count value meaning "look at the ZIP64 record instead"."""
+_ZIP64_CD_SIZE_MARKER = 0xFFFFFFFF
+"""EOCD central-directory size meaning "look at the ZIP64 record instead"."""
+_MEMBER_NAME_LIMIT = 255
+"""Longest single path component most filesystems accept."""
+_PATH_LIMIT = 4096
+"""Longest path most filesystems accept."""
+_DRIVE_PREFIX_LENGTH = 2
+"""Length of a Windows drive prefix (``C:``)."""
 _EOCD_SIZE = 22
 _MAX_ZIP_COMMENT = 65_535
 _ZIP64_LOCATOR_SIGNATURE = b"PK\x06\x07"
@@ -117,14 +138,14 @@ def _count_from_tail(fh, tail: bytes) -> int | None:
             if index + _EOCD_SIZE + comment_len == len(tail):
                 break
         search_end = index
-    count = int.from_bytes(tail[index + 10:index + 12], "little")
-    cd_size = int.from_bytes(tail[index + 12:index + 16], "little")
-    if count == 0xFFFF:
+    count = int.from_bytes(tail[index + 10 : index + 12], "little")
+    cd_size = int.from_bytes(tail[index + 12 : index + 16], "little")
+    if count == _ZIP64_COUNT_MARKER:
         zip64_count = _zip64_member_count(fh, tail, index)
         if zip64_count is None:
             return None
         count = zip64_count
-    if cd_size == 0xFFFFFFFF:
+    if cd_size == _ZIP64_CD_SIZE_MARKER:
         return count
     return max(count, cd_size // _MIN_CD_RECORD_BYTES)
 
@@ -153,7 +174,7 @@ def _zip64_member_count(fh, tail: bytes, eocd_index: int) -> int | None:
     return int.from_bytes(record[32:40], "little")
 
 
-def extract_archive(
+def extract_archive(  # noqa: PLR0912 - one linear pass over the members
     archive_path: Path,
     destination: Path,
     *,
@@ -278,12 +299,14 @@ def _safe_member_rel(name: str) -> str | None:
     if not name or "\\" in name:
         return None
     pure = PurePosixPath(name)
-    if pure.is_absolute() or (len(name) >= 2 and name[1] == ":"):
+    if pure.is_absolute() or (
+        len(name) >= _DRIVE_PREFIX_LENGTH and name[1] == ":"
+    ):
         return None
     parts = [part for part in pure.parts if part != "."]
     if not parts or any(part == ".." for part in parts):
         return None
-    if len(name) > 4096 or any(len(part) > 255 for part in parts):
+    if len(name) > _PATH_LIMIT or any(len(part) > _MEMBER_NAME_LIMIT for part in parts):
         return None
     return "/".join(parts)
 

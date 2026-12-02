@@ -22,18 +22,18 @@ Endpoint      Kind                Flow                   ``flow_used``
 ``/package-scans``  ``package``   ``package_flow.yaml``  ``package_flow``
 ============  ==================  =====================  ==============
 
-Both endpoints accept a multipart body: a ZIP archive in ``file`` and an
-optional ``user_flow`` form field.  They return ``202`` immediately.
+Both endpoints accept a multipart body with a ZIP archive in ``file``.  The
+flow is fixed by the service configuration; the request cannot select one.
+``202`` is returned as soon as the archive is stored, and the extraction and
+the scan run in the background.
 
 Spec §8.3 — Error responses:
-- 400 ``invalid_archive`` — upload is empty, not a ZIP, or unsafe
-- 400 ``invalid_user_flow`` — user_flow escapes the bundled flow directory
+- 400 ``invalid_archive`` — upload is empty or over the size budget
 - 404 ``scan_not_found`` — scan_id not found
 - 500 ``internal`` — unexpected internal error
 
-A flow that fails validation is only discovered once the background scan
-runs, so it is reported through ``status="failed"`` and ``error`` on the
-result rather than as a synchronous 422.
+Problems found after the upload is stored (unsafe archive, unreadable flow)
+are reported through ``status="failed"`` and ``error`` on the result.
 """
 
 from __future__ import annotations
@@ -42,15 +42,16 @@ import asyncio
 import logging
 import shutil
 import tempfile
+import time
 import uuid
 import zipfile
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING, Annotated, TypeVar
 
-from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 from sse_starlette.sse import EventSourceResponse
 from security_skill_scan.api.registry import ScanEntry
 from security_skill_scan.api.sse import audit_stream_generator
@@ -62,8 +63,6 @@ from security_skill_scan.api.uploads import (
 )
 from security_skill_scan.audit.subscribers import SSEBridge, SyncCallback
 from security_skill_scan.core.orchestrator import (
-    DEFAULT_FLOW_PATH,
-    PACKAGE_FLOW_PATH,
     scan_package,
     scan_skill,
 )
@@ -95,9 +94,8 @@ class _EndpointSpec:
 
     Attributes:
         target_kind: ``"skill"`` or ``"package"`` — what the endpoint scans.
-        flow_used: Stem of the bundled flow, reported when no ``user_flow``
-            overrides it.
-        default_flow: Path to the bundled flow YAML for this kind.
+        flow_used: Stem of the flow the service is configured with.
+        default_flow: Path to that flow YAML for this kind.
         scan: The orchestrator entry point for this kind.
     """
 
@@ -107,19 +105,35 @@ class _EndpointSpec:
     scan: _SkillScanner
 
 
-_SKILL_ENDPOINT = _EndpointSpec(
-    target_kind=TARGET_KIND_SKILL,
-    flow_used=DEFAULT_FLOW_PATH.stem,
-    default_flow=DEFAULT_FLOW_PATH,
-    scan=scan_skill,
-)
+def build_endpoint_specs(flow_dir: Path) -> dict[str, _EndpointSpec]:
+    """Build the two endpoint specs for a flow directory.
 
-_PACKAGE_ENDPOINT = _EndpointSpec(
-    target_kind=TARGET_KIND_PACKAGE,
-    flow_used=PACKAGE_FLOW_PATH.stem,
-    default_flow=PACKAGE_FLOW_PATH,
-    scan=scan_package,
-)
+    A flow directory holds ``default_flow.yaml`` (skills) and
+    ``package_flow.yaml`` (packages), so one configured path covers both
+    endpoints without a per-kind mapping.
+
+    Args:
+        flow_dir: Directory holding the two bundled flow files.
+
+    Returns:
+        Mapping of target kind to its endpoint spec.
+    """
+    skill_flow = flow_dir / "default_flow.yaml"
+    package_flow = flow_dir / "package_flow.yaml"
+    return {
+        TARGET_KIND_SKILL: _EndpointSpec(
+            target_kind=TARGET_KIND_SKILL,
+            flow_used=skill_flow.stem,
+            default_flow=skill_flow,
+            scan=scan_skill,
+        ),
+        TARGET_KIND_PACKAGE: _EndpointSpec(
+            target_kind=TARGET_KIND_PACKAGE,
+            flow_used=package_flow.stem,
+            default_flow=package_flow,
+            scan=scan_package,
+        ),
+    }
 
 
 # ─── GET /health ────────────────────────────────────────────────────────────
@@ -142,7 +156,6 @@ async def health() -> dict[str, str]:
 async def create_scan(
     request: Request,
     file: Annotated[UploadFile, File()],
-    user_flow: Annotated[str | None, Form()] = None,
 ) -> dict[str, str]:
     """Start a **skill** scan asynchronously from an uploaded ZIP.
 
@@ -155,22 +168,20 @@ async def create_scan(
     Args:
         request: The Starlette ``Request`` (for app state).
         file: The uploaded ZIP archive.
-        user_flow: Optional path to a YAML flow inside the bundled flow dir.
 
     Returns:
         A dict with ``scan_id``, ``target_kind`` and ``flow_used``.
 
     Raises:
-        HTTPException(400): If the upload or user flow is invalid.
+        HTTPException(400): If the upload is empty or over the size budget.
     """
-    return await _launch_scan(file, user_flow, request, _SKILL_ENDPOINT)
+    return await _launch_scan(file, request, request.app.state.endpoints[TARGET_KIND_SKILL])
 
 
 @router.post("/package-scans", status_code=202)
 async def create_package_scan(
     request: Request,
     file: Annotated[UploadFile, File()],
-    user_flow: Annotated[str | None, Form()] = None,
 ) -> dict[str, str]:
     """Start a **package** scan asynchronously from an uploaded ZIP.
 
@@ -184,90 +195,48 @@ async def create_package_scan(
     Args:
         request: The Starlette ``Request`` (for app state).
         file: The uploaded ZIP archive.
-        user_flow: Optional path to a YAML flow inside the bundled flow dir.
 
     Returns:
         A dict with ``scan_id``, ``target_kind`` and ``flow_used``.
 
     Raises:
-        HTTPException(400): If the upload or user flow is invalid.
+        HTTPException(400): If the upload is empty or over the size budget.
     """
-    return await _launch_scan(file, user_flow, request, _PACKAGE_ENDPOINT)
-
-
-def _validate_user_flow(user_flow: str | None) -> str | None:
-    """Restrict *user_flow* to a YAML file inside the bundled flow directory."""
-    if not user_flow:
-        return None
-    flow_root = DEFAULT_FLOW_PATH.parent.resolve()
-    candidate = Path(user_flow)
-    resolved = candidate.resolve() if candidate.is_absolute() else (flow_root / candidate).resolve()
-    if not resolved.is_relative_to(flow_root) or not resolved.is_file():
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "error": "invalid_user_flow",
-                "details": "user_flow must name a YAML file in the bundled flow directory",
-            },
-        )
-    return str(resolved)
+    return await _launch_scan(file, request, request.app.state.endpoints[TARGET_KIND_PACKAGE])
 
 
 async def _launch_scan(
     file: UploadFile,
-    user_flow: str | None,
     request: Request,
     spec: _EndpointSpec,
 ) -> dict[str, str]:
-    """Save the upload, register the scan, and run it in the background."""
-    user_flow = _validate_user_flow(user_flow)
+    """Store the upload, register the scan, and return immediately.
+
+    Only storing the archive runs on the request path.  Extraction, the scan
+    and the cleanup happen in a background task, so a large upload does not
+    hold the request open.
+    """
     scan_id = str(uuid.uuid4())
     work_dir = Path(tempfile.mkdtemp(prefix=f"skillscan-upload-{scan_id}-"))
     archive_path = work_dir / "input.zip"
-
-    semaphore: asyncio.Semaphore = request.app.state.upload_semaphore
-    defer_cleanup = False
     try:
-        # Gate saving and expanding too: otherwise unbounded concurrent
-        # uploads can fill the disk before the scan semaphore is ever taken.
-        async with semaphore:
+        # The bytes have to reach the disk before the request returns, so cap
+        # how many clients can be streaming into the temporary directory.
+        async with request.app.state.upload_semaphore:
             await save_upload(file, archive_path)
-            if not zipfile.is_zipfile(archive_path):
-                raise ArchiveError("uploaded file is not a ZIP archive")
-            extracted_dir = work_dir / "target"
-            extract_future = asyncio.ensure_future(
-                asyncio.to_thread(extract_archive, archive_path, extracted_dir)
-            )
-            try:
-                await asyncio.shield(extract_future)
-            except asyncio.CancelledError:
-                # The worker thread cannot be interrupted.  Deleting the tree
-                # now races with its mkdir calls and can resurrect it, so wait
-                # until the thread has actually stopped.
-                defer_cleanup = True
-                extract_future.add_done_callback(
-                    partial(_rmtree_when_done, path=work_dir)
-                )
-                raise
-            target_dir, declaration_doc = resolve_scan_target(
-                extracted_dir, spec.target_kind
-            )
     except ArchiveError as exc:
-        if not defer_cleanup:
-            _schedule_rmtree(work_dir)
+        _schedule_rmtree(work_dir)
         raise HTTPException(
             status_code=400,
             detail={"error": "invalid_archive", "details": str(exc)},
         ) from exc
     except BaseException:
         # Also cleans up when the request is cancelled mid-upload.
-        if not defer_cleanup:
-            _schedule_rmtree(work_dir)
+        _schedule_rmtree(work_dir)
         raise
 
     registry: ScanRegistry = request.app.state.scan_registry
 
-    # Create entry with SSE bridge for real-time streaming
     sse_bridge = SSEBridge()
     entry = ScanEntry(scan_id=scan_id, sse_bridge=sse_bridge, work_dir=work_dir)
     try:
@@ -276,24 +245,34 @@ async def _launch_scan(
         _schedule_rmtree(work_dir)
         raise
 
-    # Launch scan in background.  The task removes work_dir in its ``finally``
-    # when it ran at all; ``_release_work_dir`` covers a task cancelled before
-    # its first step and keeps the exception from going unretrieved.
+    # Set by the task when the extraction thread outlives a cancellation, so
+    # the done-callback does not delete the tree while it is still written to.
+    cleanup_state: list[bool] = [False]
+
     try:
         entry.task = asyncio.ensure_future(
             _run_scan_task(
                 work_dir=work_dir,
-                target_dir=target_dir,
-                user_flow=user_flow,
+                archive_path=archive_path,
                 scan_id=scan_id,
                 registry=registry,
                 sse_bridge=sse_bridge,
                 spec=spec,
-                semaphore=request.app.state.scan_semaphore,
-                declaration_doc=declaration_doc,
+                upload_semaphore=request.app.state.upload_semaphore,
+                scan_semaphore=request.app.state.scan_semaphore,
+                stage_timeout_seconds=request.app.state.stage_timeout_seconds,
+                cleanup_state=cleanup_state,
             )
         )
-        entry.task.add_done_callback(partial(_release_work_dir, work_dir=work_dir))
+        entry.task.add_done_callback(
+            partial(
+                _release_work_dir,
+                work_dir=work_dir,
+                registry=registry,
+                scan_id=scan_id,
+                cleanup_state=cleanup_state,
+            )
+        )
     except Exception:
         await registry.unregister(scan_id)
         _schedule_rmtree(work_dir)
@@ -302,11 +281,11 @@ async def _launch_scan(
     return {
         "scan_id": scan_id,
         "target_kind": spec.target_kind,
-        "flow_used": user_flow or spec.flow_used,
+        "flow_used": spec.flow_used,
     }
 
 
-_BACKGROUND_TASKS: set["asyncio.Task[None]"] = set()
+_BACKGROUND_TASKS: set[asyncio.Task[None]] = set()
 
 
 def _schedule_rmtree(path: Path) -> None:
@@ -326,7 +305,7 @@ def _schedule_rmtree(path: Path) -> None:
     task.add_done_callback(_BACKGROUND_TASKS.discard)
 
 
-def _rmtree_when_done(future: "asyncio.Future[None]", path: Path) -> None:
+def _rmtree_when_done(future: asyncio.Future[None], path: Path) -> None:
     """Delete *path* once the extraction thread that writes into it stopped."""
     try:
         future.exception()
@@ -335,52 +314,104 @@ def _rmtree_when_done(future: "asyncio.Future[None]", path: Path) -> None:
     _schedule_rmtree(path)
 
 
-def _release_work_dir(task: "asyncio.Task[None]", work_dir: Path) -> None:
+_T = TypeVar("_T")
+
+
+async def _await_thread_step(
+    awaitable: "Awaitable[_T]",
+    work_dir: Path,
+    cleanup_state: list[bool],
+) -> _T:
+    """Await a worker-thread step, deferring cleanup if the task is cancelled.
+
+    ``asyncio.to_thread`` cannot be interrupted.  Deleting the work directory
+    while the worker is still creating or reading files races with it (and a
+    half-finished ``mkdir`` can resurrect the tree), so the delete waits for
+    the thread to stop.
+    """
+    future = asyncio.ensure_future(awaitable)
+    try:
+        return await asyncio.shield(future)
+    except asyncio.CancelledError:
+        cleanup_state[0] = True
+        future.add_done_callback(partial(_rmtree_when_done, path=work_dir))
+        raise
+
+
+def _failed_result(
+    spec: _EndpointSpec,
+    entry: ScanEntry | None,
+    message: str,
+) -> ScanResult:
+    """Build the result that reports a background failure to the client."""
+    return ScanResult(
+        # The upload never became a scannable tree, and the temporary path is
+        # a server-side detail.
+        skill_dir="",
+        dir_hash="",
+        risks=[],
+        overall_risk_level="none",
+        overall_confidence=0.0,
+        audit_log=list(entry.events if entry is not None else []),
+        stage_durations={},
+        flow_used=spec.flow_used,
+        target_kind=spec.target_kind,
+        status="failed",
+        error=message,
+    )
+
+
+def _release_work_dir(
+    task: asyncio.Task[None],
+    work_dir: Path,
+    registry: ScanRegistry,
+    scan_id: str,
+    cleanup_state: list[bool],
+) -> None:
     try:
         error = task.exception()
     except asyncio.CancelledError:
         error = None
     if error is not None:
         logger.error("scan task failed: %s", error, exc_info=error)
-    _schedule_rmtree(work_dir)
+    # A task cancelled before its first await never reaches the body's
+    # ``finally``; stamping here keeps such entries eligible for TTL cleanup.
+    registry.mark_finished(scan_id)
+    if not cleanup_state[0]:
+        _schedule_rmtree(work_dir)
 
 
 async def _run_scan_task(
     *,
     work_dir: Path,
-    target_dir: Path,
-    user_flow: str | None,
+    archive_path: Path,
     scan_id: str,
     registry: ScanRegistry,
     sse_bridge: SSEBridge,
     spec: _EndpointSpec,
-    semaphore: asyncio.Semaphore,
-    declaration_doc: str | None = None,
+    upload_semaphore: asyncio.Semaphore,
+    scan_semaphore: asyncio.Semaphore,
+    stage_timeout_seconds: float | None,
+    cleanup_state: list[bool],
 ) -> None:
-    """Run the scan on the extracted target and store the result in the registry.
+    """Expand the upload, run the scan, and store the result.
 
-    Events are appended to the entry's events list in real-time so that
-    SSE clients connecting mid-scan see past events immediately.
-
-    The scanner entry point comes from *spec*, which the endpoint fixed; the
-    directory is never probed to guess the kind.
+    The archive is untrusted and the request has already returned, so every
+    archive problem becomes a ``status="failed"`` result with an
+    ``invalid_archive`` error rather than a synchronous 400.
 
     Args:
         work_dir: Temporary directory owned by this task.
-        target_dir: Extracted directory the scanner should read.
-        user_flow: Optional path to a user flow YAML.
+        archive_path: The stored upload inside *work_dir*.
         scan_id: UUID identifying the scan.
         registry: The scan registry to store the result in.
         sse_bridge: The SSE bridge for real-time event streaming.
         spec: The endpoint declaration (kind + flow + scanner).
-        semaphore: Caps how many scans run at once in this process.
-        declaration_doc: Declaration path relative to *target_dir*, when the
-            upload laid the target out differently from the scanner default.
+        upload_semaphore: Caps how many archives are expanded at once.
+        scan_semaphore: Caps how many scans run at once in this process.
+        cleanup_state: One-element flag set when cleanup must wait for the
+            extraction thread.
     """
-    # Collect events in the entry for later retrieval.
-    # The collector appends to entry.events in real-time (the entry
-    # reference is stable and list.append is safe in asyncio since
-    # cooperative multitasking means no concurrent modification).
     entry = await registry.get(scan_id)
 
     def live_collector(event: AuditEvent) -> None:
@@ -391,19 +422,41 @@ async def _run_scan_task(
         except Exception:
             logger.debug("audit collector failed", exc_info=True)
 
-    # Build subscribers: SSE bridge for real-time streaming + collector
-    # for storing in the entry
     subs: list = [sse_bridge, SyncCallback(live_collector)]
+    target_dir = work_dir / "target"
 
     try:
-        async with semaphore:
+        async with upload_semaphore:
+            is_archive = await _await_thread_step(
+                asyncio.to_thread(zipfile.is_zipfile, archive_path),
+                work_dir,
+                cleanup_state,
+            )
+            if not is_archive:
+                raise ArchiveError("uploaded file is not a ZIP archive")
+            await _await_thread_step(
+                asyncio.to_thread(extract_archive, archive_path, target_dir),
+                work_dir,
+                cleanup_state,
+            )
+            target_dir, declaration_doc = await _await_thread_step(
+                asyncio.to_thread(
+                    resolve_scan_target, target_dir, spec.target_kind
+                ),
+                work_dir,
+                cleanup_state,
+            )
+
+        async with scan_semaphore:
             result = await spec.scan(
                 str(target_dir),
-                user_flow=user_flow,
                 scan_id=scan_id,
                 subscribers=subs,
                 declaration_doc=declaration_doc,
+                flow_path=str(spec.default_flow),
+                stage_timeout_seconds=stage_timeout_seconds,
             )
+        result.flow_used = spec.flow_used
         await registry.set_result(scan_id, result)
     except asyncio.CancelledError:
         # DELETE /scans/{scan_id} cancels this task.  Do not turn a client
@@ -411,30 +464,37 @@ async def _run_scan_task(
         # entry is unregistered right after.
         if entry is not None:
             entry.done = True
+            entry.finished_at = time.monotonic()
         raise
     except Exception as exc:
         # Store a failed result so clients can see why.  Without the explicit
         # status a failed scan looks exactly like a clean scan with no
         # findings - a silent false negative for a security check.
-        error_result = ScanResult(
-            skill_dir=str(target_dir),
-            dir_hash="",
-            risks=[],
-            overall_risk_level="none",
-            overall_confidence=0.0,
-            audit_log=list(entry.events if entry else []),
-            stage_durations={},
-            flow_used=user_flow or spec.flow_used,
-            target_kind=spec.target_kind,
-            status="failed",
-            error=f"{type(exc).__name__}: {exc}",
+        if isinstance(exc, ArchiveError):
+            message = f"invalid_archive: {exc}"
+        else:
+            message = f"{type(exc).__name__}: {exc}"
+        # Exception text can name the temporary tree or the bundled flow; keep
+        # the server layout out of responses.
+        for path, label in (
+            (str(target_dir), "<target_dir>"),
+            (str(work_dir), "<work_dir>"),
+            (str(spec.default_flow), spec.flow_used),
+        ):
+            message = message.replace(path, label)
+        await registry.set_result(
+            scan_id, _failed_result(spec, entry, message)
         )
-        await registry.set_result(scan_id, error_result)
         # Re-raise so it's visible in server logs
         raise
     finally:
-        # Deletion can touch ~1GB of extracted files; keep it off the loop.
-        _schedule_rmtree(work_dir)
+        # Cancelled before the body ran (or by a BaseException) still counts
+        # as finished, otherwise the entry is immune to the TTL sweeper.
+        if entry is not None and entry.finished_at is None:
+            entry.finished_at = time.monotonic()
+        # Deletion can touch ~100 MB of extracted files; keep it off the loop.
+        if not cleanup_state[0]:
+            _schedule_rmtree(work_dir)
 
 
 # ─── DELETE /scans/{scan_id} ────────────────────────────────────────────────
