@@ -472,15 +472,28 @@ async def _run_scan_task(
             )
 
         async with scan_semaphore:
-            result = await spec.scan(
-                str(target_dir),
-                scan_id=scan_id,
-                subscribers=subs,
-                declaration_doc=declaration_doc,
-                flow_path=str(spec.default_flow),
-                stage_registry=stage_registry,
-                stage_timeout_seconds=stage_timeout_seconds,
+            scan_task = asyncio.ensure_future(
+                spec.scan(
+                    str(target_dir),
+                    scan_id=scan_id,
+                    subscribers=subs,
+                    declaration_doc=declaration_doc,
+                    flow_path=str(spec.default_flow),
+                    stage_registry=stage_registry,
+                    stage_timeout_seconds=stage_timeout_seconds,
+                )
             )
+            try:
+                result = await asyncio.shield(scan_task)
+            except asyncio.CancelledError:
+                # A DELETE cancels this wrapper, but not the scan task.  Keep
+                # the scan semaphore until the orchestrator has drained its
+                # sync workers, then propagate the cancellation.
+                try:
+                    await asyncio.shield(scan_task)
+                except BaseException:
+                    pass
+                raise
         result.flow_used = spec.flow_used
         await registry.set_result(scan_id, result)
     except asyncio.CancelledError:
