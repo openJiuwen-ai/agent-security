@@ -22,6 +22,7 @@ from security_skill_scan.core.logging import get_logger
 from security_skill_scan.core.stages import UpstreamFindings
 from security_skill_scan.core.types import Finding, Severity, SkillContext
 from security_skill_scan.paths import CONFIG_DIR
+from security_skill_scan.stages.helpers.coverage_gap import make_coverage_gap_finding
 
 log = get_logger(__name__)
 
@@ -365,7 +366,37 @@ class SemgrepStage:
                 )
                 return []
 
-            for result in data.get("results", []):
+            results = data.get("results") or []
+            errors = data.get("errors") or []
+            if proc.returncode != 0 or errors:
+                detail = "; ".join(
+                    str(item.get("message") or item)
+                    for item in errors
+                    if isinstance(item, dict)
+                )
+                if not detail:
+                    detail = (proc.stderr or "").strip()[:300]
+                ctx.warnings.append(
+                    "opengrep/semgrep reported an incomplete scan "
+                    f"(rc={proc.returncode}): {detail or 'unknown error'}"
+                )
+                if not results:
+                    findings.append(
+                        make_coverage_gap_finding(
+                            rule_id="coverage_gap.semgrep.incomplete",
+                            risk_point=(
+                                "Static analysis did not complete; results may "
+                                "be incomplete"
+                            ),
+                            evidence=(
+                                f"opengrep/semgrep exited with rc={proc.returncode} "
+                                f"and {len(errors)} error(s): {detail or 'unknown'}"
+                            ),
+                            stage="semgrep",
+                        )
+                    )
+
+            for result in results:
                 finding = self._result_to_finding(result, tmp, line_maps)
                 if finding is not None:
                     findings.append(finding)
