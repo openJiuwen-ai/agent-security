@@ -219,12 +219,29 @@ async def _launch_scan(
     scan_id = str(uuid.uuid4())
     work_dir = Path(tempfile.mkdtemp(prefix=f"skillscan-upload-{scan_id}-"))
     archive_path = work_dir / "input.zip"
+
+    # Bound the number of scans that hold a work directory.  The upload gate
+    # alone is released before the background task starts, so without this
+    # admission gate a fast uploader could queue an unbounded number of
+    # complete extraction trees behind a slow scanner.
+    pending_semaphore = request.app.state.pending_semaphore
+    if pending_semaphore.locked():
+        _schedule_rmtree(work_dir)
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "error": "scan_capacity",
+                "details": "too many scans are queued; retry later",
+            },
+        )
+    await pending_semaphore.acquire()
     try:
         # The bytes have to reach the disk before the request returns, so cap
         # how many clients can be streaming into the temporary directory.
         async with request.app.state.upload_semaphore:
             await save_upload(file, archive_path)
     except ArchiveError as exc:
+        pending_semaphore.release()
         _schedule_rmtree(work_dir)
         raise HTTPException(
             status_code=400,
@@ -232,6 +249,7 @@ async def _launch_scan(
         ) from exc
     except BaseException:
         # Also cleans up when the request is cancelled mid-upload.
+        pending_semaphore.release()
         _schedule_rmtree(work_dir)
         raise
 
@@ -242,6 +260,7 @@ async def _launch_scan(
     try:
         await registry.register(entry)
     except BaseException:
+        pending_semaphore.release()
         _schedule_rmtree(work_dir)
         raise
 
@@ -260,6 +279,8 @@ async def _launch_scan(
                 spec=spec,
                 upload_semaphore=request.app.state.upload_semaphore,
                 scan_semaphore=request.app.state.scan_semaphore,
+                pending_semaphore=pending_semaphore,
+                stage_registry=request.app.state.stage_registry,
                 stage_timeout_seconds=request.app.state.stage_timeout_seconds,
                 cleanup_state=cleanup_state,
             )
@@ -274,6 +295,7 @@ async def _launch_scan(
             )
         )
     except Exception:
+        pending_semaphore.release()
         await registry.unregister(scan_id)
         _schedule_rmtree(work_dir)
         raise
@@ -391,6 +413,8 @@ async def _run_scan_task(
     spec: _EndpointSpec,
     upload_semaphore: asyncio.Semaphore,
     scan_semaphore: asyncio.Semaphore,
+    pending_semaphore: asyncio.Semaphore,
+    stage_registry: object,
     stage_timeout_seconds: float | None,
     cleanup_state: list[bool],
 ) -> None:
@@ -454,6 +478,7 @@ async def _run_scan_task(
                 subscribers=subs,
                 declaration_doc=declaration_doc,
                 flow_path=str(spec.default_flow),
+                stage_registry=stage_registry,
                 stage_timeout_seconds=stage_timeout_seconds,
             )
         result.flow_used = spec.flow_used
@@ -492,6 +517,7 @@ async def _run_scan_task(
         # as finished, otherwise the entry is immune to the TTL sweeper.
         if entry is not None and entry.finished_at is None:
             entry.finished_at = time.monotonic()
+        pending_semaphore.release()
         # Deletion can touch ~100 MB of extracted files; keep it off the loop.
         if not cleanup_state[0]:
             _schedule_rmtree(work_dir)

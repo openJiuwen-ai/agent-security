@@ -166,7 +166,12 @@ def create_app(
     app.state.endpoints = endpoints
     app.state.stage_timeout_seconds = stage_timeout_seconds
     app.state.scan_registry = ScanRegistry(scan_registry_ttl_seconds)
+    app.state.stage_registry = registry
     app.state.scan_semaphore = asyncio.Semaphore(max(1, max_concurrent_scans))
+    # Admission gate for scans that already own a work directory.  Releasing
+    # this only when the scan finishes keeps queued uploads bounded instead of
+    # letting them accumulate on disk while they wait for the scan semaphore.
+    app.state.pending_semaphore = asyncio.Semaphore(max(1, max_concurrent_scans))
     # Separate gate for saving/extracting uploads: a queued upload must not
     # wait behind long-running scans, but the number of concurrent extractions
     # (each up to 100 MB) still has to be bounded.
