@@ -448,7 +448,7 @@ class LLMValidateStage:
                 "llm_validate: no LLM client configured; degrading upstream findings"
             )
             log.warning("llm_validate_no_llm")
-            findings.extend(self._degrade(upstream_findings, ctx))
+            findings.extend(self._degrade(upstream_findings, ctx, reason="no LLM client configured"))
             return findings
 
         max_chars = int(
@@ -499,7 +499,7 @@ class LLMValidateStage:
                 "llm_validate: pinned context alone exceeds "
                 f"max_chars_per_batch {max_chars}; degrading to uncertain"
             )
-            findings.extend(self._degrade(upstream_findings, ctx))
+            findings.extend(self._degrade(upstream_findings, ctx, reason="no LLM client configured"))
             return findings
 
         # 6. Fast path: all findings + evidence fit one call.  Only split when
