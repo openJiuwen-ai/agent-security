@@ -335,6 +335,8 @@ UDS-related env vars:
 
 | Variable | Default | Notes |
 | --- | --- | --- |
+| `JIUWENBOX_POLICY_PATH` | _unset_ | Policy file loaded at startup; unset means the bundled `configs/default-policy.yaml`. See [`Behaviour When The Policy File Is Missing`](#behaviour-when-the-policy-file-is-missing) for the missing-file cases. |
+| `JIUWENBOX_POLICY_STRICT` | _unset_ | When `1` / `true` / `yes` / `on`, a policy file that does not exist aborts startup (`PolicyFileMissingError`) instead of silently degrading to code defaults. Applies to every source of the path — `JIUWENBOX_POLICY_PATH`, the bundled package data, or an explicit path — so the reported `strict` flag and the enforced behaviour always agree. |
 | `JIUWENBOX_LISTEN` | `http://<HTTP_IP_ADDRESS>:<PORT>` | Management API listen URI; accepts `http://host:port` or `unix:///abs/socket/path`. |
 | `JIUWENBOX_UDS_MODE` | `0666` | UDS socket file permissions (octal string). The Docker default is permissive so a non-root host user can connect; for multi-tenant / hardened deployments set `0660` and pass `docker run --user $(id -u):$(id -g)`. |
 | `JIUWENBOX_UDS_HOST_DIR` | `/tmp/jiuwenbox-sock` | Host directory bind-mounted by `run_docker.sh` to expose the socket. |
@@ -474,6 +476,39 @@ ls /tmp/jiuwenbox-logs
 
 The server loads one static default policy at startup. Policy dynamic update is
 not enabled.
+
+### Behaviour When The Policy File Is Missing
+
+Four cases decide which policy actually takes effect:
+
+| Case | Behaviour |
+| --- | --- |
+| `JIUWENBOX_POLICY_PATH` unset, bundled file present | The bundled `configs/default-policy.yaml` is used; startup proceeds normally |
+| Set, and the file exists | Loaded from that file. A YAML syntax error or a field validation error **fails startup** (no fallback) |
+| Path resolves to a file that does not exist (env var set, or the bundled file missing from the installation) | Falls back to the `SecurityPolicy()` **code defaults**, logs an `ERROR` line, and starts anyway |
+| Any of the rows above with no file, plus `JIUWENBOX_POLICY_STRICT=1` | **Startup fails** with `PolicyFileMissingError`; no fallback |
+
+> `JIUWENBOX_POLICY_STRICT` is deliberately not tied to the env var: a bundled
+> baseline that a wheel or a container image lost degrades exactly like a
+> mistyped path, so it fails the same way instead of half-enforcing.
+
+> ⚠️ The "code defaults" in the third row are **not** the bundled `default-policy.yaml`. The two differ substantially:
+
+| Setting | Bundled `default-policy.yaml` | Code defaults after fallback |
+| --- | --- | --- |
+| `filesystem_policy.directories` | `/home` (`0777`), `/tmp` (`1777`) | empty |
+| `filesystem_policy.read_only` | `/` `/bin` `/sbin` `/usr` `/lib` `/lib64` `/etc` `/opt` | empty |
+| `filesystem_policy.bind_mounts` | 12 entries (`/bin` `/usr` `/etc/resolv.conf` `/etc/ssl/certs` …) | empty |
+| `filesystem_policy.device` | `/dev/urandom`, `/dev/null` | empty |
+| `syscall.blocked` | 28 entries (`ptrace` `mount` `bpf` `io_uring_*` `kexec_*` …) | empty (no syscall filtering installed) |
+| `network.egress.default` | `allow` | `deny` |
+
+Sandboxes created after a fallback are therefore usually unusable: no
+`/dev/null`, no host paths mounted, all egress denied, and the resulting command
+failures have nothing to do with the commands themselves. The seccomp layer is
+silently reduced to nothing at the same time. Production deployments should set
+`JIUWENBOX_POLICY_STRICT=1` explicitly: it is the only setting that turns this
+degradation into a startup failure instead of a runtime mystery.
 
 ### Field Reference
 

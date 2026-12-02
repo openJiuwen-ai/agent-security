@@ -310,6 +310,8 @@ UDS 相关环境变量：
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
+| `JIUWENBOX_POLICY_PATH` | _未设置_ | 启动时加载的 policy 文件路径；未设置时使用包内 `configs/default-policy.yaml`。文件不存在时的行为见 [`加载失败时的行为`](#加载失败时的行为)。 |
+| `JIUWENBOX_POLICY_STRICT` | _未设置_ | 设为 `1` / `true` / `yes` / `on` 时，policy 文件不存在会让服务启动失败（`PolicyFileMissingError`），而不是静默降级到代码默认值。对路径的所有来源都生效——`JIUWENBOX_POLICY_PATH`、包内自带文件、显式传入的路径——因此接口报告的 `strict` 与实际行为始终一致。 |
 | `JIUWENBOX_LISTEN` | `http://0.0.0.0:8321` | 管理 API 监听 URI；接受 `http://host:port` 或 `unix:///abs/socket/path`。 |
 | `JIUWENBOX_UDS_MODE` | `0666` | UDS socket 文件权限 (八进制字符串)。Docker 场景下宿主与容器内 uvicorn uid 通常不同，默认放开；多租户 / 强隔离场景建议显式 `JIUWENBOX_UDS_MODE=0660` 并 `docker run --user $(id -u):$(id -g)` 收紧。 |
 | `JIUWENBOX_UDS_HOST_DIR` | `/tmp/jiuwenbox-sock` | `run_docker.sh` 把宿主 socket 目录挂载到容器内的位置。 |
@@ -441,6 +443,32 @@ ls /tmp/jiuwenbox-logs
 ## Policy 文件
 
 服务启动时会加载一个静态默认 policy。当前不启用 policy 动态更新功能。
+
+### 加载失败时的行为
+
+启动时按以下四种情形决定实际生效的策略：
+
+| 情形 | 行为 |
+| --- | --- |
+| `JIUWENBOX_POLICY_PATH` 未设置，包内文件存在 | 使用包内自带的 `configs/default-policy.yaml`，正常启动 |
+| 已设置且文件存在 | 从该文件加载。YAML 语法错误或字段校验失败时**启动失败**（不降级） |
+| 解析出的路径没有对应文件（环境变量指错，或安装包里缺了自带文件） | **回退到 `SecurityPolicy()` 的代码默认值**，并以 `ERROR` 级别打印告警日志后继续启动 |
+| 上述任一无文件情形，且 `JIUWENBOX_POLICY_STRICT=1` | 直接**启动失败**（抛出 `PolicyFileMissingError`），不进入降级 |
+
+> `JIUWENBOX_POLICY_STRICT` 刻意不绑定在环境变量上：安装包或容器镜像漏掉自带文件，和路径拼错是同一类降级，因此按同样方式失败，而不是只执行一半的强制。
+
+> ⚠️ 上表第三行的"代码默认值"与包内的 `default-policy.yaml` **不是同一份东西**，两者强度差异很大：
+
+| 配置项 | 包内 `default-policy.yaml` | 降级后的代码默认值 |
+| --- | --- | --- |
+| `filesystem_policy.directories` | `/home`（`0777`）、`/tmp`（`1777`） | 空 |
+| `filesystem_policy.read_only` | `/` `/bin` `/sbin` `/usr` `/lib` `/lib64` `/etc` `/opt` | 空 |
+| `filesystem_policy.bind_mounts` | 12 条（`/bin` `/usr` `/etc/resolv.conf` `/etc/ssl/certs` …） | 空 |
+| `filesystem_policy.device` | `/dev/urandom`、`/dev/null` | 空 |
+| `syscall.blocked` | 28 条（`ptrace` `mount` `bpf` `io_uring_*` `kexec_*` …） | 空（不安装 syscall 拦截） |
+| `network.egress.default` | `allow` | `deny` |
+
+因此降级后创建出来的沙箱通常**不可用**：没有 `/dev/null`、没有任何宿主目录挂载、出站流量全部被拒，命令失败的原因与命令本身无关，很难归因；同时 seccomp 这一层防护也会被静默清零。生产部署建议显式设置 `JIUWENBOX_POLICY_STRICT=1`：它是唯一能把这种降级变成"启动即失败"、而不是"运行时灵异事件"的设置。
 
 ### 字段说明
 
