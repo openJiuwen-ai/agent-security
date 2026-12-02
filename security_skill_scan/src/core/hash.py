@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -44,12 +45,19 @@ def compute_dir_hash(skill_path: Path) -> str:
             # the digest for a successful read is byte-identical to the
             # straight-through stream.
             candidate = hasher.copy()
-            with fpath.open("rb") as fh:
-                candidate.update(rel.encode("utf-8"))
-                candidate.update(b"\0")
-                for block in iter(lambda: fh.read(_HASH_BLOCK_BYTES), b""):
-                    candidate.update(block)
-                candidate.update(b"\0")
+            candidate.update(rel.encode("utf-8"))
+            candidate.update(b"\0")
+            if fpath.is_symlink():
+                # Never follow a link: it can point outside the scan root (or
+                # at a huge host file) and bypass the context builder's size
+                # budget.  The link target string is enough to make the hash
+                # change when the link changes.
+                candidate.update(os.readlink(fpath).encode("utf-8"))
+            else:
+                with fpath.open("rb") as fh:
+                    for block in iter(lambda: fh.read(_HASH_BLOCK_BYTES), b""):
+                        candidate.update(block)
+            candidate.update(b"\0")
         except (OSError, ValueError) as exc:
             logger.warning("skipping unreadable file %s: %s", fpath, exc)
             continue
