@@ -13,8 +13,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
 
+import security_skill_scan.core.hash as hash_mod
 from security_skill_scan.core.hash import compute_dir_hash
 
 
@@ -122,3 +122,46 @@ class TestComputeDirHash:
         h = compute_dir_hash(missing)
         assert isinstance(h, str)
         assert len(h) == 64
+
+    def test_partial_read_skips_the_file_entirely(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """A read that fails midway must not leave half a file in the hash."""
+        clean = tmp_path / "clean"
+        clean.mkdir()
+        (clean / "a.txt").write_text("aaa")
+
+        flaky = tmp_path / "flaky"
+        flaky.mkdir()
+        (flaky / "a.txt").write_text("aaa")
+        (flaky / "b.txt").write_text("b" * 5000)
+        expected = compute_dir_hash(clean)
+
+        real_open = Path.open
+        calls = {"b": 0}
+
+        class _Boom:
+            def __init__(self, fh) -> None:
+                self._fh = fh
+
+            def read(self, size: int) -> bytes:
+                calls["b"] += 1
+                if calls["b"] > 1:
+                    raise OSError("device hiccup")
+                return self._fh.read(size)
+
+            def __enter__(self) -> "_Boom":
+                return self
+
+            def __exit__(self, *exc: object) -> bool:
+                self._fh.close()
+                return False
+
+        def fake_open(self, *args, **kwargs):
+            fh = real_open(self, *args, **kwargs)
+            if self.name == "b.txt":
+                return _Boom(fh)
+            return fh
+
+        monkeypatch.setattr(hash_mod.Path, "open", fake_open)
+        assert compute_dir_hash(flaky) == expected

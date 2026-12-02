@@ -154,3 +154,23 @@ class TestMemberCountPrecheck:
         path.write_bytes(bytes(data) + comment)
 
         assert _declared_member_count(path) is None
+
+
+def test_zip64_cd_size_sentinel_is_not_a_member_count(tmp_path: Path) -> None:
+    """``cd_size == 0xFFFFFFFF`` must not be mistaken for a huge count.
+
+    Only a ZIP64 record may resolve it; without one the precheck declines to
+    guess instead of rejecting a readable archive.
+    """
+    archive = tmp_path / "a.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("SKILL.md", "# x\n")
+    data = bytearray(archive.read_bytes())
+    # EOCD layout: signature(4) disk(2) cd_disk(2) disk_entries(2)
+    # entries(2) cd_size(4) cd_offset(4) comment_len(2)
+    eocd = data.rfind(b"PK\x05\x06")
+    data[eocd + 12 : eocd + 16] = b"\xff\xff\xff\xff"
+    archive.write_bytes(bytes(data))
+
+    # The real count is still 1: the marker is not read as a count.
+    assert _declared_member_count(archive) == 1

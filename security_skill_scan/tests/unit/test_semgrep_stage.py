@@ -14,9 +14,12 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+import yaml
+
 from security_skill_scan.core.types import FileChunk, Finding, SkillContext
 from security_skill_scan.stages.semgrep_stage import (
     SemgrepStage,
+    _cli_config,
     _confidence_from_metadata,
     _extract_rule_id,
 )
@@ -1055,3 +1058,86 @@ class TestWriteChunksToTempReconstructs:
 
         assert (tmp_path / 'evil.py').exists()
         assert not (tmp_path / 'README.txt').exists()  # text skipped
+
+
+def test_yaml_deep_alias_chain_pattern_matches_aliases() -> None:
+    """The bundled rule must match arbitrary aliases, not only ``*a``."""
+    import ast_grep_py  # noqa: PLC0415 - optional dependency
+    import yaml  # noqa: PLC0415
+
+    rules_path = (
+        Path(__file__).resolve().parents[2]
+        / "src"
+        / "configs"
+        / "stages"
+        / "ast_grep.yaml"
+    )
+    rules = yaml.safe_load(rules_path.read_text(encoding="utf-8"))["rules"]
+    rule = next(r for r in rules if r["id"] == "yaml-deep-alias-chain")
+    pattern = rule["rule"]["pattern"]
+
+    source = "a: &anchor 1\nb: *anchor\nc: *other\n"
+    root = ast_grep_py.SgRoot(source, "yaml").root()
+    matches = root.find_all(pattern=pattern)
+    assert len(matches) >= 2, f"pattern {pattern!r} matched {len(matches)} aliases"
+
+
+class TestCliConfig:
+    """The stage-owned ``settings`` block never reaches opengrep."""
+
+    def test_settings_are_stripped_from_the_cli_copy(self, tmp_path: Path) -> None:
+        rules = tmp_path / "rules.yaml"
+        rules.write_text(
+            yaml.safe_dump(
+                {
+                    "rules": [{"id": "x", "pattern": "x", "languages": ["python"]}],
+                    "settings": {"evidence": {"max_chars": 12}},
+                }
+            )
+        )
+        target = tmp_path / "out"
+        target.mkdir()
+        config = _cli_config(rules, target)
+        document = yaml.safe_load(config.read_text())
+        assert "settings" not in document
+        assert document["rules"][0]["id"] == "x"
+
+    def test_a_file_without_settings_is_used_as_is(self, tmp_path: Path) -> None:
+        rules = tmp_path / "rules.yaml"
+        rules.write_text(yaml.safe_dump({"rules": []}))
+        target = tmp_path / "out"
+        target.mkdir()
+        assert _cli_config(rules, target) == rules
+
+
+class TestEvidenceLimitConfig:
+    """The evidence cap comes from ``settings.evidence.max_chars``."""
+
+    def _stage(self, tmp_path: Path, limit: int | None) -> SemgrepStage:
+        document: dict = {"rules": [{"id": "x", "pattern": "x", "languages": ["python"]}]}
+        if limit is not None:
+            document["settings"] = {"evidence": {"max_chars": limit}}
+        rules_path = tmp_path / "rules.yaml"
+        rules_path.write_text(yaml.safe_dump(document))
+        return SemgrepStage(rules_path=rules_path)
+
+    def _finding(self, stage: SemgrepStage) -> Finding:
+        result = {
+            "check_id": "test.rule",
+            "path": "/tmp/x/payload.py",
+            "start": {"line": 3},
+            "extra": {
+                "lines": "0123456789ABCDEFGHIJ",
+                "message": "m",
+                "metadata": {"category": "C", "confidence": "0.9"},
+            },
+        }
+        return stage._result_to_finding(result, Path("/tmp/x"))
+
+    def test_limit_comes_from_rules_file(self, tmp_path: Path) -> None:
+        finding = self._finding(self._stage(tmp_path, 8))
+        assert finding.evidence == "01234567"
+
+    def test_default_limit_when_settings_absent(self, tmp_path: Path) -> None:
+        finding = self._finding(self._stage(tmp_path, None))
+        assert finding.evidence == "0123456789ABCDEFGHIJ"

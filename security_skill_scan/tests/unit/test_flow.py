@@ -484,6 +484,17 @@ class TestValidationRule2NoParamsOnDefault:
             loader.load(user_flow_path=user_path)
 
 
+    @staticmethod
+    def test_a_flow_identical_to_the_default_is_not_an_override(
+        loader: FlowLoader, tmp_path: Path
+    ):
+        """Passing the bundled flow as the user flow is a copy, not a change."""
+        user_path = write_flow_yaml(tmp_path, default_stage_dicts())
+        config = loader.load(user_flow_path=user_path)
+        semgrep = next(s for s in config.stages if s.name == "semgrep")
+        assert semgrep.params == {"backend": "auto"}
+
+
 class TestDefaultParamsSurviveTheMerge:
     """Params the bundled default ships are inherited, not overridden.
 

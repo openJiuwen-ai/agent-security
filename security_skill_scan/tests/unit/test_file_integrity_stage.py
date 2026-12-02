@@ -130,9 +130,8 @@ class TestSymlinkEscape:
         assert "symlink" in evidence
         assert str(Path("/tmp/test") / "payload.sh") in evidence
 
-    @staticmethod
-    def test_evidence_within_documented_length() -> None:
-        """Evidence stays short (the ``Finding`` contract is <=500 chars)."""
+    def test_evidence_names_the_full_path(self) -> None:
+        """Evidence is not truncated: it carries the resolved path verbatim."""
         findings = _run(
             [
                 _make_file(
@@ -142,7 +141,7 @@ class TestSymlinkEscape:
         )
         evidence = findings[0].evidence
         assert evidence is not None
-        assert len(evidence) <= 500
+        assert "deep/" * 20 in evidence
 
     @staticmethod
     def test_internal_symlink_is_not_flagged() -> None:
@@ -328,8 +327,14 @@ class TestNestedArchiveDepth:
         assert hit[0].verdict is None
         assert "dist/pkg-1.0-py3-none-any.whl" in hit[0].file_path
 
-    def test_other_exclusion_reasons_are_not_reported(self) -> None:
+    def test_scan_budget_exclusion_is_reported_as_unscanned(self) -> None:
         findings = FileIntegrityStage().run(
             self._ctx("exceeds_total_scan_size"), upstream={}
         )
+        hit = _by_rule(findings, "file_integrity.scan_budget_exceeded")
+        assert len(hit) == 1
+        assert hit[0].severity == "high"
+        assert hit[0].verdict is None
+        assert "never scanned" in (hit[0].evidence or "")
+        # The depth rule keeps its own id.
         assert _by_rule(findings, "file_integrity.nested_archive_depth") == []

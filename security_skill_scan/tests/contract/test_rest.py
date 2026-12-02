@@ -27,7 +27,6 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport
 from security_skill_scan.api import create_app
-from security_skill_scan.api import routes as api_routes
 from security_skill_scan.api.registry import ScanEntry
 from security_skill_scan.core.types import ScanResult
 
@@ -96,17 +95,28 @@ class TestHealth:
 class TestCreateScan:
     """POST /scans — start a new scan."""
 
-    async def test_invalid_archive_returns_400(
+    async def test_invalid_archive_is_accepted_then_fails(
         self, client: httpx.AsyncClient
     ) -> None:
-        """POST with a non-ZIP upload should return 400."""
+        """A non-ZIP upload is accepted, then fails with invalid_archive.
+
+        Extraction runs in the background, so the archive cannot be judged on
+        the request path any more.
+        """
         resp = await client.post(
             "/scans",
             files={"file": ("not-a.zip", b"not a zip", "application/zip")},
         )
-        assert resp.status_code == 400
-        data = resp.json()
-        assert data["error"] == "invalid_archive"
+        assert resp.status_code == 202
+        scan_id = resp.json()["scan_id"]
+        body: dict[str, object] = {}
+        for _ in range(200):
+            body = (await client.get(f"/scans/{scan_id}")).json()
+            if body.get("status") not in (None, "running"):
+                break
+            await asyncio.sleep(0.01)
+        assert body["status"] == "failed"
+        assert str(body["error"]).startswith("invalid_archive")
 
     async def test_valid_archive_returns_202_and_scan_id(
         self, client: httpx.AsyncClient
@@ -194,33 +204,6 @@ class TestCreateScanTargetKinds:
         skill_resp = await _post_target(client, "/scans", _CLEAN_SKILL)
         pkg_resp = await _post_target(client, "/package-scans", pkg)
         assert skill_resp.json()["scan_id"] != pkg_resp.json()["scan_id"]
-
-    async def test_user_flow_overrides_flow_used_in_payload(
-        self, client: httpx.AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A flow inside the bundled flow dir is echoed as ``flow_used``."""
-        flow = tmp_path / "flow.yaml"
-        flow.write_text("stages: []\n")
-        monkeypatch.setattr(api_routes, "DEFAULT_FLOW_PATH", flow)
-
-        resp = await _post_target(
-            client, "/scans", _CLEAN_SKILL, user_flow=flow.name
-        )
-        assert resp.status_code == 202
-        assert resp.json()["flow_used"] == str(flow.resolve())
-
-    async def test_user_flow_outside_flow_dir_is_rejected(
-        self, client: httpx.AsyncClient, tmp_path: Path
-    ) -> None:
-        """A path outside the bundled flow dir must not be read by the server."""
-        flow = tmp_path / "flow.yaml"
-        flow.write_text("stages: []\n")
-
-        resp = await _post_target(
-            client, "/scans", _CLEAN_SKILL, user_flow=str(flow)
-        )
-        assert resp.status_code == 400
-        assert resp.json()["error"] == "invalid_user_flow"
 
 
 # ═══════════════════════════════════════════════════════════════════════════

@@ -353,6 +353,289 @@ class TestCollectUpstream:
             _stage_outputs.reset(token)
 
 
+class TestStageBudget:
+    """Verify the per-stage time budget."""
+
+    async def test_a_hung_async_stage_is_abandoned(self) -> None:
+        class HangingAsync:
+            name = "hanging_async"
+
+            async def run(self, ctx: Any, upstream: Any, **kw: Any) -> list[Finding]:
+                await asyncio.sleep(30)
+                return []
+
+        registry = StageRegistry()
+        registry.register(HangingAsync)
+        sub = _CustomSubscriber()
+        token = _stage_outputs.set({})
+        start = time.monotonic()
+        try:
+            await _run_level(
+                0,
+                [_entry("hanging_async", StageType.ASYNC)],
+                None,
+                registry,
+                AuditEmitter(subscribers=[sub]),
+                {},
+                {},
+                None,
+                0.05,
+            )
+            assert time.monotonic() - start < 5
+            assert _stage_outputs.get()["hanging_async"] == []
+        finally:
+            _stage_outputs.reset(token)
+        timed_out = [e for e in sub.events if e.event_type == "stage_timeout"]
+        assert len(timed_out) == 1
+        assert timed_out[0].stage_name == "hanging_async"
+        assert not [e for e in sub.events if e.event_type == "stage_completed"]
+
+    async def test_a_hung_sync_stage_is_abandoned_without_late_events(self) -> None:
+        class HangingSync:
+            name = "hanging_sync"
+
+            def run(self, ctx: Any, upstream: Any, **kw: Any) -> list[Finding]:
+                time.sleep(2)
+                return []
+
+        registry = StageRegistry()
+        registry.register(HangingSync)
+        sub = _CustomSubscriber()
+        token = _stage_outputs.set({})
+        start = time.monotonic()
+        try:
+            await _run_level(
+                0,
+                [_entry("hanging_sync")],
+                None,
+                registry,
+                AuditEmitter(subscribers=[sub]),
+                {},
+                {},
+                None,
+                0.05,
+            )
+            assert time.monotonic() - start < 1.5
+            assert _stage_outputs.get()["hanging_sync"] == []
+        finally:
+            _stage_outputs.reset(token)
+            await asyncio.sleep(2.1)
+        assert [e for e in sub.events if e.event_type == "stage_timeout"]
+        assert not [e for e in sub.events if e.event_type == "stage_completed"]
+
+    async def test_no_budget_means_wait_forever(self) -> None:
+        registry = _make_detached_registry()
+        token = _stage_outputs.set({})
+        try:
+            await _run_level(
+                0,
+                [_entry("mock_sync")],
+                None,
+                registry,
+                AuditEmitter(),
+                {},
+                {},
+                None,
+                None,
+            )
+            assert len(_stage_outputs.get()["mock_sync"]) == 1
+        finally:
+            _stage_outputs.reset(token)
+
+    async def test_a_stage_timeout_error_is_not_a_budget_timeout(self) -> None:
+        """A stage that raises TimeoutError itself must not look abandoned."""
+
+        class RaisesTimeout:
+            name = "raises_timeout"
+
+            async def run(self, ctx: Any, upstream: Any, **kw: Any) -> list[Finding]:
+                raise TimeoutError("upstream model timed out")
+
+        registry = StageRegistry()
+        registry.register(RaisesTimeout)
+        sub = _CustomSubscriber()
+        token = _stage_outputs.set({})
+        try:
+            await _run_level(
+                0,
+                [_entry("raises_timeout", StageType.ASYNC)],
+                None,
+                registry,
+                AuditEmitter(subscribers=[sub]),
+                {},
+                {},
+                None,
+                5.0,
+            )
+            assert _stage_outputs.get()["raises_timeout"] == []
+        finally:
+            _stage_outputs.reset(token)
+        assert not [e for e in sub.events if e.event_type == "stage_timeout"]
+        failed = [e for e in sub.events if e.event_type == "stage_failed"]
+        assert len(failed) == 1
+        assert "upstream model timed out" in str(failed[0].payload["error"])
+
+    async def test_cancelling_the_scan_cancels_the_stage_task(self) -> None:
+        """DELETE /scans must reach the stage coroutine, not orphan it."""
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        class Blocking:
+            name = "blocking"
+
+            async def run(self, ctx: Any, upstream: Any, **kw: Any) -> list[Finding]:
+                started.set()
+                try:
+                    await asyncio.sleep(30)
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    raise
+                return []
+
+        registry = StageRegistry()
+        registry.register(Blocking)
+        token = _stage_outputs.set({})
+        try:
+            level = asyncio.ensure_future(
+                _run_level(
+                    0,
+                    [_entry("blocking", StageType.ASYNC)],
+                    None,
+                    registry,
+                    AuditEmitter(),
+                    {},
+                    {},
+                    None,
+                    60.0,
+                )
+            )
+            await asyncio.wait_for(started.wait(), 5)
+            level.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await level
+            assert cancelled.is_set()
+        finally:
+            _stage_outputs.reset(token)
+
+    async def test_an_async_stage_that_swallows_cancellation_emits_nothing(self) -> None:
+        """The abandoned flag, not cancellation alone, must stop late events."""
+
+        class Swallows:
+            name = "swallows"
+
+            async def run(self, ctx: Any, upstream: Any, **kw: Any) -> list[Finding]:
+                try:
+                    await asyncio.sleep(30)
+                except asyncio.CancelledError:
+                    await asyncio.sleep(0.1)
+                return [Finding(rule_id="late", severity="low", confidence=0.5)]
+
+        registry = StageRegistry()
+        registry.register(Swallows)
+        sub = _CustomSubscriber()
+        token = _stage_outputs.set({})
+        try:
+            await _run_level(
+                0,
+                [_entry("swallows", StageType.ASYNC)],
+                None,
+                registry,
+                AuditEmitter(subscribers=[sub]),
+                {},
+                {},
+                None,
+                0.05,
+            )
+            await asyncio.sleep(0.3)
+        finally:
+            _stage_outputs.reset(token)
+        assert [e for e in sub.events if e.event_type == "stage_timeout"]
+        assert not [e for e in sub.events if e.event_type == "stage_completed"]
+        assert not [e for e in sub.events if e.event_type == "finding_emitted"]
+
+    async def test_cancelling_the_scan_silences_a_sync_stage(self) -> None:
+        """A cancelled scan must not keep auditing from the worker thread."""
+        started = asyncio.Event()
+
+        class SlowSync:
+            name = "slow_sync"
+
+            def run(self, ctx: Any, upstream: Any, **kw: Any) -> list[Finding]:
+                started.set()
+                time.sleep(0.5)
+                return [Finding(rule_id="late", severity="low", confidence=0.5)]
+
+        registry = StageRegistry()
+        registry.register(SlowSync)
+        sub = _CustomSubscriber()
+        token = _stage_outputs.set({})
+        try:
+            level = asyncio.ensure_future(
+                _run_level(
+                    0,
+                    [_entry("slow_sync")],
+                    None,
+                    registry,
+                    AuditEmitter(subscribers=[sub]),
+                    {},
+                    {},
+                    None,
+                    60.0,
+                )
+            )
+            await asyncio.wait_for(started.wait(), 5)
+            level.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await level
+            await asyncio.sleep(0.8)
+        finally:
+            _stage_outputs.reset(token)
+        assert not [e for e in sub.events if e.event_type == "stage_completed"]
+        assert not [e for e in sub.events if e.event_type == "finding_emitted"]
+
+    async def test_a_timed_out_stage_fails_the_whole_result(self, tmp_path: Path) -> None:
+        """A partial scan must not look like a clean one."""
+        (tmp_path / "SKILL.md").write_text("# demo\n", encoding="utf-8")
+        result = await scan_skill(tmp_path, stage_timeout_seconds=0.001)
+        assert result.status == "failed"
+        assert result.error is not None
+        assert result.error.startswith("stage_timeout: ")
+        assert result.overall_risk_level == "none"
+        event_types = [event.event_type for event in result.audit_log]
+        assert "scan_failed" in event_types
+        assert "scan_completed" not in event_types
+
+    async def test_an_abandoned_sync_stage_emits_no_findings(self) -> None:
+        class SlowFinding:
+            name = "slow_finding"
+
+            def run(self, ctx: Any, upstream: Any, **kw: Any) -> list[Finding]:
+                time.sleep(1)
+                return [Finding(rule_id="late", severity="low", confidence=0.5)]
+
+        registry = StageRegistry()
+        registry.register(SlowFinding)
+        sub = _CustomSubscriber()
+        token = _stage_outputs.set({})
+        try:
+            await _run_level(
+                0,
+                [_entry("slow_finding")],
+                None,
+                registry,
+                AuditEmitter(subscribers=[sub]),
+                {},
+                {},
+                None,
+                0.05,
+            )
+        finally:
+            _stage_outputs.reset(token)
+            await asyncio.sleep(1.2)
+        assert [e for e in sub.events if e.event_type == "stage_timeout"]
+        assert not [e for e in sub.events if e.event_type == "finding_emitted"]
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 #  _run_async_stage
 # ═══════════════════════════════════════════════════════════════════════════

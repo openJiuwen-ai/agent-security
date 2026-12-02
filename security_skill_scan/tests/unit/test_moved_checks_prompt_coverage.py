@@ -56,8 +56,7 @@ def _prompt(path: Path) -> str:
 
 
 class TestTheStageKeepsOnlyCoverageGaps:
-    @staticmethod
-    def test_the_three_gap_rules_are_the_ones_left() -> None:
+    def test_the_gap_rules_are_the_ones_left(self) -> None:
         source = (
             Path(__file__).resolve().parents[2]
             / "src" / "stages"
@@ -66,6 +65,7 @@ class TestTheStageKeepsOnlyCoverageGaps:
         assert 'rule_id="file_integrity.symlink_escape"' in source
         assert 'rule_id="file_integrity.unknown_extension"' in source
         assert 'rule_id="file_integrity.nested_archive_depth"' in source
+        assert 'rule_id="file_integrity.scan_budget_exceeded"' in source
         for moved in (
             "wheel_pth_hook",
             "package_entry_point",

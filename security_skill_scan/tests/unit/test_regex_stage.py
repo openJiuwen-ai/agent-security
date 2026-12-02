@@ -54,11 +54,12 @@ def _make_context(chunks: dict[str, list[FileChunk]]) -> SkillContext:
     )
 
 
-def _write_rules(path: Path, rules: list[dict]) -> Path:
-    """Write a rules YAML file and return its path."""
+def _write_rules(path: Path, document: list[dict] | dict) -> Path:
+    """Write a rules YAML file (rule list or full document) and return its path."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    data = {"rules": document} if isinstance(document, list) else document
     with open(path, "w") as f:
-        yaml.safe_dump({"rules": rules}, f)
+        yaml.safe_dump(data, f)
     return path
 
 
@@ -399,6 +400,64 @@ class TestEvidenceTruncation:
         # Evidence should contain the full match, no truncation
         assert len(ev) > 500
         assert ev == long_text
+
+
+class TestMultilineEvidence:
+    """Multi-line matches are compacted; single-line matches stay verbatim."""
+
+    def _find(self, tmp_path: Path, content: str, settings: dict | None = None) -> str:
+        rules = [
+            {
+                "id": "multi-line",
+                "pattern": r"AAA[\s\S]{0,4000}BBB",
+                "languages": ["python"],
+                "severity": "medium",
+            },
+        ]
+        document = {"rules": rules}
+        if settings is not None:
+            document["settings"] = settings
+        rules_path = _write_rules(tmp_path / "rules.yaml", document)
+        stage = RegexStage(rules_path=rules_path)
+        findings = _run(
+            stage, {"multi.py": [_make_chunk("multi.py", content=content)]}
+        )
+        assert len(findings) == 1
+        ev = findings[0].evidence
+        assert ev is not None
+        return ev
+
+    def test_short_multiline_match_is_collapsed(self, tmp_path: Path) -> None:
+        content = "AAA\n" + "filler line\n" * 5 + "BBB\n"
+        ev = self._find(tmp_path, content)
+        assert "\n" not in ev
+        assert ev.startswith("AAA") and ev.endswith("BBB")
+
+    def test_long_multiline_match_is_capped(self, tmp_path: Path) -> None:
+        body = "\n".join("    filler " * 3 for _ in range(80))
+        ev = self._find(tmp_path, "AAA\n" + body + "\nBBB\n")
+        assert "\n" not in ev
+        assert len(ev) == 500
+        assert ev.endswith("…")
+
+    def test_limit_and_collapse_come_from_config(self, tmp_path: Path) -> None:
+        body = "\n".join("filler" for _ in range(60))
+        ev = self._find(
+            tmp_path,
+            "AAA\n" + body + "\nBBB\n",
+            settings={"evidence": {"collapse_multiline": True, "max_chars": 120}},
+        )
+        assert "\n" not in ev
+        assert len(ev) == 120
+        assert ev.endswith("…")
+
+    def test_collapsing_can_be_disabled_in_config(self, tmp_path: Path) -> None:
+        ev = self._find(
+            tmp_path,
+            "AAA\nmid\nBBB\n",
+            settings={"evidence": {"collapse_multiline": False}},
+        )
+        assert ev == "AAA\nmid\nBBB"
 
 
 class TestRuleIdFormat:
