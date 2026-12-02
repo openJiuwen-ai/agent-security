@@ -21,6 +21,8 @@ DAG execution model (§6.3):
 - Within a level, all stages run concurrently.
 - Async stages use ``asyncio.gather``; sync stages use ``asyncio.to_thread``.
 - A stage failure never blocks the DAG — downstream stages receive empty findings.
+- A stage that runs past ``DEFAULT_STAGE_TIMEOUT_SECONDS`` is abandoned the same
+  way, with a ``stage_timeout`` audit event instead of an error.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import threading
 import time
 import uuid
 from contextvars import ContextVar
@@ -97,6 +100,13 @@ SKILL_DECLARATION_DOC = "SKILL.md"
 PACKAGE_DECLARATION_DOC = "README.md"
 """The declaration document of a package target (absent when the file is)."""
 
+DEFAULT_STAGE_TIMEOUT_SECONDS = 900.0
+"""How long a single stage may run before it is abandoned.
+
+A hung model call, a pathological regex, or a stage that never returns should
+cost one stage, not the whole scan.  ``None`` disables the budget.
+"""
+
 # The bundled summary configs are imported from
 # :mod:`security_skill_scan.stages.summary_stage` (single source of truth) —
 # see the import at the top of this module.
@@ -125,6 +135,16 @@ the ``upstream`` parameter for downstream stages.
 The orchestrator sets this at the start of ``scan_package`` and resets it in
 the ``finally`` block, ensuring scans running concurrently (e.g. in
 different ``asyncio.Task`` s) do not interfere.
+"""
+
+_timed_out_stages: ContextVar[list[tuple[str, float]] | None] = ContextVar(
+    "_timed_out_stages", default=None
+)
+"""Per-scan record of ``(stage_name, budget)`` pairs that expired.
+
+A stage that times out still yields a result, but the scan must not present
+itself as a clean, complete run: ``_scan`` turns any entry here into
+``status="failed"`` with a ``stage_timeout`` error.
 """
 
 
@@ -161,6 +181,8 @@ async def scan_skill(
     subscribers: list[Any] | None = None,
     scan_id: str | None = None,
     declaration_doc: str | None = None,
+    flow_path: str | Path | None = None,
+    stage_timeout_seconds: float | None = DEFAULT_STAGE_TIMEOUT_SECONDS,
 ) -> ScanResult:
     """Scan a *skill* directory and return a ``ScanResult``.
 
@@ -178,6 +200,11 @@ async def scan_skill(
             (default: ``SKILL.md``).  The REST API passes the path it resolved
             inside an extracted upload so declaration-aware stages still find
             the document when the scan root is the extraction root.
+        flow_path: Optional replacement for the bundled skill flow.  The REST
+            API passes the flow file it validated at startup; ``None`` keeps
+            :data:`DEFAULT_FLOW_PATH`.
+        stage_timeout_seconds: Per-stage budget (default 900s, ``None``
+            disables it).  Must be positive when set.
 
     Returns:
         A fully populated ``ScanResult`` with ``target_kind == "skill"``.
@@ -190,11 +217,12 @@ async def scan_skill(
         skill_dir,
         target_kind=TARGET_KIND_SKILL,
         declaration_doc=declaration_doc or SKILL_DECLARATION_DOC,
-        flow_path=DEFAULT_FLOW_PATH,
+        flow_path=Path(flow_path) if flow_path is not None else DEFAULT_FLOW_PATH,
         summary_config=SKILL_SUMMARY_CONFIG,
         user_flow=user_flow,
         subscribers=subscribers,
         scan_id=scan_id,
+        stage_timeout_seconds=stage_timeout_seconds,
     )
 
 
@@ -205,6 +233,8 @@ async def scan_package(
     subscribers: list[Any] | None = None,
     scan_id: str | None = None,
     declaration_doc: str | None = None,
+    flow_path: str | Path | None = None,
+    stage_timeout_seconds: float | None = DEFAULT_STAGE_TIMEOUT_SECONDS,
 ) -> ScanResult:
     """Scan a *package* directory and return a ``ScanResult``.
 
@@ -230,6 +260,11 @@ async def scan_package(
         scan_id: Optional custom scan ID (default: auto-generated UUID4).
         declaration_doc: Optional declaration path relative to *package_dir*
             (default: ``README.md``), resolved the same way as for skills.
+        flow_path: Optional replacement for the bundled package flow.  The
+            REST API passes the file it validated at startup; ``None`` keeps
+            :data:`PACKAGE_FLOW_PATH`.
+        stage_timeout_seconds: Per-stage budget (default 900s, ``None``
+            disables it).  Must be positive when set.
 
     Returns:
         A fully populated ``ScanResult`` with ``target_kind == "package"``.
@@ -242,11 +277,12 @@ async def scan_package(
         package_dir,
         target_kind=TARGET_KIND_PACKAGE,
         declaration_doc=declaration_doc or PACKAGE_DECLARATION_DOC,
-        flow_path=PACKAGE_FLOW_PATH,
+        flow_path=Path(flow_path) if flow_path is not None else PACKAGE_FLOW_PATH,
         summary_config=PACKAGE_SUMMARY_CONFIG,
         user_flow=user_flow,
         subscribers=subscribers,
         scan_id=scan_id,
+        stage_timeout_seconds=stage_timeout_seconds,
     )
 
 
@@ -260,6 +296,7 @@ async def _scan(
     user_flow: str | Path | None = None,
     subscribers: list[Any] | None = None,
     scan_id: str | None = None,
+    stage_timeout_seconds: float | None = DEFAULT_STAGE_TIMEOUT_SECONDS,
 ) -> ScanResult:
     """Run the DAG over *target_dir* and return a ``ScanResult``.
 
@@ -298,6 +335,8 @@ async def _scan(
         NotADirectoryError: If *target_dir* does not exist or is not a directory.
         FlowValidationError: If the flow configuration is invalid.
     """
+    if stage_timeout_seconds is not None and stage_timeout_seconds <= 0:
+        raise ValueError("stage_timeout_seconds must be positive or None")
     scan_id = scan_id or str(uuid.uuid4())
     audit = AuditEmitter(subscribers or [])
 
@@ -357,6 +396,7 @@ async def _scan(
     # Per-scan state
     outputs: dict[str, list[Finding]] = {}
     token = _stage_outputs.set(outputs)
+    timed_out_token = _timed_out_stages.set([])
     durations: dict[str, float] = {}
     stage_backends: dict[str, str] = {}
     # Stages in one level run concurrently and all append to ``ctx.warnings``,
@@ -397,6 +437,7 @@ async def _scan(
                 durations,
                 stage_backends,
                 emitted_warnings,
+                stage_timeout_seconds,
             )
 
         result = _build_scan_result(
@@ -409,13 +450,27 @@ async def _scan(
             target_kind=target_kind,
             flow_used=flow_path.stem,
         )
-        # Emit scan_completed inside the try block so the event is
-        # included in audit.history() captured by _build_scan_result.
-        audit.emit(
-            "scan_completed",
-            overall_risk_level=result.overall_risk_level,
-        )
-        # Refresh the audit log to include the scan_completed event.
+        # A stage that ran out of budget still contributes nothing, so the
+        # result must not claim to be a clean, complete scan.
+        timed_out = _timed_out_stages.get() or []
+        if timed_out:
+            result.status = "failed"
+            result.error = "stage_timeout: " + ", ".join(
+                f"{name} ({budget:g}s)" for name, budget in timed_out
+            )
+            # Consumers key on the event type, so a partial run must not
+            # arrive as ``scan_completed``.
+            audit.emit(
+                "scan_failed",
+                error_type="StageTimeout",
+                error=result.error,
+            )
+        else:
+            audit.emit(
+                "scan_completed",
+                overall_risk_level=result.overall_risk_level,
+            )
+        # Refresh the audit log to include the terminal event.
         result.audit_log = audit.history()
     except BaseException as exc:
         # Observability: subscribers must be able to tell a scan that died
@@ -429,6 +484,7 @@ async def _scan(
         raise
     finally:
         _stage_outputs.reset(token)
+        _timed_out_stages.reset(timed_out_token)
         reset_scan_context(ctx_tokens)
         if llm_client is not None:
             try:
@@ -451,6 +507,7 @@ async def _run_level(
     durations: dict[str, float],
     stage_backends: dict[str, str],
     emitted_warnings: set[str] | None = None,
+    stage_timeout: float | None = None,
 ) -> None:
     """Execute all stages in a single DAG level concurrently.
 
@@ -467,6 +524,8 @@ async def _run_level(
         audit: ``AuditEmitter`` for event recording.
         durations: Shared dict for recording stage durations.
         stage_backends: Shared dict recording which backend each stage used.
+        emitted_warnings: Warnings already reported to the audit log.
+        stage_timeout: Per-stage budget in seconds (``None`` = unlimited).
     """
     if emitted_warnings is None:
         emitted_warnings = set()
@@ -478,13 +537,23 @@ async def _run_level(
     # level — pairing results against ``level`` directly therefore files a
     # stage's findings under another stage's name.
     task_entries: list[FlowStageEntry] = []
-    sync_entries: list[tuple[int, FlowStageEntry, object]] = []
+    # Set when the level gives up waiting, so an abandoned stage stops
+    # emitting audit events for a stage that is already reported as timed
+    # out.  Cancellation reaches async stages at their next ``await``, but a
+    # stage that has just returned from ``run`` would still emit its
+    # completion block, hence the flag for both kinds.
+    task_flags: list[threading.Event | None] = []
+    # Wall-clock start per task, so a timeout records the real elapsed time
+    # instead of the budget (which also includes executor queueing time).
+    task_starts: list[float] = []
+    sync_entries: list[tuple[int, FlowStageEntry, object, threading.Event]] = []
 
     for entry in level:
         stage = registry.get(entry.name)
         # Dispatch by type: use structural check instead of Protocol isinstance
         # to avoid pyright "overlap unsafe" warning on runtime-checkable protocols.
         if hasattr(stage, "run") and inspect.iscoroutinefunction(stage.run):
+            task_flag = threading.Event()
             task = asyncio.ensure_future(
                 _run_async_stage(  # type: ignore[arg-type]
                     level_idx,
@@ -495,16 +564,19 @@ async def _run_level(
                     durations,
                     stage_backends,
                     emitted_warnings,
+                    task_flag,
                 )
             )
             async_tasks.append(task)
             task_entries.append(entry)
+            task_flags.append(task_flag)
+            task_starts.append(time.monotonic())
         else:
-            sync_entries.append((level_idx, entry, stage))
+            sync_entries.append((level_idx, entry, stage, threading.Event()))
 
     # Add sync stages as thread tasks (using to_thread to propagate ContextVars)
     if sync_entries:
-        for level_idx_e, entry, stage in sync_entries:
+        for level_idx_e, entry, stage, abandoned in sync_entries:
             task = asyncio.ensure_future(
                 asyncio.to_thread(
                     _run_sync_stage,
@@ -516,18 +588,45 @@ async def _run_level(
                     durations,
                     stage_backends,
                     emitted_warnings,
+                    abandoned,
                 )
             )
             async_tasks.append(task)
             task_entries.append(entry)
+            task_flags.append(abandoned)
+            task_starts.append(time.monotonic())
 
-    # Gather all tasks; failures are captured as exceptions
-    results = await asyncio.gather(*async_tasks, return_exceptions=True)
+    # Gather all tasks; failures and timeouts are captured as exceptions.
+    results = await asyncio.gather(
+        *(
+            _with_stage_budget(task, stage_timeout, entry, flag)
+            for task, entry, flag in zip(async_tasks, task_entries, task_flags)
+        ),
+        return_exceptions=True,
+    )
 
     # Write back outputs (even failures → empty list)
     outputs = _stage_outputs.get()
-    for entry, result in zip(task_entries, results):
-        if isinstance(result, BaseException):
+    for entry, result, started in zip(task_entries, results, task_starts):
+        if isinstance(result, _StageTimeoutError):
+            recorded = _timed_out_stages.get()
+            if recorded is not None:
+                recorded.append((entry.name, result.timeout))
+            logger.warning(
+                "Stage '%s' exceeded its %.1fs budget in level %d",
+                entry.name,
+                result.timeout,
+                level_idx,
+            )
+            durations[entry.name] = round(time.monotonic() - started, 3)
+            audit.emit(
+                "stage_timeout",
+                stage=entry.name,
+                level=level_idx,
+                timeout=result.timeout,
+            )
+            outputs[entry.name] = []
+        elif isinstance(result, BaseException):
             logger.warning(
                 "Stage '%s' failed in level %d: %s",
                 entry.name,
@@ -545,6 +644,64 @@ async def _run_level(
             outputs[entry.name] = result
 
 
+class _StageTimeoutError(Exception):
+    """Raised when a stage exceeds its per-stage time budget."""
+
+    def __init__(self, stage_name: str, timeout: float) -> None:
+        super().__init__(f"stage '{stage_name}' exceeded its {timeout:.1f}s budget")
+        self.stage_name = stage_name
+        self.timeout = timeout
+
+
+def _consume_task_result(task: asyncio.Future[object]) -> None:
+    """Retrieve a cancelled/abandoned task's exception to silence the loop."""
+    if task.cancelled():
+        return
+    task.exception()
+
+
+async def _with_stage_budget(
+    task: asyncio.Task[list[Finding]],
+    timeout: float | None,
+    entry: FlowStageEntry,
+    abandoned: threading.Event | None,
+) -> list[Finding]:
+    """Await *task*, giving up after *timeout* seconds.
+
+    ``asyncio.wait`` (rather than ``wait_for(shield(task))``) is used so that
+    two different things stay distinguishable and cancellation keeps
+    working:
+
+    * a ``TimeoutError`` raised by the stage itself is re-raised as a stage
+      failure, not reported as a budget timeout;
+    * an explicit cancel of the whole scan (``DELETE /scans``) reaches the
+      stage task instead of leaving it running as an orphan.
+
+    Sync stages run in a thread that cannot be killed; the flag tells the
+    worker to stop emitting events, and the thread is left to unwind on its
+    own.  Async stages are cancelled at their next ``await``.
+    """
+    if timeout is None:
+        return await task
+    try:
+        done, _pending = await asyncio.wait({task}, timeout=timeout)
+    except asyncio.CancelledError:
+        # The scan itself was cancelled (``DELETE /scans``).  A sync stage
+        # runs in a thread that ``task.cancel()`` cannot stop, so flag it to
+        # stop emitting events before unwinding.
+        if abandoned is not None:
+            abandoned.set()
+        task.cancel()
+        raise
+    if done:
+        return task.result()
+    if abandoned is not None:
+        abandoned.set()
+    task.cancel()
+    task.add_done_callback(_consume_task_result)
+    raise _StageTimeoutError(entry.name, timeout)
+
+
 # ─── Stage wrappers ───────────────────────────────────────────────────────
 
 
@@ -557,6 +714,7 @@ async def _run_async_stage(
     durations: dict[str, float],
     stage_backends: dict[str, str],
     emitted_warnings: set[str] | None = None,
+    abandoned: threading.Event | None = None,
 ) -> list[Finding]:
     """Run an async stage with audit event wrappers.
 
@@ -574,6 +732,8 @@ async def _run_async_stage(
     """
     if emitted_warnings is None:
         emitted_warnings = set()
+    if abandoned is not None and abandoned.is_set():
+        return []
     start_warnings = len(getattr(ctx, "warnings", [])) if ctx is not None else 0
     upstream = _collect_upstream(entry)
     audit.emit(
@@ -584,6 +744,8 @@ async def _run_async_stage(
     )  # type: ignore[union-attr]
     t0 = time.monotonic()
     batch = await stage.run(ctx, upstream, **entry.params)  # type: ignore[union-attr]
+    if abandoned is not None and abandoned.is_set():
+        return batch
     elapsed = time.monotonic() - t0
     durations[stage.name] = elapsed  # type: ignore[union-attr]
     backend = getattr(stage, "_backend_used", None)
@@ -627,6 +789,7 @@ def _run_sync_stage(
     durations: dict[str, float],
     stage_backends: dict[str, str],
     emitted_warnings: set[str] | None = None,
+    abandoned: threading.Event | None = None,
 ) -> list[Finding]:
     """Run a sync stage (via ``asyncio.to_thread``) with audit event wrappers.
 
@@ -638,12 +801,17 @@ def _run_sync_stage(
         audit: ``AuditEmitter`` for event recording.
         durations: Shared duration tracking dict.
         stage_backends: Shared dict recording which backend each stage used.
+        emitted_warnings: Warnings already reported to the audit log.
+        abandoned: Set when the level stopped waiting for this stage; the
+            worker then returns without emitting events.
 
     Returns:
         List of ``Finding`` instances produced by the stage.
     """
     if emitted_warnings is None:
         emitted_warnings = set()
+    if abandoned is not None and abandoned.is_set():
+        return []
     start_warnings = len(getattr(ctx, "warnings", [])) if ctx is not None else 0
     upstream = _collect_upstream(entry)
     audit.emit(
@@ -654,6 +822,8 @@ def _run_sync_stage(
     )
     t0 = time.monotonic()
     batch = stage.run(ctx, upstream, **entry.params)  # type: ignore[union-attr]
+    if abandoned is not None and abandoned.is_set():
+        return []
     elapsed = time.monotonic() - t0
     durations[entry.name] = elapsed
     backend = getattr(stage, "_backend_used", None)
@@ -669,6 +839,8 @@ def _run_sync_stage(
     if ctx is not None:
         warnings = getattr(ctx, "warnings", [])
         for i in range(start_warnings, len(warnings)):
+            if abandoned is not None and abandoned.is_set():
+                return batch
             text = warnings[i]
             if text in emitted_warnings:
                 continue
