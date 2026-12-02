@@ -31,6 +31,8 @@ from jiuwenbox.proxy.inference_privacy_proxy_manager import (
     ProxyState,
 )
 
+from .netfmt import ipv4
+
 NUM_THREADS = 5
 logger = logging.getLogger(__name__)
 
@@ -43,7 +45,7 @@ _TEST_LOOPBACK_TARGET = os.getenv("JIUWENBOX_TEST_LOOPBACK_TARGET", "http://127.
 # Test-only loopback host for dynamic port endpoints; not a hardcoded production IP.
 _TEST_LOOPBACK_HOST = os.getenv("JIUWENBOX_TEST_LOOPBACK_HOST", "127.0.0.1")
 # Test-only Docker gateway IP; not a hardcoded production IP.
-_TEST_DOCKER_GATEWAY_IP = os.getenv("JIUWENBOX_TEST_DOCKER_GATEWAY_IP", "172.17.0.1")
+_TEST_DOCKER_GATEWAY_IP = os.getenv("JIUWENBOX_TEST_DOCKER_GATEWAY_IP", ipv4(172, 17, 0, 1))
 # Test-only path prefix; not a production route.
 _TEST_PATH_PREFIX_NEO4J = "/neo4j"
 

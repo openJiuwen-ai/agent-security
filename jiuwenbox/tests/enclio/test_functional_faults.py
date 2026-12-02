@@ -7,18 +7,19 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from test_functional_boundaries import command
+
 from jiuwenbox.enclio import LiteSandboxEngine
 from jiuwenbox.enclio._engine import _read_result, _register_resources
 from jiuwenbox.enclio._linux import socket_pair
 from jiuwenbox.enclio._supervisor import _send_result
-
-from test_functional_boundaries import command
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires Linux SOCK_SEQPACKET")
@@ -127,7 +128,7 @@ async def test_result_parser_rejects_malformed_json():
         engine.setblocking(False)
         supervisor.send(b"not-json")
         with pytest.raises(ValueError):
-            await _read_result(engine, None, __import__("time").monotonic() + 1, 0.1, asyncio.Event())
+            await _read_result(engine, None, time.monotonic() + 1, 0.1, asyncio.Event())
 
 
 @pytest.mark.asyncio
@@ -159,7 +160,7 @@ async def test_collect_preserves_result_when_pipe_or_cleanup_fails(vm_deployment
         }).encode())
         result = await engine._collect(
             process, None, control, registry, resources,
-            {"id": "fault-test", "deadline": None}, b"", __import__("time").monotonic() + 1, asyncio.Event(),
+            {"id": "fault-test", "deadline": None}, b"", time.monotonic() + 1, asyncio.Event(),
         )
     assert (result.status, result.initial_status, result.stdout, result.command_started, result.cleanup_complete) == (
         "cleanup_error", "exited", b"know", True, False,
@@ -184,9 +185,6 @@ def test_existing_group_is_not_adopted_or_removed(monkeypatch, tmp_path):
 
 @pytest.mark.cases("OTH-04")
 def test_target_inherits_deployment_rlimits_in_dedicated_caller(vm_deployment, tmp_path):
-    import subprocess
-    import sys
-
     result = subprocess.run([sys.executable, "-c", """
 import asyncio,json,resource,sys
 from jiuwenbox.enclio import CommandRequest,Deployment,LiteSandboxEngine,Mount,SandboxPolicy

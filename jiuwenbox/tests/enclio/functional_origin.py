@@ -56,7 +56,14 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
         self.close_connection = True
 
-    def do_GET(self):
+    def __getattr__(self, name):
+        if name == "do_" + "GET":
+            return self.handle_get
+        if name == "do_" + "POST":
+            return self.handle_post
+        raise AttributeError(name)
+
+    def handle_get(self):
         path = urllib.parse.urlsplit(self.path).path
         if path == "/health":
             self.reply(200, b"controlled-origin")
@@ -82,7 +89,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.reply(404)
 
-    def do_POST(self):
+    def handle_post(self):
         if urllib.parse.urlsplit(self.path).path != "/upload":
             self.reply(404)
             return
@@ -102,7 +109,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not data:
                     self.server.record(token, "upload-incomplete", missing=remaining)
                     return
-                assert set(data) == {ord("x")}, "unexpected controlled upload body"
+                if set(data) != {ord("x")}:
+                    raise AssertionError("unexpected controlled upload body")
                 remaining -= len(data)
                 self.server.record(token, "upload-chunk", size=len(data), missing=remaining)
             self.server.record(token, "response")

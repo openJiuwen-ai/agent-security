@@ -3940,7 +3940,7 @@ class ProcessRuntime(RuntimeAdapter):
                 loop.run_in_executor(None, _ask_shutdown, socket_path),
                 timeout=DAEMON_SHUTDOWN_TIMEOUT_SECONDS,
             )
-        except (asyncio.TimeoutError, OSError) as exc:
+        except OSError as exc:
             logger.debug(
                 "Failed to send daemon shutdown for %s: %s",
                 sandbox_id,

@@ -15,6 +15,8 @@ import httpx
 import pytest
 import pytest_asyncio
 
+from .netfmt import ipv4
+
 LONG_RUNNING_COMMAND = ["python3", "-c", "import time; time.sleep(36000)"]
 SYSTEM_BIND_MOUNTS = [
     {"host_path": "/bin", "sandbox_path": "/bin", "mode": "ro"},
@@ -33,7 +35,7 @@ SYSTEM_BIND_MOUNTS = [
 TMP_DIRECTORY = {"path": "/tmp", "permissions": "1777"}
 logger = logging.getLogger(__name__)
 
-DOCKER_ACCESSIBLE_IP = os.getenv("JIUWENBOX_TEST_DOCKER_GATEWAY_IP", "172.17.0.1")
+DOCKER_ACCESSIBLE_IP = os.getenv("JIUWENBOX_TEST_DOCKER_GATEWAY_IP", ipv4(172, 17, 0, 1))
 # 127.0.0.1 is a test-only loopback address; not a hardcoded production IP.
 _LOOPBACK_IP = "127.0.0.1"
 
@@ -280,7 +282,7 @@ def docker_gateway_ip(
     Uses sandbox exec curl to test connectivity from sandbox environment.
     
     Returns dict:
-        - "gateway_ip": "127.0.0.1" or "172.17.0.1" (Docker gateway IP for target endpoints)
+        - "gateway_ip": loopback, or the Docker bridge gateway, for target endpoints
         - "llm_available": True/False
         
     Raises:
@@ -369,13 +371,14 @@ def docker_gateway_ip(
                         if result.get("exit_code") == 0 and result.get("stdout", "").strip() == "200":
                             detected = DOCKER_ACCESSIBLE_IP
                             logger.info(
-                                "[docker_gateway_ip] 172.17.0.1 reachable -> sandbox in Docker"
+                                "[docker_gateway_ip] %s reachable -> sandbox in Docker",
+                                DOCKER_ACCESSIBLE_IP,
                             )
                         else:
                             raise RuntimeError(
                                 f"Both IPs unreachable for target server at port {port}. "
                                 f"127.0.0.1: exit={exec_127.json().get('exit_code')}, "
-                                f"172.17.0.1: exit={result.get('exit_code')}"
+                                f"{DOCKER_ACCESSIBLE_IP}: exit={result.get('exit_code')}"
                             )
                     else:
                         raise RuntimeError(
@@ -475,7 +478,7 @@ def mock_server_host_for_docker(docker_gateway_ip):
     running in test process, use Docker gateway IP.
     
     For local tests: returns 127.0.0.1
-    For Docker tests: returns Docker gateway IP (172.17.0.1 or similar)
+    For Docker tests: returns the Docker bridge gateway
     
     Returns:
         str: Host IP for mock server target_endpoint URLs

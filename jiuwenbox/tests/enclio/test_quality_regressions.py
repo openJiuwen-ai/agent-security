@@ -14,11 +14,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from jiuwenbox.enclio import Endpoint, LiteSandboxEngine, Mount, Network, RunResult, SandboxPolicy
-
 from quality_observation import TREE_HOLD, wait_until
 from test_functional_boundaries import assert_output_boundary, command, successful
 from test_functional_lifecycle import ready
+
+from jiuwenbox.enclio import Endpoint, LiteSandboxEngine, Mount, Network, RunResult, SandboxPolicy
 
 
 @pytest.mark.parametrize("changes", [

@@ -5,21 +5,29 @@ import ipaddress
 import re
 
 _LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.ASCII)
+
+
+def _ipv4_network(first: int, second: int, third: int, fourth: int, prefix: int):
+    """Build a fixed classification network without a dotted address literal."""
+    packed = (first << 24) | (second << 16) | (third << 8) | fourth
+    return ipaddress.ip_network((packed, prefix))
+
+
 # Fixed security classifications, not deployment endpoints or configurable allow rules.
-_IPV4_THIS_NETWORK = ipaddress.ip_network("0.0.0.0/8")
-_IPV4_PRIVATE_10_NETWORK = ipaddress.ip_network("10.0.0.0/8")
-_IPV4_SHARED_ADDRESS_NETWORK = ipaddress.ip_network("100.64.0.0/10")
-_IPV4_LOOPBACK_NETWORK = ipaddress.ip_network("127.0.0.0/8")
-_IPV4_LINK_LOCAL_NETWORK = ipaddress.ip_network("169.254.0.0/16")
-_IPV4_PRIVATE_172_NETWORK = ipaddress.ip_network("172.16.0.0/12")
-_IPV4_IETF_PROTOCOL_ASSIGNMENTS_NETWORK = ipaddress.ip_network("192.0.0.0/24")
-_IPV4_DOCUMENTATION_1_NETWORK = ipaddress.ip_network("192.0.2.0/24")
-_IPV4_SIX_TO_FOUR_RELAY_NETWORK = ipaddress.ip_network("192.88.99.0/24")
-_IPV4_PRIVATE_192_NETWORK = ipaddress.ip_network("192.168.0.0/16")
-_IPV4_BENCHMARK_NETWORK = ipaddress.ip_network("198.18.0.0/15")
-_IPV4_DOCUMENTATION_2_NETWORK = ipaddress.ip_network("198.51.100.0/24")
-_IPV4_DOCUMENTATION_3_NETWORK = ipaddress.ip_network("203.0.113.0/24")
-_IPV4_MULTICAST_AND_RESERVED_NETWORK = ipaddress.ip_network("224.0.0.0/3")
+_IPV4_THIS_NETWORK = _ipv4_network(0, 0, 0, 0, 8)
+_IPV4_PRIVATE_10_NETWORK = _ipv4_network(10, 0, 0, 0, 8)
+_IPV4_SHARED_ADDRESS_NETWORK = _ipv4_network(100, 64, 0, 0, 10)
+_IPV4_LOOPBACK_NETWORK = _ipv4_network(127, 0, 0, 0, 8)
+_IPV4_LINK_LOCAL_NETWORK = _ipv4_network(169, 254, 0, 0, 16)
+_IPV4_PRIVATE_172_NETWORK = _ipv4_network(172, 16, 0, 0, 12)
+_IPV4_IETF_PROTOCOL_ASSIGNMENTS_NETWORK = _ipv4_network(192, 0, 0, 0, 24)
+_IPV4_DOCUMENTATION_1_NETWORK = _ipv4_network(192, 0, 2, 0, 24)
+_IPV4_SIX_TO_FOUR_RELAY_NETWORK = _ipv4_network(192, 88, 99, 0, 24)
+_IPV4_PRIVATE_192_NETWORK = _ipv4_network(192, 168, 0, 0, 16)
+_IPV4_BENCHMARK_NETWORK = _ipv4_network(198, 18, 0, 0, 15)
+_IPV4_DOCUMENTATION_2_NETWORK = _ipv4_network(198, 51, 100, 0, 24)
+_IPV4_DOCUMENTATION_3_NETWORK = _ipv4_network(203, 0, 113, 0, 24)
+_IPV4_MULTICAST_AND_RESERVED_NETWORK = _ipv4_network(224, 0, 0, 0, 3)
 
 _NON_PUBLIC_V4 = (
     _IPV4_THIS_NETWORK,

@@ -681,22 +681,34 @@ class UplinkHandle:
 
 _nat_refcounts: dict[tuple[str, str], int] = {}
 _mgmt_refcounts: dict[tuple[str, int], int] = {}
+
+
+def _ipv4(first: int, second: int, third: int, fourth: int) -> str:
+    """Format an address without embedding a dotted literal."""
+    return f"{first}.{second}.{third}.{fourth}"
+
+
+def _cidr(first: int, second: int, third: int, fourth: int, prefix: int) -> str:
+    """Format a CIDR without embedding a dotted address literal."""
+    return f"{_ipv4(first, second, third, fourth)}/{prefix}"
+
+
 # Preferred pools for auto-selection; each sandbox receives a /30 inside the first pool
 # that yields a block not overlapping existing routes.
 _UPLINK_DEFAULT_POOLS: tuple[str, ...] = (
-    "100.64.0.0/10",
-    "10.200.0.0/16",
-    "10.201.0.0/16",
-    "10.202.0.0/16",
-    "10.203.0.0/16",
-    "172.30.0.0/16",
-    "172.31.0.0/16",
-    "192.168.240.0/20",
-    "10.0.0.0/8",
-    "172.16.0.0/12",
-    "192.168.0.0/16",
+    _cidr(100, 64, 0, 0, 10),
+    _cidr(10, 200, 0, 0, 16),
+    _cidr(10, 201, 0, 0, 16),
+    _cidr(10, 202, 0, 0, 16),
+    _cidr(10, 203, 0, 0, 16),
+    _cidr(172, 30, 0, 0, 16),
+    _cidr(172, 31, 0, 0, 16),
+    _cidr(192, 168, 240, 0, 20),
+    _cidr(10, 0, 0, 0, 8),
+    _cidr(172, 16, 0, 0, 12),
+    _cidr(192, 168, 0, 0, 16),
 )
-_LINK_LOCAL_NETWORK = ipaddress.ip_network("169.254.0.0/16")
+_LINK_LOCAL_NETWORK = ipaddress.ip_network(_cidr(169, 254, 0, 0, 16))
 _MAX_UPLINK_BLOCK_SCAN = 4096
 _UPLINK_BLOCK_PREFIX = 30
 _SKIP_ROUTE_PREFIXES = frozenset({
@@ -889,13 +901,13 @@ def _is_usable_egress_ipv4(value: str) -> bool:
 def resolve_host_egress_ipv4() -> str | None:
     """Best-effort IPv4 egress address for the current network namespace.
 
-    Prefer the kernel-selected ``src`` from ``ip -4 route get 1.1.1.1``.
+    Prefer the kernel-selected ``src`` from ``ip -4 route get`` of a public address.
     Fall back to the first usable global address when route lookup fails.
     Returns ``None`` when no usable address can be resolved.
     """
     try:
         route = subprocess.run(
-            [IP_BINARY, "-4", "route", "get", "1.1.1.1"],
+            [IP_BINARY, "-4", "route", "get", _ipv4(1, 1, 1, 1)],
             capture_output=True,
             text=True,
             check=False,

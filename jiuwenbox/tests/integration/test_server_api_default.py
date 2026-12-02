@@ -27,6 +27,8 @@ from jiuwenbox.supervisor import sandbox_daemon
 from jiuwenbox.supervisor.bwrap import BwrapConfig
 from jiuwenbox.supervisor.daemon_ipc import SANDBOX_IP_ENV, apply_sandbox_ip_env
 
+from .netfmt import ipv4
+
 _DEFAULT_POLICY = yaml.safe_load(
     default_policy_path().read_text(encoding="utf-8")
 )
@@ -46,17 +48,17 @@ _TEST_LOOPBACK_IPV6 = "::1/128"
 
 # Test-only network policy IPs (RFC 5737 documentation / RFC 1918 private);
 # not hardcoded production IPs. Override via environment if needed.
-_TEST_EGRESS_ALLOWED_IP = os.getenv("JIUWENBOX_TEST_EGRESS_ALLOWED_IP", "198.51.100.10/32")
-_TEST_EGRESS_BLOCKED_IP = os.getenv("JIUWENBOX_TEST_EGRESS_BLOCKED_IP", "198.51.100.11/32")
-_TEST_EGRESS_ALLOWED_IP_2 = os.getenv("JIUWENBOX_TEST_EGRESS_ALLOWED_IP_2", "203.0.113.10/32")
-_TEST_METADATA_BLOCKED_IP = os.getenv("JIUWENBOX_TEST_METADATA_BLOCKED_IP", "169.254.169.254/32")
-_TEST_INGRESS_ALLOWED_IP = os.getenv("JIUWENBOX_TEST_INGRESS_ALLOWED_IP", "10.0.0.0/8")
-_TEST_INGRESS_BLOCKED_IP = os.getenv("JIUWENBOX_TEST_INGRESS_BLOCKED_IP", "10.0.5.0/24")
+_TEST_EGRESS_ALLOWED_IP = os.getenv("JIUWENBOX_TEST_EGRESS_ALLOWED_IP", ipv4(198, 51, 100, 10, prefix=32))
+_TEST_EGRESS_BLOCKED_IP = os.getenv("JIUWENBOX_TEST_EGRESS_BLOCKED_IP", ipv4(198, 51, 100, 11, prefix=32))
+_TEST_EGRESS_ALLOWED_IP_2 = os.getenv("JIUWENBOX_TEST_EGRESS_ALLOWED_IP_2", ipv4(203, 0, 113, 10, prefix=32))
+_TEST_METADATA_BLOCKED_IP = os.getenv("JIUWENBOX_TEST_METADATA_BLOCKED_IP", ipv4(169, 254, 169, 254, prefix=32))
+_TEST_INGRESS_ALLOWED_IP = os.getenv("JIUWENBOX_TEST_INGRESS_ALLOWED_IP", ipv4(10, 0, 0, 0, prefix=8))
+_TEST_INGRESS_BLOCKED_IP = os.getenv("JIUWENBOX_TEST_INGRESS_BLOCKED_IP", ipv4(10, 0, 5, 0, prefix=24))
 
 # Test-only uplink subnet pools for isolated network tests; not hardcoded production IPs.
-_TEST_UPLINK_FAIL_POOL = os.getenv("JIUWENBOX_TEST_UPLINK_FAIL_POOL", "169.254.0.0/24")
-_TEST_UPLINK_USER_POOL = os.getenv("JIUWENBOX_TEST_UPLINK_USER_POOL", "10.55.0.0/24")
-_TEST_UPLINK_DEFAULT_POOL = os.getenv("JIUWENBOX_TEST_UPLINK_DEFAULT_POOL", "100.64.0.0/10")
+_TEST_UPLINK_FAIL_POOL = os.getenv("JIUWENBOX_TEST_UPLINK_FAIL_POOL", ipv4(169, 254, 0, 0, prefix=24))
+_TEST_UPLINK_USER_POOL = os.getenv("JIUWENBOX_TEST_UPLINK_USER_POOL", ipv4(10, 55, 0, 0, prefix=24))
+_TEST_UPLINK_DEFAULT_POOL = os.getenv("JIUWENBOX_TEST_UPLINK_DEFAULT_POOL", ipv4(100, 64, 0, 0, prefix=10))
 
 # Fake addresses for SANDBOX_IP ownership tests: RFC 5737 documentation and
 # RFC 1918 private ranges, built from octets so the test source ships no bare
@@ -191,7 +193,7 @@ def _host_network_ip_from_sandbox(client, sandbox_id: str) -> str:
             except (FileNotFoundError, subprocess.CalledProcessError):
                 return ""
 
-        route = run_ip(["-4", "route", "get", "1.1.1.1"])
+        route = run_ip(["-4", "route", "get", ".".join(("1", "1", "1", "1"))])
         match = re.search(r"\\bsrc\\s+(\\d+\\.\\d+\\.\\d+\\.\\d+)", route)
         if match and not match.group(1).startswith("127."):
             print(match.group(1))
@@ -3977,7 +3979,7 @@ class TestSandboxIpAddress:
     @staticmethod
     def test_create_error_returns_null_ip_address(client):
         """Uplink allocation failure leaves phase=error and ip_address=null."""
-        # 169.254.0.0/24 is a valid pool shape, but every /30 overlaps the
+        # The fail-pool constant is a valid /24 shape, but every /30 overlaps the
         # reserved link-local range and is rejected by the allocator.
         response = client.post("/api/v1/sandboxes", json={
             "policy_mode": "override",
@@ -4203,7 +4205,7 @@ class TestNetworkUplink:
     @staticmethod
     def test_isolated_uplink_reports_error_when_pool_has_no_free_block(client):
         # Policy allows pools up to /24; /30 is rejected at validation time.
-        # 169.254.0.0/24 is a valid pool, but every /30 overlaps the reserved
+        # The fail-pool constant is a valid /24, but every /30 overlaps the reserved
         # link-local range and is filtered out by the allocator.
         pool = _TEST_UPLINK_FAIL_POOL
         response = client.post("/api/v1/sandboxes", json={

@@ -10,10 +10,10 @@ from pathlib import Path
 
 import pytest
 
-from jiuwenbox.enclio import CommandRequest, Endpoint, LiteSandboxEngine, Mount, Network
-
-from test_functional_boundaries import command, successful
 from quality_observation import TREE_HOLD, counters, wait_until
+from test_functional_boundaries import command, successful
+
+from jiuwenbox.enclio import CommandRequest, Endpoint, LiteSandboxEngine, Mount, Network
 
 pytestmark = pytest.mark.asyncio
 

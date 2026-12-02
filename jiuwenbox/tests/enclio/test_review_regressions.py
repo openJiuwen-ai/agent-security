@@ -1,6 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Behavior regressions for trusted mounts, launch cancellation and proxy idle time."""
 
+import os
 import selectors
 import socket
 import sys
@@ -65,7 +66,9 @@ def test_bulk_normal_target_still_builds(engine, tmp_path):
     config = {**engine._deployment, "runtime": [asdict(row) for row in engine._deployment["runtime"]]}
     mounts = build_mounts(config, asdict(plan))
     assert (str(tmp_path / "file"), "/bulk/file") in mounts.rw_binds
-    assert (config["package_root"] + "/jiuwenbox", "/jiuwenbox") in mounts.ro_binds
+    package_root = config.get("package_root")
+    assert package_root is not None
+    assert (os.path.join(package_root, "jiuwenbox"), "/jiuwenbox") in mounts.ro_binds
 
 
 @pytest.fixture

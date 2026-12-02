@@ -59,7 +59,10 @@ def resource_policy(vm_policy):
 @pytest.fixture
 def external_observer(vm_deployment, tmp_path, request):
     if os.geteuid() != 0:
-        pytest.skip("BLOCKED: independent /proc inspection of non-dumpable namespaces requires the scoped root observer phase")
+        pytest.skip(
+            "BLOCKED: independent /proc inspection of non-dumpable "
+            "namespaces requires the scoped root observer phase"
+        )
     from quality_observation import Observation
 
     observations = []

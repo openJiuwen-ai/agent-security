@@ -13,6 +13,7 @@ from typing import Any
 
 from jiuwenbox.supervisor.daemon_ipc import MAX_FILE_BYTES, PROTOCOL_VERSION
 
+
 def _os_error_response(exc: OSError, fallback: str = "io_error") -> dict[str, Any]:
     """Build a JSON-friendly description of an ``OSError`` from a file op."""
     return {

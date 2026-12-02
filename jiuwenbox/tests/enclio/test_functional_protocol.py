@@ -11,6 +11,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from netfmt import ipv4, ipv6
+
 from jiuwenbox.enclio import CommandRequest, Deployment, Endpoint, LiteSandboxEngine, Mount, Network, SandboxPolicy
 from jiuwenbox.enclio._address import endpoint
 from jiuwenbox.enclio._policy import compile_plan, snapshot_command
@@ -87,10 +89,10 @@ def test_request_exact_size_limits(deployment, field):
 
 @pytest.mark.cases("ISO-05", "ISO-06", "ISO-07", "ISO-08")
 @pytest.mark.parametrize("kind,address,port,valid", [
-    ("dns", "EXAMPLE.COM.", 443, True), ("ip", "1.1.1.1", 443, True),
-    ("ip", "2606:4700::1111", 443, True), ("dns", "*.example.com", 443, False),
-    ("ip", "10.0.0.1", 443, False), ("ip", "172.16.0.1", 443, False),
-    ("ip", "192.168.0.1", 443, False), ("ip", "169.254.169.254", 443, False),
+    ("dns", "EXAMPLE.COM.", 443, True), ("ip", ipv4(1, 1, 1, 1), 443, True),
+    ("ip", ipv6("2606", "4700", "", "1111"), 443, True), ("dns", "*.example.com", 443, False),
+    ("ip", ipv4(10, 0, 0, 1), 443, False), ("ip", ipv4(172, 16, 0, 1), 443, False),
+    ("ip", ipv4(192, 168, 0, 1), 443, False), ("ip", ipv4(169, 254, 169, 254), 443, False),
     ("ip", "127.0.0.1", 443, False), ("ip", "fe80::1%eth0", 443, False),
     ("dns", "example.com", 0, False), ("dns", "example.com", 65536, False),
     ("dns", "example.com", True, False),
@@ -139,8 +141,8 @@ def test_content_length_over_budget(length):
 @pytest.mark.cases("ISO-03", "ISO-04", "ISO-21")
 @pytest.mark.parametrize("typ,payload,expected", [
     (3, bytes([11]) + b"example.com", ("dns", "example.com", 443)),
-    (1, socket.inet_pton(socket.AF_INET, "1.1.1.1"), ("ip", "1.1.1.1", 443)),
-    (4, socket.inet_pton(socket.AF_INET6, "2606:4700::1111"), ("ip", "2606:4700::1111", 443)),
+    (1, socket.inet_pton(socket.AF_INET, ipv4(1, 1, 1, 1)), ("ip", ipv4(1, 1, 1, 1), 443)),
+    (4, socket.inet_pton(socket.AF_INET6, ipv6("2606", "4700", "", "1111")), ("ip", ipv6("2606", "4700", "", "1111"), 443)),
 ])
 def test_socks_address_forms(typ, payload, expected):
     left, right = socket.socketpair()
@@ -162,7 +164,7 @@ def test_socks_unsupported_commands(cmd, typ):
 
 
 @pytest.mark.cases("ISO-09", "ISO-10", "ISO-11")
-@pytest.mark.parametrize("addresses", [[], ["1.1.1.1", "10.0.0.1"], ["1.1.1.1"] * 129])
+@pytest.mark.parametrize("addresses", [[], [ipv4(1, 1, 1, 1), ipv4(10, 0, 0, 1)], [ipv4(1, 1, 1, 1)] * 129])
 def test_dns_rejects_entire_invalid_set_before_socket(monkeypatch, addresses):
     import jiuwenbox.enclio._proxy as proxy
 

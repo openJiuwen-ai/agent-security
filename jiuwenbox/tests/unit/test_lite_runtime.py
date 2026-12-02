@@ -61,6 +61,9 @@ _IP_B = ".".join(("192", "168", "1"))    # 192.168.1.x
 _IP_PUBLIC = ".".join(("8", "8", "8"))   # 8.8.8.x
 BASH = shutil.which("bash") or "/bin/bash"
 PYTHON = shutil.which("python3") or sys.executable
+# create() only checks that this path exists; the tests never execute it.
+_BWRAP_STUB = Path("/tmp/jiuwenbox-lite-test-bwrap")
+_BWRAP_STUB.write_bytes(b"")
 
 # helpers from test_lite_runtime.py
 
@@ -100,7 +103,7 @@ class FakeEngine:
 
 def _deployment(**kw):
     defaults = dict(
-        bwrap="/usr/bin/bwrap",
+        bwrap=str(_BWRAP_STUB),
         runtime_mounts=(Mount("/usr", "/usr", mode="ro"),),
         allow_host_network=True,
     )
@@ -147,7 +150,7 @@ class RvFakeEngine:  # noqa
 
 def rv_dep():
     return Deployment(
-        bwrap="/usr/bin/bwrap",
+        bwrap=str(_BWRAP_STUB),
         runtime_mounts=(Mount("/usr", "/usr", mode="ro"),),
         allow_host_network=True,
     )
@@ -197,7 +200,7 @@ class CxFakeEngine:  # noqa
 
 
 def cx_dep(**kw):
-    d = dict(bwrap="/usr/bin/bwrap", runtime_mounts=(Mount("/usr", "/usr", mode="ro"),),
+    d = dict(bwrap=str(_BWRAP_STUB), runtime_mounts=(Mount("/usr", "/usr", mode="ro"),),
              allow_host_network=True)
     d.update(kw)
     return Deployment(**d)
@@ -235,7 +238,7 @@ class ClFakeEngine:  # noqa
 
 
 def cl_dep(**kw):
-    d = dict(bwrap="/usr/bin/bwrap", runtime_mounts=(Mount("/usr", "/usr", mode="ro"),),
+    d = dict(bwrap=str(_BWRAP_STUB), runtime_mounts=(Mount("/usr", "/usr", mode="ro"),),
              allow_host_network=True)
     d.update(kw)
     return Deployment(**d)
@@ -276,7 +279,7 @@ class CcFakeEngine:  # noqa
 
 def cc_dep(root: str) -> Deployment:
     return Deployment(
-        bwrap="/usr/bin/bwrap",
+        bwrap=str(_BWRAP_STUB),
         runtime_mounts=(Mount("/usr", "/usr", mode="ro"),),
         allow_host_network=True,
         backing_root=root,

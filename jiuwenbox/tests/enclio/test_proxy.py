@@ -7,13 +7,27 @@ import sys
 
 import pytest
 
+from netfmt import ipv4, ipv6
+
 from jiuwenbox.enclio._address import endpoint, public_ip
 from jiuwenbox.enclio._linux import receive_fd, send_fd, socket_pair
 from jiuwenbox.enclio._proxy import _connect, _parse_http
 
 
-@pytest.mark.parametrize("address", ["127.0.0.1", "169.254.169.254", "192.0.0.9", "100.64.1.2",
-    "224.0.0.1", "::ffff:8.8.8.8", "64:ff9b::0808:0808", "2002:0808:0808::", "fe80::1%eth0"])
+@pytest.mark.parametrize(
+    "address",
+    [
+        "127.0.0.1",
+        ipv4(169, 254, 169, 254),
+        ipv4(192, 0, 0, 9),
+        ipv4(100, 64, 1, 2),
+        ipv4(224, 0, 0, 1),
+        ipv6("", "", "ffff", ipv4(8, 8, 8, 8)),
+        ipv6("64", "ff9b", "", "0808", "0808"),
+        ipv6("2002", "0808", "0808", "", ""),
+        "fe80::1%eth0",
+    ],
+)
 def test_nonpublic_addresses(address):
     with pytest.raises(ValueError):
         public_ip(address)
@@ -21,8 +35,8 @@ def test_nonpublic_addresses(address):
 
 def test_exact_dns_ip_and_port():
     assert endpoint("dns", "Example.Com.", 443) == ("dns", "example.com", 443)
-    assert endpoint("ip", "2606:4700:0:0::1111", 443) == ("ip", "2606:4700::1111", 443)
-    for bad in ("1.1.1.1", "0177.0.0.1", "0x7f000001", "*.example.com", "x", "a..b"):
+    assert endpoint("ip", ipv6("2606", "4700", "0", "0", "", "1111"), 443) == ("ip", ipv6("2606", "4700", "", "1111"), 443)
+    for bad in (ipv4(1, 1, 1, 1), "0177.0.0.1", "0x7f000001", "*.example.com", "x", "a..b"):
         with pytest.raises(ValueError):
             endpoint("dns", bad, 443)
 
@@ -51,7 +65,7 @@ def test_rejects_mixed_dns_before_opening_socket(monkeypatch):
     import jiuwenbox.enclio._proxy as proxy
 
     def addresses(*_):
-        return [(socket.AF_INET, 1, 6, "", (ip, 443)) for ip in ("1.1.1.1", "169.254.169.254")]
+        return [(socket.AF_INET, 1, 6, "", (ip, 443)) for ip in (ipv4(1, 1, 1, 1), ipv4(169, 254, 169, 254))]
 
     def no_socket(*_):
         pytest.fail("a mixed answer set must never cause a connection")
@@ -62,7 +76,7 @@ def test_rejects_mixed_dns_before_opening_socket(monkeypatch):
     with pytest.raises(ValueError):
         _connect(allowed, frozenset({allowed}), proxy.time.monotonic() + 2)
     with pytest.raises(PermissionError):
-        _connect(("ip", "1.1.1.1", 443), frozenset({allowed}), proxy.time.monotonic() + 2)
+        _connect(("ip", ipv4(1, 1, 1, 1), 443), frozenset({allowed}), proxy.time.monotonic() + 2)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux SCM_RIGHTS flags")
@@ -149,7 +163,10 @@ def test_upload_early_response_and_tunnel_half_close(monkeypatch, tunnel):
                 client.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\npayload")
                 client.shutdown(socket.SHUT_WR)
                 body = bytearray()
-                while part := fixture.recv(1024):
+                while True:
+                    part = fixture.recv(1024)
+                    if not part:
+                        break
                     body.extend(part)
                 assert body == b"payload"
                 fixture.sendall(b"response")

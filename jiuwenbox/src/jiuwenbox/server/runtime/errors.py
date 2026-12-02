@@ -55,6 +55,7 @@ class InvalidSandboxIdError(Exception):
 class InvalidJobIdError(Exception):
     """Raised when a user-supplied job_id fails format validation."""
 
+
 class ErrorCode(str, enum.Enum):
     """Stable, machine-readable error codes.
 

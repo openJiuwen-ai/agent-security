@@ -1,5 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Verify the ProcessRuntime contracts through the Lite engine entry point."""
+# pylint: disable=protected-access
+
 
 import asyncio
 import base64
@@ -212,7 +214,10 @@ def test_native_runtime_backing_wrappers_preserve_identity_and_file_content(tmp_
     assert "JIUWENBOX_API_TOKEN" not in _sandbox_process_env()
 
 
-@pytest.mark.skipif(sys.platform != "linux" or os.geteuid() != 0, reason="requires Linux root to exercise real backing ownership compensation")
+@pytest.mark.skipif(
+    sys.platform != "linux" or os.geteuid() != 0,
+    reason="requires Linux root to exercise real backing ownership compensation",
+)
 def test_native_runtime_root_userns_file_permission_fallback(tmp_path, monkeypatch):
     from jiuwenbox.server.runtime.process import ProcessRuntime
 

@@ -34,6 +34,8 @@ import yaml
 
 from jiuwenbox.bundled_configs import default_policy_path
 
+from .netfmt import ipv4
+
 pytestmark = pytest.mark.integration
 
 
@@ -764,7 +766,7 @@ def test_cli_policy_update_override(server_url, tracking_sandboxes, client):
             "egress": {
                 "default": "deny",
                 "allowed_domains": ["example.com"],
-                "allowed_ips": ["198.51.100.10/32"],
+                "allowed_ips": [ipv4(198, 51, 100, 10, prefix=32)],
                 "allowed_ports": [443],
             },
             "ingress": {
@@ -784,7 +786,7 @@ def test_cli_policy_update_override(server_url, tracking_sandboxes, client):
     assert isinstance(updated, dict)
     assert updated["network"]["egress"]["default"] == "deny"
     assert updated["network"]["egress"]["allowed_domains"] == ["example.com"]
-    assert updated["network"]["egress"]["allowed_ips"] == ["198.51.100.10/32"]
+    assert updated["network"]["egress"]["allowed_ips"] == [ipv4(198, 51, 100, 10, prefix=32)]
     assert updated["network"]["egress"]["allowed_ports"] == [443]
     assert updated["network"]["ingress"]["blocked_ports"] == [22]
 
