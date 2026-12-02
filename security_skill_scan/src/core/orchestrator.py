@@ -182,6 +182,7 @@ async def scan_skill(
     scan_id: str | None = None,
     declaration_doc: str | None = None,
     flow_path: str | Path | None = None,
+    stage_registry: object | None = None,
     stage_timeout_seconds: float | None = DEFAULT_STAGE_TIMEOUT_SECONDS,
 ) -> ScanResult:
     """Scan a *skill* directory and return a ``ScanResult``.
@@ -220,6 +221,7 @@ async def scan_skill(
         flow_path=Path(flow_path) if flow_path is not None else DEFAULT_FLOW_PATH,
         summary_config=SKILL_SUMMARY_CONFIG,
         user_flow=user_flow,
+        stage_registry=stage_registry,
         subscribers=subscribers,
         scan_id=scan_id,
         stage_timeout_seconds=stage_timeout_seconds,
@@ -234,6 +236,7 @@ async def scan_package(
     scan_id: str | None = None,
     declaration_doc: str | None = None,
     flow_path: str | Path | None = None,
+    stage_registry: object | None = None,
     stage_timeout_seconds: float | None = DEFAULT_STAGE_TIMEOUT_SECONDS,
 ) -> ScanResult:
     """Scan a *package* directory and return a ``ScanResult``.
@@ -280,6 +283,7 @@ async def scan_package(
         flow_path=Path(flow_path) if flow_path is not None else PACKAGE_FLOW_PATH,
         summary_config=PACKAGE_SUMMARY_CONFIG,
         user_flow=user_flow,
+        stage_registry=stage_registry,
         subscribers=subscribers,
         scan_id=scan_id,
         stage_timeout_seconds=stage_timeout_seconds,
@@ -296,6 +300,7 @@ async def _scan(
     user_flow: str | Path | None = None,
     subscribers: list[Any] | None = None,
     scan_id: str | None = None,
+    stage_registry: object | None = None,
     stage_timeout_seconds: float | None = DEFAULT_STAGE_TIMEOUT_SECONDS,
 ) -> ScanResult:
     """Run the DAG over *target_dir* and return a ``ScanResult``.
@@ -345,7 +350,7 @@ async def _scan(
         raise NotADirectoryError(f"Target directory not found: {target_dir}")
 
     # Build registry and load flow
-    registry = _create_default_registry()
+    registry = stage_registry if stage_registry is not None else _create_default_registry()
     flow_loader = FlowLoader(flow_path, registry)
     user_flow_path = Path(user_flow) if user_flow else None
     flow = flow_loader.load(user_flow_path)
@@ -547,6 +552,7 @@ async def _run_level(
     # instead of the budget (which also includes executor queueing time).
     task_starts: list[float] = []
     sync_entries: list[tuple[int, FlowStageEntry, object, threading.Event]] = []
+    sync_futures: list[asyncio.Future[list[Finding]]] = []
 
     for entry in level:
         stage = registry.get(entry.name)
@@ -577,7 +583,7 @@ async def _run_level(
     # Add sync stages as thread tasks (using to_thread to propagate ContextVars)
     if sync_entries:
         for level_idx_e, entry, stage, abandoned in sync_entries:
-            task = asyncio.ensure_future(
+            inner = asyncio.ensure_future(
                 asyncio.to_thread(
                     _run_sync_stage,
                     level_idx_e,
@@ -591,19 +597,32 @@ async def _run_level(
                     abandoned,
                 )
             )
-            async_tasks.append(task)
+            sync_futures.append(inner)  # type: ignore[arg-type]
+            # Shield the thread future: cancelling the wrapper below must not
+            # hide the fact that the thread is still running.
+            task = asyncio.ensure_future(asyncio.shield(inner))
+            async_tasks.append(task)  # type: ignore[arg-type]
             task_entries.append(entry)
             task_flags.append(abandoned)
             task_starts.append(time.monotonic())
 
     # Gather all tasks; failures and timeouts are captured as exceptions.
-    results = await asyncio.gather(
-        *(
-            _with_stage_budget(task, stage_timeout, entry, flag)
-            for task, entry, flag in zip(async_tasks, task_entries, task_flags)
-        ),
-        return_exceptions=True,
-    )
+    try:
+        results = await asyncio.gather(
+            *(
+                _with_stage_budget(task, stage_timeout, entry, flag)
+                for task, entry, flag in zip(async_tasks, task_entries, task_flags)
+            ),
+            return_exceptions=True,
+        )
+    except asyncio.CancelledError:
+        # Sync stages run in threads that cannot be cancelled.  Keep the scan
+        # task (and, above it, the scan concurrency slot) alive until those
+        # workers actually finish, so a cancelled scan cannot overlap with a
+        # replacement scan and exceed the configured concurrency.
+        if sync_futures:
+            await asyncio.gather(*sync_futures, return_exceptions=True)
+        raise
 
     # Write back outputs (even failures → empty list)
     outputs = _stage_outputs.get()
