@@ -8,8 +8,9 @@ emitted as a **direct** finding:
 
 * ``verdict`` is ``None``  → no validator can suppress it (the whole point is
   that the analysis did not finish);
-* it carries a **score floor** so a partially-completed scan can never look
-  better than ``medium``;
+* it carries a **score floor** (``0.30``) so a partially-completed scan can
+  never look *clean*; under the bundled thresholds that lands in ``low``, not
+  ``medium`` — a stricter floor is a scoring-policy choice, not a bug fix;
 * it uses a dedicated pseudo-stage (:data:`COVERAGE_GAP_STAGE`) so its
   provenance stays honest — it is not the output of a content scanner and
   must not be attributed to one.  ``configs/summary.yaml`` maps the
@@ -40,10 +41,10 @@ COVERAGE_GAP_STAGE = "coverage_gap"
 MIN_COVERAGE_GAP_RISK = 0.30
 """Risk floor for coverage-gap findings.
 
-Note: the default summary config's ``medium`` threshold is ``0.35``
-(``summary.yaml``), so a coverage gap on its own scores ``low``.  Raising
-this floor to 0.35 would make every gap at least ``medium``; that is a
-scoring-policy change, not applied here.
+The bundled ``medium`` threshold is ``0.35`` (``summary.yaml``), so a gap on
+its own scores ``low`` even though its severity is raised to ``medium``.
+Raising this floor to ``0.35`` would put every gap in the ``medium`` bucket;
+that changes how results are ranked, so it is left as an operator decision.
 """
 
 DEFAULT_COVERAGE_GAP_SEVERITY: Severity = "medium"

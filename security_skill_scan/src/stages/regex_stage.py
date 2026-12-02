@@ -84,6 +84,7 @@ class RegexStage:
         self._compiled_patterns: dict[int, re.Pattern[str]] = {}
         self._invalid_rule_warnings: list[str] = []
         self._rules_path = rules_path
+        self._evidence = _EvidencePolicy()
         self._load_rules()
 
     def _load_rules(self) -> None:
@@ -132,6 +133,7 @@ class RegexStage:
                     )
                     continue
             self._rules.append(rule)
+        self._evidence = _EvidencePolicy.from_settings(rules_dict.get("settings", {}))
 
     def run(
         self,
@@ -229,12 +231,58 @@ class RegexStage:
                         confidence=rule_conf,
                         file_path=chunk.file_path,
                         line_number=original_line,
-                        evidence=match.group(0),
+                        evidence=self._evidence.apply(match),
                         stage=self._stage_name,
                         risk_point=rule.get("message", ""),
                     )
                 )
         return findings
+
+
+_DEFAULT_EVIDENCE_MAX_CHARS = 500
+"""Fallback when ``settings.evidence`` is absent from the rules YAML."""
+
+
+class _EvidencePolicy:
+    """How much of a match becomes ``Finding.evidence``.
+
+    The policy is deployment configuration (``settings.evidence`` in
+    ``configs/stages/regex.yaml``), not a code constant: operators retune
+    report noise without editing the stage.
+    """
+
+    __slots__ = ("collapse_multiline", "max_chars")
+
+    def __init__(self, collapse_multiline: bool = True, max_chars: int = _DEFAULT_EVIDENCE_MAX_CHARS) -> None:
+        self.collapse_multiline = collapse_multiline
+        self.max_chars = max_chars
+
+    @classmethod
+    def from_settings(cls, settings: dict) -> "_EvidencePolicy":
+        raw = settings.get("evidence") if isinstance(settings, dict) else None
+        if not isinstance(raw, dict):
+            return cls()
+        collapse = raw.get("collapse_multiline", True)
+        limit = raw.get("max_chars", _DEFAULT_EVIDENCE_MAX_CHARS)
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
+            limit = _DEFAULT_EVIDENCE_MAX_CHARS
+        return cls(collapse_multiline=bool(collapse), max_chars=limit)
+
+    def apply(self, match: "re.Match[str]") -> str:
+        """Return the evidence text for ``match`` under this policy.
+
+        A single-line match is returned verbatim: it is short by construction
+        and byte-exactness helps whoever triages the finding.  Only a
+        multi-line match is rewritten, because a greedy pattern can swallow an
+        entire file.
+        """
+        text = match.group(0)
+        if "\n" not in text or not self.collapse_multiline:
+            return text
+        collapsed = " ".join(text.split())
+        if len(collapsed) <= self.max_chars:
+            return collapsed
+        return collapsed[: self.max_chars - 1] + "…"
 
 
 # ─── Split stages (default flow) ────────────────────────────────────────────
