@@ -48,20 +48,10 @@ from security_skill_scan.readers._extensions import CODE_EXTENSIONS, TEXT_EXTENS
 
 log = get_logger(__name__)
 
-#: ``evidence`` is documented as <=500 characters (see ``core/types.py``).
-_MAX_EVIDENCE_CHARS = 500
-
 #: Binary artifacts the package format itself defines.  Every package that
 #: ships an icon ships an ``icon.png``, so reporting it on each scan says
 #: nothing and trains the reader to ignore this check.
 _KNOWN_PACKAGE_ARTIFACTS: frozenset[str] = frozenset({"icon.png"})
-
-
-def _truncate(text: str) -> str:
-    """Clamp *text* to the documented ``evidence`` length budget."""
-    if len(text) <= _MAX_EVIDENCE_CHARS:
-        return text
-    return text[: _MAX_EVIDENCE_CHARS - 3] + "..."
 
 
 def _is_scanned_extension(extension: str) -> bool:
@@ -121,7 +111,7 @@ class FileIntegrityStage(SyncStage):
                         severity="critical",
                         confidence=1.0,
                         file_path=f.relative_path,
-                        evidence=_truncate(
+                        evidence=(
                             f"{f.relative_path}: "
                             f"{'symlink' if f.is_symlink else 'file'} "
                             f"resolves outside the target dir -> {f.absolute_path} "
@@ -146,7 +136,7 @@ class FileIntegrityStage(SyncStage):
                         severity="low",
                         confidence=0.3,
                         file_path=f.relative_path,
-                        evidence=_truncate(
+                        evidence=(
                             f"{f.relative_path}: extension {f.extension!r} is in "
                             f"neither CODE_EXTENSIONS nor TEXT_EXTENSIONS "
                             f"({f.size_bytes} bytes) — content never scanned"
@@ -158,39 +148,60 @@ class FileIntegrityStage(SyncStage):
                         stage=self.name,
                     )
                 )
-        findings.extend(self._nested_archive_findings(ctx))
+        findings.extend(self._unscanned_content_findings(ctx))
         return findings
 
-    def _nested_archive_findings(self, ctx: SkillContext) -> list[Finding]:
-        """Report archives nested too deeply to unpack.
+    def _unscanned_content_findings(self, ctx: SkillContext) -> list[Finding]:
+        """Report content the context builder never read.
 
-        The content below the depth limit stays unread, so it is reported
-        rather than dropped — the same direct-verdict treatment a symlink
-        escape gets, because in both cases the scanner never saw the bytes
-        that will run.
+        Two exclusion reasons mean "bytes exist but were not scanned": an
+        archive nested below the depth limit, and a file that did not fit in
+        the total scan budget (nested archives expand while counting).  Both
+        are reported rather than dropped — the same direct-verdict treatment a
+        symlink escape gets, because in all three cases the scanner never saw
+        the bytes that will run.
         """
         findings: list[Finding] = []
         for excluded in ctx.excluded_files:
-            if excluded.reason != "nested_archive_depth_exceeded":
-                continue
-            findings.append(
-                Finding(
-                    rule_id="file_integrity.nested_archive_depth",
-                    severity="high",
-                    confidence=0.6,
-                    file_path=excluded.relative_path,
-                    evidence=_truncate(
-                        f"{excluded.relative_path}: nested deeper than the archive "
-                        f"depth limit ({excluded.size_bytes} bytes) — content never scanned"
-                    ),
-                    risk_point=(
-                        "Archive nested too deeply to unpack: the content behind it "
-                        "is never scanned"
-                    ),
-                    stage=self.name,
+            if excluded.reason == "nested_archive_depth_exceeded":
+                findings.append(
+                    Finding(
+                        rule_id="file_integrity.nested_archive_depth",
+                        severity="high",
+                        confidence=0.6,
+                        file_path=excluded.relative_path,
+                        evidence=(
+                            f"{excluded.relative_path}: nested deeper than the "
+                            f"archive depth limit ({excluded.size_bytes} bytes) — "
+                            f"content never scanned"
+                        ),
+                        risk_point=(
+                            "Archive nested too deeply to unpack: the content "
+                            "behind it is never scanned"
+                        ),
+                        stage=self.name,
+                    )
                 )
-            )
+            elif excluded.reason == "exceeds_total_scan_size":
+                findings.append(
+                    Finding(
+                        rule_id="file_integrity.scan_budget_exceeded",
+                        severity="high",
+                        confidence=0.6,
+                        file_path=excluded.relative_path,
+                        evidence=(
+                            f"{excluded.relative_path}: does not fit in the total "
+                            f"scan budget ({excluded.size_bytes} bytes) — content "
+                            f"never scanned"
+                        ),
+                        risk_point=(
+                            "Content exceeded the total scan budget and was never "
+                            "scanned; a nested archive can force this and hide a "
+                            "payload behind it"
+                        ),
+                        stage=self.name,
+                    )
+                )
         return findings
-
 
 __all__ = ["FileIntegrityStage"]
