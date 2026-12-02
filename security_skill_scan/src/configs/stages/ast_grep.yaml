@@ -251,7 +251,9 @@ rules:
   severity: WARNING
   message: YAML alias reference; verify the anchor is not maliciously nested
   rule:
-    pattern: '*a'
+    # Every alias, not just one literally named ``a``: ``$A`` is ast-grep's
+    # metavariable, so ``*a`` and ``*anchor`` both match.
+    pattern: '*$A'
 - id: python-chmod-dangerous
   confidence: '1.00'
   language: python

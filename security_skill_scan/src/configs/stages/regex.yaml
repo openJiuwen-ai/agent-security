@@ -1,3 +1,9 @@
+settings:
+  evidence:
+    # A single-line match is kept verbatim.  A multi-line match (greedy rules
+    # can span whole files) is whitespace-collapsed and capped at max_chars.
+    collapse_multiline: true
+    max_chars: 500
 rules:
 - id: regex-rce-subprocess-shell-true
   confidence: '1.00'

@@ -1,3 +1,8 @@
+settings:
+  evidence:
+    # Matched text kept up to this many characters; applies to both the
+    # opengrep/semgrep backend and the ast-grep fallback.
+    max_chars: 500
 rules:
 - id: js-injection-innerhtml
   pattern: $EL.innerHTML = $X
