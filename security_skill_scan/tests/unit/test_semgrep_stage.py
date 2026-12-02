@@ -143,6 +143,7 @@ _FAKE_AWS_KEY = "AKIA" + "IOSFODNN7EXAMPLE"
 
 _FAKE_SECRET = "0123456789" + "ABCDEFGHIJ"
 
+
 class TestBinaryNotFound:
     """Graceful degradation when no semgrep/opengrep binary is on PATH."""
 
