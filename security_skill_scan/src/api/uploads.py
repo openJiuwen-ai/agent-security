@@ -138,8 +138,8 @@ def _count_from_tail(fh, tail: bytes) -> int | None:
             if index + _EOCD_SIZE + comment_len == len(tail):
                 break
         search_end = index
-    count = int.from_bytes(tail[index + 10 : index + 12], "little")
-    cd_size = int.from_bytes(tail[index + 12 : index + 16], "little")
+    count = int.from_bytes(tail[index + 10:index + 12], "little")
+    cd_size = int.from_bytes(tail[index + 12:index + 16], "little")
     if count == _ZIP64_COUNT_MARKER:
         zip64_count = _zip64_member_count(fh, tail, index)
         if zip64_count is None:

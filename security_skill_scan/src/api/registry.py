@@ -82,13 +82,13 @@ class ScanRegistry:
         now = time.monotonic()
         if self.ttl_seconds is not None:
             cutoff = now - self.ttl_seconds
-            expired = [
-                scan_id
-                for scan_id, entry in self._scans.items()
-                if entry.finished_at is not None
-                and entry.finished_at <= cutoff
-                and (entry.task is None or entry.task.done())
-            ]
+            expired = []
+            for scan_id, entry in self._scans.items():
+                if entry.finished_at is None or entry.finished_at > cutoff:
+                    continue
+                if entry.task is not None and not entry.task.done():
+                    continue
+                expired.append(scan_id)
             for scan_id in expired:
                 del self._scans[scan_id]
         completed = [
