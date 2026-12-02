@@ -14,6 +14,8 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+
+import yaml
 from typing import ClassVar
 
 from security_skill_scan.core.logging import get_logger
@@ -27,6 +29,59 @@ log = get_logger(__name__)
 def _default_rules_path() -> Path:
     """Resolve the bundled semgrep rules YAML."""
     return CONFIG_DIR / "stages" / "semgrep.yaml"
+
+
+_DEFAULT_EVIDENCE_MAX_CHARS = 500
+
+
+def _evidence_max_chars(rules_path: Path) -> int:
+    """Read ``settings.evidence.max_chars`` from the rules YAML.
+
+    The cap is deployment configuration, like the rules themselves: an
+    operator can trim report noise without editing the stage.
+    """
+    try:
+        with open(rules_path) as f:
+            document = yaml.safe_load(f) or {}
+    except (OSError, yaml.YAMLError):
+        return _DEFAULT_EVIDENCE_MAX_CHARS
+    settings = document.get("settings") if isinstance(document, dict) else None
+    evidence = settings.get("evidence") if isinstance(settings, dict) else None
+    limit = evidence.get("max_chars") if isinstance(evidence, dict) else None
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
+        return _DEFAULT_EVIDENCE_MAX_CHARS
+    return limit
+
+
+def _cli_config(rules_path: Path, directory: Path) -> Path:
+    """Copy *rules_path* without the stage-only ``settings`` block.
+
+    The same YAML doubles as the opengrep/semgrep configuration, and some
+    backends reject unknown top-level keys, so the stage's own ``settings``
+    must not reach the CLI.
+
+    Args:
+        rules_path: The rules file to sanitize.
+        directory: Where the sanitized copy may be written.
+
+    Returns:
+        The sanitized copy, or *rules_path* when there is nothing to strip.
+    """
+    try:
+        with open(rules_path) as f:
+            document = yaml.safe_load(f)
+    except (OSError, yaml.YAMLError):
+        return rules_path
+    if not isinstance(document, dict) or "settings" not in document:
+        return rules_path
+    stripped = {
+        key: value
+        for key, value in document.items()
+        if key != "settings"
+    }
+    target = directory / "rules.yaml"
+    target.write_text(yaml.safe_dump(stripped, sort_keys=False))
+    return target
 
 
 def _default_ast_grep_rules_path() -> Path:
@@ -123,6 +178,9 @@ class SemgrepStage:
         self._binary_path = binary_path
         self._ast_grep_rules_path = ast_grep_rules_path
         self._backend_used: str | None = None
+        self._evidence_max_chars = _evidence_max_chars(
+            self._rules_path or _default_rules_path()
+        )
 
     # ─── Public API ────────────────────────────────────────────────────────
 
@@ -243,8 +301,15 @@ class SemgrepStage:
             ctx.warnings.append(f"semgrep rules file not found: {rules}")
             return findings
 
-        with tempfile.TemporaryDirectory() as tmp_str:
+        # The sanitized config goes in its own temporary directory: the other
+        # one becomes the CLI's scan target, and a rules file inside it would
+        # match its own yaml rules.
+        with (
+            tempfile.TemporaryDirectory() as tmp_str,
+            tempfile.TemporaryDirectory() as config_str,
+        ):
             tmp = Path(tmp_str)
+            config_path = _cli_config(rules, Path(config_str))
             line_maps = self._write_chunks_to_temp(ctx, tmp)
 
             code_files = [f for f in tmp.rglob("*") if f.is_file()]
@@ -258,7 +323,7 @@ class SemgrepStage:
                         "--json",
                         "--quiet",
                         "--config",
-                        str(rules),
+                        str(config_path),
                         "--timeout",
                         "5",
                         tmp_str,
@@ -335,8 +400,6 @@ class SemgrepStage:
                 f"ast-grep rules file not found: {rules_path}"
             )
             return []
-
-        import yaml
 
         try:
             with open(rules_path) as f:
@@ -442,7 +505,7 @@ class SemgrepStage:
                     )
                     for n in matched_nodes:
                         r = n.range()
-                        evidence = n.text()[:500]
+                        evidence = n.text()[: self._evidence_max_chars]
 
                         # Make path relative
                         try:
@@ -597,8 +660,8 @@ class SemgrepStage:
             line_maps[rel_path] = remap
         return line_maps
 
-    @staticmethod
     def _result_to_finding(
+        self,
         result: dict,
         tmp: Path,
         line_maps: dict[str, dict[int, int]] | None = None,
@@ -614,7 +677,7 @@ class SemgrepStage:
         rule_id = _extract_rule_id(check_id)
         severity = _severity_from_opengrep(extra)
         confidence = _confidence_from_metadata(metadata)
-        evidence = (extra.get("lines") or "")[:500]
+        evidence = (extra.get("lines") or "")[: self._evidence_max_chars]
         risk_point = extra.get("message", "")
 
         raw_path = result.get("path", "")
