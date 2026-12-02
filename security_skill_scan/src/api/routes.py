@@ -486,9 +486,10 @@ async def _run_scan_task(
             try:
                 result = await asyncio.shield(scan_task)
             except asyncio.CancelledError:
-                # A DELETE cancels this wrapper, but not the scan task.  Keep
-                # the scan semaphore until the orchestrator has drained its
-                # sync workers, then propagate the cancellation.
+                # A DELETE cancels this wrapper.  Cancel the scan task, but
+                # keep the scan semaphore until the orchestrator has drained
+                # its uncancellable sync workers.
+                scan_task.cancel()
                 try:
                     await asyncio.shield(scan_task)
                 except BaseException:
