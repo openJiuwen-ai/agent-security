@@ -178,13 +178,30 @@ def _source_slices(
     parts: list[str] = []
     for path in sorted(lines_by_file):
         chunks = ctx.get_chunks(path)
+        # Map original line numbers to text.  A compressed chunk's content is
+        # not at the same coordinates as the finding, so use line_map when it
+        # is present instead of indexing the concatenated text directly.
+        original_lines: dict[int, str] = {}
         if chunks:
-            full = "\n".join(c.content for c in chunks)
+            for chunk in chunks:
+                content_lines = chunk.effective_content.split("\n")
+                for offset, line in enumerate(content_lines, start=1):
+                    if chunk.line_map:
+                        original_no = chunk.line_map.get(
+                            offset, chunk.start_line + offset - 1
+                        )
+                    else:
+                        original_no = chunk.start_line + offset - 1
+                    original_lines[original_no] = line
         else:
-            full = ctx.get_raw(path) or ""
-        if not full:
+            raw = ctx.get_raw(path) or ""
+            if not raw:
+                continue
+            for original_no, line in enumerate(raw.split("\n"), start=1):
+                original_lines[original_no] = line
+        if not original_lines:
             continue
-        src_lines = full.split("\n")
+
         wanted = sorted(lines_by_file.get(path, []))
         if not wanted:
             continue
@@ -199,12 +216,17 @@ def _source_slices(
                 start = prev = ln
         spans.append((start, prev))
         for s, e in spans:
-            lo = max(0, s - 1 - window)
-            hi = min(len(src_lines), e + window)
-            if lo >= len(src_lines):
+            lo = max(1, s - window)
+            hi = e + window
+            excerpt = [
+                original_lines[n]
+                for n in range(lo, hi + 1)
+                if n in original_lines
+            ]
+            if not excerpt:
                 continue
             parts.append(
-                f"--- {path}:{s}-{e} ---\n" + "\n".join(src_lines[lo:hi])
+                f"--- {path}:{s}-{e} ---\n" + "\n".join(excerpt)
             )
     return "\n\n".join(parts)
 
@@ -423,9 +445,10 @@ class LLMValidateStage:
         llm = self._llm
         if llm is None:
             ctx.warnings.append(
-                "llm_validate: no LLM client configured; skipping validation"
+                "llm_validate: no LLM client configured; degrading upstream findings"
             )
             log.warning("llm_validate_no_llm")
+            findings.extend(self._degrade(upstream_findings, ctx))
             return findings
 
         max_chars = int(
