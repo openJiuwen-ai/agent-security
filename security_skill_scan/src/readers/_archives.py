@@ -306,6 +306,13 @@ def _member_target(
     unscannable extension, or a zip-slip destination); the reason is appended
     to *warnings* so nothing is dropped silently.
     """
+    # Directory entries carry no bytes of their own.  If a directory name
+    # happens to end in a scannable extension (``vendor/example.js/``),
+    # treating it as a file creates an empty chunk and makes the later
+    # member's parent mkdir fail.
+    if info.is_dir():
+        return None
+
     member_rel = _safe_member_rel(info.filename)
     if member_rel is None:
         if not info.is_dir():

@@ -750,9 +750,16 @@ class CodeValidateStage:
         llm = self._llm
         if llm is None:
             ctx.warnings.append(
-                "code_validate: no LLM client configured; skipping validation"
+                "code_validate: no LLM client configured; degrading upstream findings"
             )
             log.warning("code_validate_no_llm")
+            findings.extend(
+                self._degrade(
+                    upstream_findings,
+                    ctx,
+                    reason="no LLM client configured",
+                )
+            )
             return findings
 
         max_chars = int(
@@ -839,6 +846,32 @@ class CodeValidateStage:
             all_findings.extend(upstream[stage_key])
         return dedup_findings(all_findings)
 
+    @staticmethod
+    def _degrade(
+        original_findings: list[Finding],
+        ctx: SkillContext,
+        *,
+        reason: str,
+    ) -> list[Finding]:
+        """Keep upstream findings in the risk score when validation is skipped."""
+        degraded: list[Finding] = []
+        for original in original_findings:
+            degraded.append(
+                make_validator_finding(
+                    original,
+                    "uncertain",
+                    rule_id="code_validate.uncertain",
+                    confidence=original.confidence,
+                    evidence=(
+                        f"code_validate degraded: {reason}; defaulting to "
+                        "UNCERTAIN (no deep verification performed)."
+                    ),
+                    risk_point=f"LLM validation degraded: {reason}",
+                    stage="code_validate",
+                )
+            )
+        return degraded
+
     async def _validate_batch(
         self,
         findings: list[Finding],
@@ -903,7 +936,11 @@ class CodeValidateStage:
                 f"code_validate: LLM call failed for batch of {len(indices)} findings: {e}"
             )
             log.warning("code_validate_llm_failed", error=str(e), batch_size=len(indices))
-            return []
+            return self._degrade(
+                [findings[i] for i in indices],
+                ctx,
+                reason=f"LLM call failed: {e}",
+            )
 
         # Parse + schema-validate each entry; pair back to original finding.
         parsed = self._parse_llm_response(raw)
@@ -911,7 +948,11 @@ class CodeValidateStage:
             ctx.warnings.append(
                 f"code_validate: LLM returned non-JSON response for batch of {len(indices)} findings"
             )
-            return []
+            return self._degrade(
+                [findings[i] for i in indices],
+                ctx,
+                reason="LLM returned non-JSON response",
+            )
 
         return self._pair_verdicts_to_findings(parsed, findings, indices, ctx)
 
