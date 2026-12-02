@@ -730,6 +730,10 @@ class SandboxManager:
             raise
         ref.phase = SandboxPhase.STOPPED
         ref.pid = None
+        # ``stop`` tears down the uplink, so the recorded address is no
+        # longer routable; clearing it keeps ``sandbox_list`` from
+        # advertising an address that the host already reclaimed.
+        ref.ip_address = None
         self._save_state(ref)
         self.audit.log(AuditEventType.SANDBOX_STOPPED, sandbox_id)
         return ref

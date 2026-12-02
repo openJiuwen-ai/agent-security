@@ -500,8 +500,18 @@ class UplinkHandle:
     subnet: str
     uplink_if: str
     nat: bool
+    # Address configured on ``sandbox_if`` inside the namespace, i.e.
+    # ``network_address + 2`` of the allocated /30 block. Kept as a string
+    # so callers can surface it directly on the API without re-serializing,
+    # and empty when the uplink was set up without an address.
+    sandbox_ip: str = ""
     management_ports: list[int] = field(default_factory=list)
     forward_rules: list[list[str]] = field(default_factory=list)
+
+    @property
+    def ip_address(self) -> str | None:
+        """The address as an API value: ``None`` when the uplink has no IP."""
+        return self.sandbox_ip or None
 
 
 _nat_refcounts: dict[tuple[str, str], int] = {}
@@ -833,6 +843,7 @@ def setup_network_uplink(
     host_if, sandbox_if = _interface_names(sandbox_id)
     last_error: Exception | None = None
     subnet = ""
+    sandbox_ip: ipaddress.IPv4Address | None = None
 
     for slot in range(64):
         gateway, sandbox_ip, prefix_len, subnet = _allocate_uplink_block(
@@ -912,6 +923,7 @@ def setup_network_uplink(
         subnet=subnet,
         uplink_if=uplink_if,
         nat=uplink.nat,
+        sandbox_ip=str(sandbox_ip) if sandbox_ip is not None else "",
         management_ports=protected_ports,
         forward_rules=applied_forward_rules,
     )
