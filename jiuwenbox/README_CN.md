@@ -1,32 +1,8 @@
 # jiuwenbox
 
-[English](./README.md) | 简体中文
-
 `jiuwenbox` 是一个轻量级沙箱服务，用于在分层隔离环境中运行 agent 工具和代码片段，支持 Linux 与 Windows。
 
 它提供一个 FastAPI 服务，用于管理沙箱生命周期、文件传输、文件列表/搜索以及命令执行。服务把预先解析的策略交给对应平台的运行时：Linux 上由 `bubblewrap` 启动沙箱进程（每个沙箱一个长寿命 daemon，再加上按需的后台命令），Windows 上由受限令牌、Job Object、WFP 和 NTFS ACL 共同落实隔离。
-
-## 核心概念
-
-- **沙箱（sandbox）**：服务端创建的一个隔离执行环境，由 `sandbox_id` 标识，拥有独立的进程树。
-- **策略（policy）**：服务启动时加载的静态 YAML 文档，提供文件系统、进程、网络和资源的基线规则，创建请求可覆盖或追加。
-- **运行时（runtime）**：把策略翻译成隔离原语的平台适配层（Linux 为 `bubblewrap`，Windows 为 `windows`）。
-- **WFP**（Windows Filtering Platform）：Windows 数据包过滤器，用于阻断沙箱出站流量，只放行出站代理端口。
-- **NTFS ACL**：授予或拒绝沙箱用户访问的 Windows 文件系统权限，相当于 Linux 挂载权限在 Windows 上的对应物。
-- **file-snapshot**：一种 API 操作，无需启动命令即可读取或条件替换沙箱内的单个文件。
-- **仅代理模式（proxy-only mode）**：启动时策略只配置 `inference_privacy_proxies` 且 `listen_port > 0`，因此跳过沙箱子系统的运行模式。
-- **出站代理（egress proxy）**：Windows 上的回环代理，沙箱进程的所有出站流量都必须经过它；WFP 阻断其它出站流量。
-- **推理隐私代理（inference privacy proxy）**：独立的 HTTP 代理，负责路由 LLM API 请求并注入上游 API 密钥。
-
-运行时选择：
-
-| 优先级 | 来源 | 说明 |
-| --- | --- | --- |
-| 1 | 创建请求中的 `sandbox_runtime` | 显式指定单个沙箱的运行时 |
-| 2 | `JIUWENBOX_RUNTIME_PROFILE` | 服务级默认值 |
-| 3 | 平台默认值 | Windows 为 `windows`，Linux 为 `bubblewrap` |
-
-`process` 是 `bubblewrap` 的旧版别名。`conch` 在当前仓库没有实现，显式请求会直接失败，不会回退。
 
 ## 功能特性
 
@@ -41,18 +17,28 @@
 - 在运行时存在时支持 Python 和 JavaScript 代码执行
 - 审计日志和持久化的沙箱生命周期状态
 - 推理隐私代理，用于 LLM API 请求路由和自动 API 密钥注入
+- 可选的 `lite` 运行时：每条命令在全新的隔离进程中执行，命令结束后回收，
+  不为每个沙箱保留常驻 daemon
 
 ## 架构
 
 - `server`
   - FastAPI 应用，负责沙箱生命周期管理、policy 加载、审计日志和 API 路由。
 - `server/runtime`
-  - 运行时适配层，按 `sandbox_runtime`、`JIUWENBOX_RUNTIME_PROFILE` 或平台默认值选择实现。
-  - `bubblewrap`：把沙箱 policy 翻译成 `bubblewrap` 命令行后由 server 进程直接 spawn。
-  - `windows`：受限令牌两跳启动、Job Object、WFP 出站控制、出站代理和 NTFS ACL。
-  - `conch`：预留给 AgentOS 云端后端，当前未随仓库提供。
+  - 进程内运行时适配层，将沙箱 policy 翻译成隔离命令后由 server 进程
+    直接 spawn。提供两种后端：默认的 `process` 运行时为每个沙箱保留一个
+    长寿命 `bubblewrap` daemon，再加上按需的后台命令；可选的 `lite`
+    运行时为每条命令启动一个一次性进程，命令结束后即回收。Windows 上默认
+    运行时是 `windows`：受限令牌两跳启动、Job Object、WFP 出站控制、出站代理
+    和 NTFS ACL。`lite` 与 `conch` 只在请求或 `JIUWENBOX_RUNTIME_PROFILE`
+    显式指定时启用。
+- `server/proxy_manager`
+  - 管理推理隐私代理，用于 LLM API 路由和 API 密钥注入。
+- `server/policy_reader`
+  - 共享 policy 文件读取器，供沙箱和代理管理器使用。
 - `supervisor`
-  - 策略到隔离的翻译辅助库（`bubblewrap` 命令构造、Landlock payload、seccomp 过滤器、cgroup/网络配置，以及 Windows 的 `win_*` 模块），供运行时适配层调用。
+  - 策略到隔离的翻译辅助库（`bubblewrap` 命令构造、Landlock payload、
+    seccomp 过滤器、cgroup/网络配置，以及 Windows 的 `win_*` 模块），供运行时适配层调用。
 - `native`
   - Windows 原生组件，包括软删除 DLL。
 - `proxy`
@@ -62,14 +48,16 @@
 
 ## 环境要求
 
-| 平台 | 要求 |
-| --- | --- |
-| Linux | Python 3.11+、`bubblewrap`；`network.mode: isolated` 需要 `iproute2`、`iptables`、`nftables`；启用 Landlock / seccomp 需要内核支持 |
-| Windows | Windows x64；首次使用需要管理员完成账户、WFP 和 ACL 安装；需要 Python 3.11+ |
-
+- Linux，或 Windows x64
+- Python 3.11+
+- Windows 首次使用需要管理员完成沙箱账户、WFP 和 NTFS ACL 安装
+- `bubblewrap`
+- 使用 `network.mode: isolated` 时需要 `iproute2`、`iptables` 和 `nftables`
 - `isolated` 模式启用 uplink 出网时，宿主机需开启 IPv4 转发（`net.ipv4.ip_forward=1`），进程需具备 `NET_ADMIN` capability
+- 启用 Landlock 和 seccomp 时需要内核支持对应能力
 - 如果需要执行 JavaScript，则需要 `nodejs`
-- 并发创建沙箱时，jiuwenbox 会等待 xtables 锁，避免 iptables 竞争导致创建失败
+- 使用 `lite` 运行时需要 `bubblewrap`、宿主机 Python 解释器和 libseccomp，
+  并需要内核支持 user namespace（见 [Lite 运行时](#lite-运行时)）
 
 Ubuntu 安装示例：
 
@@ -80,7 +68,13 @@ sudo apt-get install -y bubblewrap iproute2 iptables nftables python3-pip python
 
 ## 运行时选择与 Windows 部署
 
-运行时的选择方式见 [核心概念](#核心概念)。
+| 优先级 | 来源 | 说明 |
+| --- | --- | --- |
+| 1 | 创建请求里的 `sandbox_runtime` | 单个沙箱的显式选择 |
+| 2 | `JIUWENBOX_RUNTIME_PROFILE` | 服务级默认值 |
+| 3 | 平台默认值 | Windows 为 `windows`，Linux 为 `bubblewrap` |
+
+`lite` 与 `conch` 只在请求或 `JIUWENBOX_RUNTIME_PROFILE` 显式指定时启用。
 
 `GET /api/v1/capabilities` 返回每个运行时的可用性与能力集，包括本地 PID、后台任务、快速文件 IO、递归搜索、文件 ACL、进程树约束、出站过滤和软删除。
 
@@ -135,18 +129,16 @@ Linux 专有的 `process`、`namespace`、`capabilities`、`landlock`、`syscall
 
 > Linux 的 `filesystem_policy.read_only` 对应 Windows 的 `deny_write`，`read_write` 对应 ACL 允许。
 
-与运行时和网络相关的环境变量：
-
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `JIUWENBOX_RUNTIME_PROFILE` | 平台默认 | 服务级默认运行时：`bubblewrap` / `windows` / `conch` |
+| `JIUWENBOX_RUNTIME_PROFILE` | 平台默认 | 服务级默认运行时：`bubblewrap` / `windows` / `lite` / `conch` |
 | `JIUWENBOX_SOFT_DELETE` | 未设置 | 设为 `1` 时启用 Windows 软删除 |
-| `JIUWENBOX_IPTABLES_LOCK_WAIT_TIME` | `5` | Linux 上 `iptables -w` 的等待秒数 |
+| `JIUWENBOX_IPTABLES_LOCK_WAIT_TIME` | `5` | Linux 上 `iptables -w` 的等待秒数。`0` 或非法值会去掉 `-w` |
 
 ## 从源码安装
 
 ```bash
-cd jiuwenbox
+cd jiuwenswarm/jiuwenbox
 uv venv
 source .venv/bin/activate
 uv sync
@@ -183,7 +175,7 @@ sudo env \
 构建镜像：
 
 ```bash
-cd jiuwenbox/scripts
+cd jiuwenswarm/jiuwenbox/scripts
 sudo ./build_docker.sh
 ```
 
@@ -191,6 +183,70 @@ sudo ./build_docker.sh
 
 ```bash
 sudo ./run_docker.sh
+```
+
+### Lite 容器镜像
+
+使用 `runtime: lite` 时，直接使用 `docker/Dockerfile` 构建的标准镜像即可：该镜像
+已内置 `bubblewrap`，并将 Python 依赖安装到系统环境，容器内无需手工修复依赖路径
+即可执行命令。
+
+从 `jiuwenbox` 目录构建：
+
+```bash
+cd jiuwenswarm/jiuwenbox
+docker build -t jiuwenbox:lite .
+```
+
+本适配层依赖 !11101 提供的 enclio 引擎。在 !11101 合入 `develop` 前，请在
+同时包含该引擎的工作区（例如本地合并了 !11101 的测试分支）构建镜像；否则
+镜像可以启动，但 Lite 命令会在 import 阶段失败。
+
+准备一份顶层带 `runtime: lite` 的 policy（见 [启用方式](#启用方式)），然后以
+HTTP 方式运行：
+
+```bash
+docker run --rm \
+  --name jiuwenbox-lite \
+  --security-opt seccomp=unconfined \
+  --security-opt apparmor=unconfined \
+  --security-opt systempaths=unconfined \
+  -v /absolute/path/to/code-agent-lite.yaml:/app/configs/code-agent-lite.yaml:ro \
+  -e JIUWENBOX_POLICY_PATH=/app/configs/code-agent-lite.yaml \
+  -p 8321:8321 \
+  jiuwenbox:lite
+```
+
+三个 `--security-opt` 参数只用于放宽容器的 seccomp、AppArmor 与系统路径检查，
+使嵌套隔离可以启动。**不要**添加 `--privileged`、`--cap-add SYS_ADMIN` 或
+`--cap-add NET_ADMIN`；lite 运行时不需要这些权限。
+
+同容器 UDS 部署时，挂出 socket 目录并覆盖 `JIUWENBOX_LISTEN`：
+
+```bash
+mkdir -p /tmp/jiuwenbox-sock
+
+docker run --rm \
+  --name jiuwenbox-lite \
+  --security-opt seccomp=unconfined \
+  --security-opt apparmor=unconfined \
+  --security-opt systempaths=unconfined \
+  -v /tmp/jiuwenbox-sock:/run/jiuwenbox \
+  -v /absolute/path/to/code-agent-lite.yaml:/app/configs/code-agent-lite.yaml:ro \
+  -e JIUWENBOX_LISTEN=unix:///run/jiuwenbox/jiuwenbox.sock \
+  -e JIUWENBOX_POLICY_PATH=/app/configs/code-agent-lite.yaml \
+  jiuwenbox:lite
+```
+
+两容器 HTTP 部署时，把 jiuwenbox 与调用方接入同一个自定义 bridge 网络，调用方
+访问 `http://jiuwenbox-lite:8321`。只有 jiuwenbox 容器需要上面三个
+`--security-opt` 参数。
+
+检查服务可用：
+
+```bash
+curl http://127.0.0.1:8321/health
+jiuwenbox --base-url http://127.0.0.1:8321 sandbox ls
 ```
 
 ### 通过 Unix Domain Socket 部署
@@ -232,10 +288,8 @@ sudo env \
 ```
 
 `run_docker.sh` 在 UDS 模式下会自动跳过管理 API 的 TCP 端口映射、把宿主
-socket 目录挂进容器；**推理隐私代理端口 `${JIUWENBOX_PROXY_PORT:-8322}`
-仍按 TCP 映射**——推理隐私代理是独立 TCP listener，与管理 API 传输无关。
-推理隐私代理只在策略设置 `listen_port > 0` 时监听；默认 `0` 表示禁用，
-此时不会打开代理端口。
+socket 目录挂进容器；**代理端口 `${JIUWENBOX_PROXY_PORT:-8322}` 仍按 TCP
+映射**——Inference Privacy Proxy 是独立 TCP listener，与管理 API 传输无关。
 
 接入示例：
 
@@ -292,11 +346,37 @@ curl -H "Authorization: Bearer $JIUWENBOX_API_TOKEN" http://127.0.0.1:8321/healt
 | `jiuwenbox-server --api-token` | 启动参数，优先级高于 env |
 | `jiuwenbox --api-token` | CLI 参数，优先级高于 env |
 
+### Supervisor 常驻进程输出重定向
+
+创建沙箱时，在 `POST /api/v1/sandboxes` 请求顶层指定宿主日志文件：
+
+```json
+{
+  "stdout": "/opt/adx/logs/runtime/agent.out",
+  "stderr": "/opt/adx/logs/runtime/agent.err"
+}
+```
+
+两字段默认空字符串，查询结果也返回相同的配置。
+
+文件必须直接位于 `JIUWENBOX_RUNTIME_LOG_DIR` 下，默认目录为
+`/opt/adx/logs/runtime`，AgentOS 默认用 `/var/log/agentos/adx_sessions/runtime`。
+ADX 自定义 `runtime_logs.directory` 时，Jiuwenbox 需配置同一路径。目录由管理服务
+持有，禁止组或其他用户写入。新文件权限为 `0600`，仅使用服务持有的普通文件，
+拒绝符号链接和硬链接。沙箱只接收写描述符，每个沙箱使用独立日志文件。
+此类创建跳过已固定 stdio 的预热槽。
+
+后台常驻进程继承已配置的输出流，未配置的后台流仍丢弃；同步 `exec` 继续
+返回捕获的输出。后台状态的 `stdout/stderr` 仍为空，原始内容从宿主文件读取。
+启动诊断只读取本次追加的数据，旧 ready 标记不会影响就绪检查。创建请求结束
+后父进程关闭自己的描述符，后台进程继续写入。Jiuwenbox 不负责轮转这些文件，
+应在进程终止后配置保留和回收。本功能适用于 Supervisor，Conch 不支持此接线。
+
 ### 持久化审计日志（`--save-logs DIR`）
 
 **默认情况下 jiuwenbox 不会写任何日志文件**：审计事件只在 Python 标
-准 logger 的 `DEBUG` 级别出现，沙箱 daemon 与后台 exec 的 stdout/stderr
-直接送到 `/dev/null`，`/api/v1/sandboxes/{id}/logs` 返回空字符串。这样
+准 logger 的 `DEBUG` 级别出现，沙箱 daemon 的启动诊断保留在匿名临时文件，后台 exec 的 stdout/stderr
+默认送到 `/dev/null`，`/api/v1/sandboxes/{id}/logs` 返回空字符串。这样
 保证一台新装的机器不会在 `$HOME` 下悄悄留下任何文件，也不会因为长期
 运行的服务把磁盘写满。
 
@@ -370,6 +450,7 @@ ls /tmp/jiuwenbox-logs
 | --- | --- | --- |
 | `version` | `1` | Policy schema 版本，当前仅支持 `1`。 |
 | `name` | `"default"` | 可读名称，供 policy API 展示。 |
+| `runtime` | `process` | 执行后端：`process`（默认，每个沙箱保留常驻 daemon）或 `lite`（每条命令一次性进程）。见 [Lite 运行时](#lite-运行时)。 |
 | `environment` | `{}` | 注入到沙箱内每个进程的环境变量键值对。 |
 
 #### `filesystem_policy`
@@ -378,13 +459,11 @@ ls /tmp/jiuwenbox-logs
 | --- | --- |
 | `directories` | 沙箱生命周期内由服务端创建并 bind 进沙箱的目录。条目可以是 `"/path"` 字符串，或 `{ path, permissions }` 对象（`permissions` 为八进制，如 `"0755"`）。 |
 | `files` | 沙箱生命周期内由服务端创建并 bind 进沙箱的空文件。格式与 `directories` 类似，支持可选 `permissions`。 |
-| `read_only` | 沙箱内可见路径的只读授权列表；本身不会挂载宿主机路径，需配合 `bind_mounts` / `directories` 让路径存在。 |
-| `read_write` | 沙箱内可见路径的读写授权列表；需通过 `directories` 或 `bind_mounts` 让路径实际存在。 |
-| `bind_mounts` | 显式宿主机到沙箱的 bind mount，每项包含 `host_path`、`sandbox_path`、`mode`（`ro` / `rw`）。`host_path` 不能为字面量 `"*"`。 |
+| `read_only` | 沙箱内可见路径的只读授权列表；本身不会挂载宿主机路径，需配合 `bind_mounts` / `directories` 让路径存在。在 Windows 上会转成 NTFS `deny_write` ACL。 |
+| `read_write` | 沙箱内可见路径的读写授权列表；需通过 `directories` 或 `bind_mounts` 让路径实际存在。在 Windows 上对应 ACL 允许。 |
+| `bind_mounts` | 显式宿主机到沙箱的 bind mount，每项包含 `host_path`、`sandbox_path`、`mode`（`ro` / `rw`）。`host_path` 不能为字面量 `"*"`。当前宿主机上不存在或无法解析（含悬空软链接）的条目会记录 WARNING 并跳过，不再导致沙箱启动失败；因此可按跨发行版布局保留默认列表。 |
 | `bind_root_entries` | 将 `host_root` 下**第一层**子项逐个 bind 到 `sandbox_path/{name}`。支持 `mode`、`include_hidden`（默认排除 `.` 开头项）、`exclude`（fnmatch glob）。适合批量挂载 `/usr` 等目录的直接子项。 |
 | `device` | 通过 `bwrap --dev-bind` 暴露到沙箱内的设备节点，每项包含 `host_path` 和 `sandbox_path`。 |
-
-关于 `read_only`：在 Linux 上它是只读 bind mount（路径仍需通过 `bind_mounts` / `directories` 存在）；在 Windows 上会转成 NTFS `deny_write` ACL。`read_write` 在 Windows 上对应 ACL 允许。
 
 #### `process`
 
@@ -617,26 +696,81 @@ network:
       - 22
 ```
 
-## HTTP 接口
+## Lite 运行时
 
-完整字段与示例见 [`docs/jiuwenbox_server_api.md`](docs/jiuwenbox_server_api.md)。当前路由包括：
+默认的 `process` 运行时为每个沙箱保留一个长寿命 daemon，后台命令作为额外
+子进程运行。可选的 `lite` 运行时采用不同方式：每条命令都在全新的隔离进程
+中执行，命令结束后回收。沙箱仍有稳定的 id、持久的工作目录和相同的管理
+API，但调用之间不保留常驻进程。适合每次工具调用彼此独立、希望进程占用
+更小、生命周期更短的场景。
 
-| 路径 | 用途 |
-| --- | --- |
-| `GET /health`、`GET /api/v1/capabilities` | 存活检查；运行时可用性与能力探测 |
-| `POST/GET /api/v1/sandboxes`、`GET/DELETE /api/v1/sandboxes/{id}` | 创建、列出、查询、删除沙箱 |
-| `POST /api/v1/sandboxes/{id}/start`、`stop`、`restart` | 启停与重启 |
-| `POST /api/v1/sandboxes/{id}/exec`、`exec_background` | 同步与后台执行 |
-| `GET /api/v1/sandboxes/{id}/background*` | 后台任务查询、列表与终止 |
-| `GET /api/v1/sandboxes/{id}/logs` | 审计日志（默认返回空串，`--save-logs` 才落盘） |
-| `POST /api/v1/sandboxes/{id}/upload`、`GET .../download` | 文件传输 |
-| `GET /api/v1/sandboxes/{id}/files`、`search` | 列目录与 glob 搜索 |
-| `POST /api/v1/sandboxes/{id}/file-snapshot` | 沙箱内文件读取或条件替换 |
-| `GET /api/v1/policies/{id}`、`GET/PUT /api/v1/timeout` | 查询策略与空闲回收配置 |
-| `/api/v1/proxies/*` | 推理隐私代理管理 |
-| `/mcp` | MCP Streamable HTTP 端点 |
+### 启用方式
 
-`file-snapshot` 让调用方无需 exec 就能读取或安全替换沙箱内的文件，避免覆盖其它写入方。它有两种操作：
+在**实际生效的 policy 文件顶层**添加 `runtime: lite`——即通过
+`JIUWENBOX_POLICY_PATH` 传入的文件，或 jiuwenswarm 拉起服务时由
+`sandbox.policy_file` 解析出的文件。该开关没有对应的 CLI 参数或环境变量。
+
+```yaml
+version: 1
+name: code-agent-lite
+runtime: lite
+filesystem_policy:
+  directories:
+    - path: "/srv/workspaces/project"
+      permissions: 0o700
+network:
+  mode: isolated
+  egress:
+    default: deny
+    allowed_domains:
+      - "api.example.com"
+```
+
+沙箱 id 仍通过常规 create/exec API 提供，policy 字段只负责选择后端。create
+请求中显式传入的 `sandbox_runtime` 优先于 policy 字段。可接受的值为
+`bwrap`（默认 `process` 运行时）、`conch` 和 `lite`。
+
+### 行为差异
+
+- 一次性执行：每次 `exec` 都新建一个隔离进程，没有预热池，也没有需要
+  维持存活的 daemon。
+- 文件持久：沙箱工作目录在宿主机上创建并跨命令复用，因此一条命令写入的
+  文件对下一条命令可见；policy 未授权的路径在沙箱内不可见。
+- 网络：`network.mode` 原样透传。`isolated` 使用 policy 的出网允许列表；
+  `host` 与宿主机共享网络命名空间，此时不再在沙箱内安装出入站规则（与默认
+  运行时一致）。需要出网限制时应使用 `isolated`。
+- capability 与 LSM：`lite` 运行时不申请额外 Linux capability。在容器部署
+  中可能需要放宽 seccomp、AppArmor 和系统路径限制，嵌套隔离才能启动；
+  容器侧配置见 [Lite 容器镜像](#lite-容器镜像)。
+- 状态：使用该后端创建的沙箱在状态文件中记录为 `runtime=lite`，且不带
+  daemon pid。已有沙箱保持创建时选定的后端；修改 policy 只影响新建的沙箱。
+
+### 宿主机配置
+
+| 环境变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `JIUWENBOX_LITE_BWRAP` | `PATH` 中的 `bwrap`，否则 `/usr/bin/bwrap` | `bubblewrap` 可执行文件路径。 |
+| `JIUWENBOX_LITE_SANDBOX_PYTHON` | `/usr/bin/python3` | 沙箱内可用的 Python 解释器。 |
+| `JIUWENBOX_LITE_BACKING_ROOT` | `/tmp/jiuwenbox-lite-runs-<uid>` | 存放每次运行后端数据（含沙箱工作目录）的宿主机目录，服务进程需可写。 |
+
+### 验证方式
+
+服务加载了设置 `runtime: lite` 的 policy 后，通过常规 API 或 CLI 创建沙箱
+并执行命令：
+
+```bash
+jiuwenbox sandbox create          # 查看返回的 id
+jiuwenbox sandbox exec "<id>" -- /bin/pwd
+```
+
+`~/.jiuwenbox/sandboxes/` 下的状态文件应显示 `"runtime": "lite"` 且没有 pid。
+容器部署请从 [Lite 容器镜像](#lite-容器镜像) 开始，而不是使用默认镜像。完整
+用例矩阵（lite 适配层、HTTP 层、容器三拓扑）见源码树中的
+`tests/manual/lite_e2e_matrix.py`。
+
+## 文件快照
+
+`POST /api/v1/sandboxes/{id}/file-snapshot` 无需 exec 即可读取或按期望状态替换沙箱内的文件，避免覆盖其它写入方。
 
 | 操作 | 行为 |
 | --- | --- |
@@ -655,12 +789,17 @@ jiuwenswarm 通过 `config.yaml` 的 `sandbox` 段决定**是否启用沙箱、�
 sandbox:
   # —— 端点 & 类型 ——
   url: "http://127.0.0.1:8321"      # jiuwenbox HTTP 端点；TCP 用 http://，UDS 用 unix:///abs/socket/path
+                                    # 未显式写 host 时 internal 拉起默认绑 127.0.0.1；显式写了（含 0.0.0.0）原样使用
   type: "jiuwenbox"                 # sandbox provider 名；当前固定为 jiuwenbox
 
   # —— 启动方式 & policy ——
-  startup_mode: "internal"          # internal=jiuwenswarm 自动拉起 jiuwenbox-server；external=用户自行启动
+  startup_mode: "internal"          # internal=agent-server 自动拉起 jiuwenbox-server；external=用户自行启动
   policy_file: "code-agent-policy.yaml"   # 仅文件名 → jiuwenbox/configs/<name>；含 / 或绝对路径 → 整路径
   preserve_file_sharing_mode: "mount"     # 仅支持 mount；写入其它值会被服务端拒绝
+
+  # —— API 认证（可选，二者互斥）——
+  token: ""                         # 固定 Bearer token；经 JIUWENBOX_API_TOKEN 注入 jiuwenbox
+  use_random_token: false           # true 时每次 agent-server 进程生命周期内随机生成一次（不落盘）；仅 internal
 
   # —— 运行时（也可由 /sandbox 命令维护） ——
   enabled: true                     # 是否处于沙箱模式
@@ -676,19 +815,21 @@ sandbox:
 
 | 字段 | 取值 | 默认 | 说明 |
 | --- | --- | --- | --- |
-| `sandbox.url` | URL 字符串 | `http://127.0.0.1:8321` | jiuwenbox 管理 API 端点。TCP 用 `http://host:port`；UDS 用 `unix:///abs/socket/path`（与 `JIUWENBOX_LISTEN` 配置的形态一致） |
+| `sandbox.url` | URL 字符串 | `http://127.0.0.1:8321` | jiuwenbox 管理 API 端点。TCP 用 `http://host:port`；UDS 用 `unix:///abs/socket/path`（与 `JIUWENBOX_LISTEN` 配置的形态一致）。**未显式指定 host**（url 缺失/空/解析不出 hostname）时 internal 拉起默认绑 `127.0.0.1`；**显式写了 host**（含 `0.0.0.0`、局域网 IP）则原样使用，不会被改写 |
 | `sandbox.type` | 字符串 | `jiuwenbox` | sandbox provider 名。当前 jiuwenswarm 只接通了 `jiuwenbox` |
-| `sandbox.startup_mode` | `internal` / `external` | `internal` | `internal`：jiuwenswarm 启动时自动 spawn `jiuwenbox-server` 子进程并落盘最终生效的 `url`（端口被占用时自动换端口）；`external`：jiuwenswarm 完全不碰 jiuwenbox 进程，要求按本 README 顶部的方式提前自己启动 |
-| `sandbox.policy_file` | 文件名 / 路径 | `code-agent-policy.yaml` | 仅给文件名 → 自动定位到 `jiuwenbox/configs/<name>`；包含 `/` `\` 或 `~` 时按整路径解析。**仅在 `startup_mode=internal` 下生效**——`external` 模式下 policy 由用户自启动时的 `JIUWENBOX_POLICY_PATH` 决定 |
-| `sandbox.preserve_file_sharing_mode` | `mount` | `mount` | intrinsic 文件（`AGENT.md` 等）与 `project_dir` 通过 bind mount 注入沙箱，`project_dir/config/config.yaml` 自动加进 `deny_write`。写入其它值会被服务端拒绝 |
+| `sandbox.startup_mode` | `internal` / `external` | `internal` | `internal`：agent-server 启动时自动 spawn `jiuwenbox-server` 子进程并落盘最终生效的 `url`（端口被占用时自动换端口）；`external`：jiuwenswarm 完全不碰 jiuwenbox 进程，要求按本 README 顶部的方式提前自己启动 |
+| `sandbox.policy_file` | 文件名 / 路径 | `code-agent-policy.yaml` | 仅给文件名 → 自动定位到 `jiuwenbox/configs/<name>`；包含 `/` `\` 或 `~` 时按整路径解析。**仅在 `startup_mode=internal` 下生效**——`external` 模式下 policy 由用户自启动时的 `JIUWENBOX_DEFAULT_POLICY_PATH` 决定 |
+| `sandbox.preserve_file_sharing_mode` | `mount` | `mount` | intrinsic 文件（`AGENT.md` 等）与 `project_dir` 通过 bind mount 注入沙箱，`project_dir/config/config.yaml` 自动加进 `deny_write`。 写入其它值会被服务端拒绝 |
+| `sandbox.token` | 字符串 | `""` | jiuwenswarm ↔ jiuwenbox 的固定 Bearer token。非空时经环境变量 `JIUWENBOX_API_TOKEN` 注入子进程，请求需带 `Authorization: Bearer <token>`。与 `use_random_token` **互斥** |
+| `sandbox.use_random_token` | bool | `false` | `true` 时在 agent-server 进程生命周期内随机生成一次 token（**不写回** `sandbox.token`），并同步注入父子进程。仅 `startup_mode=internal` 可用；与 `token` 同时配置会报错 |
 | `sandbox.enabled` | bool | `false` | 启用后 agent 在重建时会切到 sandbox provider；可用 `/sandbox enable` 触发 |
-| `sandbox.excluded_commands` | list[str] | `[]` | shell glob 列表；按**整条命令字符串**匹配，命中后该次调用穿透到本地 |
+| `sandbox.excluded_commands` | list[str] | `[]` | shell glob 列表；按 **simple-command 叶子**匹配。全命中→整条本地；全未命中→整条沙箱；混合→本地 bash 编排并用 `jiuwenbox sandbox exec` 包装远端段（需安装 CLI）。不安全的混合形态不改写，整条进沙箱 |
 | `sandbox.fallback_on_failure` | bool | `false` | jiuwenbox exec 异常（连接失败、daemon 不可用等）时回退宿主机本地执行；沙箱内命令非零 exit 不回退 |
-| `sandbox.files.allow` / `sandbox.files.deny` | list | `[]` | 用户额外配置的写入策略；最终生效集合是 `auto_managed ∪ user_configured`，详见 jiuwenswarm 仓库中的 `/sandbox` 设计文档 |
+| `sandbox.files.allow` / `sandbox.files.deny` | list | `[]` | 用户额外配置的写入策略；最终生效集合是 `auto_managed ∪ user_configured`，详见 [`/sandbox` 命令说明](../docs/zh/Slash命令表.md) |
 
 ### 两种典型部署方式
 
-#### 方式 A: `startup_mode: internal`（jiuwenswarm 帮你拉起 jiuwenbox）
+#### 方式 A: `startup_mode: internal`（agent-server 帮你拉起 jiuwenbox）
 
 适合本机开发 / 单机部署。直接在 `config.yaml` 里加：
 
@@ -701,11 +842,12 @@ sandbox:
   enabled: true
 ```
 
-jiuwenswarm 启动时会：
+agent-server 启动时会：
 
 1. 把 `policy_file` 解析为宿主机绝对路径（仅文件名→`jiuwenbox/configs/<name>`；其它路径直接展开 `~` / `$VAR`）。
-2. 探测 `url` 里的端口是否可用；冲突就自动换端口，并把最终的 `url` 写回 `config.yaml`，TUI `/sandbox status` 看到的就是真实端口。
-3. spawn `jiuwenbox-server`，把 policy 路径传进去；启动失败会写一份 stderr 末尾到日志，TUI 仍能用 `/sandbox enable` 重试。
+2. 探测 `url` 里的端口是否可用；冲突就自动换端口，并把最终的 `url` 写回 `config.yaml`，TUI `/sandbox status` 看到的就是真实端口。未显式写 host 时默认绑 `127.0.0.1`。
+3. 按 `sandbox.token` / `sandbox.use_random_token` 解析 Bearer token，经 `JIUWENBOX_API_TOKEN` 注入子进程，并同步到 agent-server 进程环境（供 provider / CLI 带 Authorization）。
+4. spawn `jiuwenbox-server`，把 policy 路径与 `JIUWENBOX_LISTEN` 传进去；启动失败会写一份 stderr 末尾到日志，TUI 仍能用 `/sandbox enable` 重试。
 
 #### 方式 B: `startup_mode: external`（你自己启动 jiuwenbox-server）
 
@@ -719,9 +861,9 @@ sandbox:
   enabled: true
 ```
 
-此模式下 jiuwenswarm **不会**尝试拉起 jiuwenbox，`sandbox.policy_file` 也**不生效**（policy 由你启动 jiuwenbox-server 时通过 `JIUWENBOX_POLICY_PATH` 指定）。jiuwenbox-server 的启动方式见前文 [`启动服务`](#启动服务) 与 [`通过 Unix Domain Socket 部署`](#通过-unix-domain-socket-部署)。
+此模式下 agent-server **不会**尝试拉起 jiuwenbox，`sandbox.policy_file` 也**不生效**（policy 由你启动 jiuwenbox-server 时通过 `JIUWENBOX_DEFAULT_POLICY_PATH` 指定）。jiuwenbox-server 的启动方式见前文 [`启动服务`](#启动服务) 与 [`通过 Unix Domain Socket 部署`](#通过-unix-domain-socket-部署)。
 
-跨机部署要求 jiuwenbox 主机能访问 jiuwenswarm 的固有 agent 文件路径。`preserve_file_sharing_mode` 现在只支持 `mount`：jiuwenswarm 会把 intrinsic 文件（`AGENT.md` / `HEARTBEAT.md` / `IDENTITY.md` / `SOUL.md` / `USER.md` / `memory/daily_memory/`）和 `project_dir` 通过 bind mount 暴露给沙箱；因此目标主机必须能在同样的 host path 下看到这些文件（例如共享文件系统、容器 volume 等），并且 policy 必须允许写入这些路径（包内的 `jiuwenbox/configs/code-agent-policy.yaml` 已经允许）。
+跨机部署要求 jiuwenbox 主机能访问 jiuwenswarm 的固有 agent 文件路径——`preserve_file_sharing_mode` 现在只支持 `mount` jiuwenswarm 会把 intrinsic 文件（`AGENT.md` / `HEARTBEAT.md` / `IDENTITY.md` / `SOUL.md` / `USER.md` / `memory/daily_memory/`）和 `project_dir` 通过 bind mount 暴露给沙箱，因此目标主机必须能在同样的 host path 下看到这些文件（例如共享文件系统、容器 volume 等）。
 
 ## 远程 MCP
 
@@ -775,8 +917,8 @@ python -m uvicorn jiuwenbox.server.app:app --host 0.0.0.0 --port 8321 --log-leve
 
 - 路径路由到不同 LLM 提供商（OpenAI、Anthropic、自定义）
 - 自动 API 密钥注入（OpenAI `Authorization: Bearer`、Anthropic `X-Api-Key`）
-- 可在运行时通过 REST API 管理（创建/启动/停止/更新/删除）
-- 通过 policy YAML 配置，或通过 REST API 动态管理
+- 通过 REST API 热插拔（创建/启动/停止/重启/更新/删除）
+- 通过 policy YAML 配置或REST API 管理
 
 **架构说明**：
 
@@ -784,7 +926,7 @@ python -m uvicorn jiuwenbox.server.app:app --host 0.0.0.0 --port 8321 --log-leve
 
 **隐私路由默认 `listen_port=0`（禁用）**，启用时需同时配置 `listen_host`（IP 地址）和 `listen_port`。
 
-通过 `path_prefix` 区分路由（转发规则）。**每条路由有独立状态**（`running` = 启用转发流量；`stopped` = 禁用）。
+通过 `path_prefix`区分路由（转发规则）。**每条路由有独立状态**（`running` = 启用转发流量；`stopped` = 禁用）。
 
 **通过 API 创建路由需 `listen_host` 有效且 `listen_port > 0`**，否则返回错误。
 
@@ -794,45 +936,36 @@ python -m uvicorn jiuwenbox.server.app:app --host 0.0.0.0 --port 8321 --log-leve
 
 - 跳过沙箱子系统的初始化（不创建 `ProcessRuntime`、不注册 zombie reaper、不启动 idle reaper）。
 - `GET /health` 仍可用，`sandboxes_active` 固定为 `0`。
-- 沙箱相关路由（`/api/v1/sandboxes/*`、`/api/v1/policies/*`、`/api/v1/timeout`）返回 `503 Service Unavailable`，因为启动时加载的 policy 没有沙箱配置。
-- 推理隐私代理路由（`/api/v1/proxies/*`）及推理代理本身正常工作。
+- 沙箱相关路由（`/api/v1/sandboxes/*`、`/api/v1/policy/*`）返回 `503 Service Unavailable`，提示需要在 policy 里补充沙箱配置才能启用。
+- `/api/v1/proxy/*` 路由及推理代理本身正常工作。
 
-启动日志会打印 `Proxy-only policy detected (no sandbox config); skipping sandbox subsystem startup`，随后再输出 `Inference privacy proxy listening on http://<host>:<port>`，便于运维快速确认监听地址。policy 只在启动时加载，因此要退出仅代理模式，必须在 policy 文件中加入沙箱配置并重启服务。
+启动日志会打印 `Proxy-only policy detected (no sandbox config); skipping sandbox subsystem startup`，随后再输出 `Inference privacy proxy listening on http://<host>:<port>`，便于运维快速确认监听地址。
 
 参考配置：[`src/jiuwenbox/configs/inference-policy.yaml`](src/jiuwenbox/configs/inference-policy.yaml)（安装后位于包内 `jiuwenbox/configs/`）。
 
 ### 代理配置
 
-可直接运行的 policy 文件（仅含该段时进入仅代理模式）：
+配置文件yaml文件说明：
 
 ```yaml
-version: 1
-name: "inference-policy"
-
 inference_privacy_proxies:
-  listen_host: "127.0.0.1"   # 有效 IP 地址；listen_port > 0 时必填
-  listen_port: 8080          # 0 表示禁用
+  listen_host: ipaddress，绑定的 IP 地址  # 必须
+  listen_port: number：监听端口号         # 必须，非 0 值启用代理
+
+  # 选填，可在启动后通过RESTAPI管理
   routes:
-    - path_prefix: "openai"
-      target_endpoint: "https://api.openai.com"
-      api_key: "sk_sandbox_managed_openai_key"
-      skip_cert_verify: false
+   - path_prefix: str，转发规则的路径名称
+      target_endpoint: URL，目标端点
+      api_key: str，转发时用于替换的api key
+      skip_cert_verify: boolean，仅当target_endpoint为https且证书为自签名时跳过证书校验，调试用
 ```
-
-| 字段 | 类型 | 必填 | 说明 |
-| --- | --- | --- | --- |
-| `listen_host` | 字符串（IP 地址） | `listen_port > 0` 时必填 | 绑定的 IP 地址 |
-| `listen_port` | 整数 | 是 | `0` 表示禁用；非 0 端口启用代理 |
-| `routes[].path_prefix` | 字符串 | 是 | 单层路径前缀，如 `openai` 或 `/openai`；根路径 `/` 会被拒绝 |
-| `routes[].target_endpoint` | 字符串（URL） | 是 | `http` 或 `https` 上游基础 URL |
-| `routes[].api_key` | 字符串 | 否 | 转发时注入的 API 密钥 |
-| `routes[].skip_cert_verify` | 布尔 | 否 | 对自签名 HTTPS 目标跳过证书校验，仅调试用 |
-
-路由也可以启动后通过 REST API 管理。
 
 ### URL 路由
 
-`http://<listen_host>:<listen_port>/<path_prefix>/<api_path>` 转发至 `<target_endpoint>/<api_path>`。
+将
+http://\<listening_host\>:\<listening_port\>/\<path_prefix\>/\<api_path\>
+转发至
+\<target_endpoint\>/\<api_path\>
 
 ### API 密钥注入
 
@@ -843,20 +976,19 @@ inference_privacy_proxies:
 
 `注意：以下网络端点地址 https://api.openai.com、http://192.168.1.100:9000 均为示例`
 
-#### 配置文件 YAML 示例
+#### 配置文件yaml示例
 
 ```yaml
-version: 1
-name: "inference-policy"
-
 inference_privacy_proxies:
+
   listen_host: "127.0.0.1"
   listen_port: 8080
+  
   routes:
     - path_prefix: "openai"
       target_endpoint: "https://api.openai.com"
       api_key: "sk_sandbox_managed_openai_key"
-    - path_prefix: "custom"
+   - path_prefix: "custom"
       target_endpoint: "http://192.168.1.100:9000"
       api_key: "sk_sandbox_managed_custom_key"
 ```
@@ -874,6 +1006,7 @@ inference_privacy_proxies:
 ```
 
 #### jiuwenswarm 配置示例
+
 
 | 配置项    | 旧值                          | 新值                             |
 | --------- | ----------------------------- | -------------------------------- |

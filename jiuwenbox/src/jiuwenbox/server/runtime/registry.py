@@ -39,10 +39,9 @@ RUNTIME_PROFILE_ENV = "JIUWENBOX_RUNTIME_PROFILE"
 _RUNTIME_IMPORTS: dict[str, str] = {
     "bubblewrap": "jiuwenbox.server.runtime.process:BubblewrapRuntime",
     "windows": "jiuwenbox.server.runtime.windows.runtime:WindowsRuntime",
-    # Reserved for the AgentOS cloud backend. Not yet registered on purpose:
-    # configuring Conch without its SDK must fail (not silently fall back),
-    # which matches the fail-closed rule in the design doc.
-    "conch": "jiuwenbox.server.runtime.conch.runtime:ConchRuntime",
+    "lite": "jiuwenbox.server.runtime.lite:LiteRuntime",
+    # Configuring Conch without its SDK must fail (not silently fall back).
+    "conch": "jiuwenbox.server.runtime.conch:ConchRuntime",
 }
 
 #: Optional attribute on the class holding a ``supported_platforms`` tuple.

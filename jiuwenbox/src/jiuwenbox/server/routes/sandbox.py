@@ -1,4 +1,4 @@
-# Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+# Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
 """Sandbox API routes."""
 
 from __future__ import annotations
@@ -9,7 +9,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, File, Query, UploadFile
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from jiuwenbox.logging_config import configure_logging
 from jiuwenbox.models.sandbox import (
@@ -25,12 +25,8 @@ from jiuwenbox.models.sandbox import (
     SandboxSpec,
 )
 from jiuwenbox.server.runtime.errors import LimitExceededError
-from jiuwenbox.server.sandbox_manager import (
-    SandboxBackgroundExecRequest,
-    SandboxExecRequest,
-    SandboxListRequest,
-)
-from jiuwenbox.supervisor.daemon_ipc import MAX_FILE_BYTES
+from jiuwenbox.server.sandbox_manager import SandboxBackgroundExecRequest, SandboxExecRequest, SandboxListRequest
+from jiuwenbox.supervisor.daemon_ipc import MAX_FILE_BYTES, SANDBOX_IP_ENV
 
 router = APIRouter(tags=["sandboxes"])
 configure_logging()
@@ -70,71 +66,35 @@ async def file_snapshot(sandbox_id: str, request: FileSnapshotRequest):
     return response
 
 
-@router.get("/capabilities")
-async def capabilities():
-    """Report the server's supported runtime backends and their capabilities.
-
-    Used for pre-deployment probing (design doc section 5.3 rule 4). A
-    runtime that cannot be loaded on this host is reported as unavailable
-    rather than silently listed.
-    """
-    from jiuwenbox.server.runtime.registry import (
-        available_runtime_names,
-        load_runtime_class,
-        resolve_runtime_name,
-    )
-
-    result: dict[str, Any] = {
-        "default_runtime": resolve_runtime_name(None),
-        "runtimes": {},
-    }
-    for name in ("bubblewrap", "windows", "conch"):
-        if name not in available_runtime_names():
-            result["runtimes"][name] = {"available": False}
-            continue
-        try:
-            cls = load_runtime_class(name)
-            caps = cls().capabilities()
-            reported = {}
-            for field in (
-                "local_pid",
-                "background_jobs",
-                "fast_file_io",
-                "recursive_search",
-                "live_policy_update",
-                "network_identity",
-                "filesystem_acl",
-                "process_tree_containment",
-                "egress_filter",
-                "soft_delete",
-            ):
-                reported[field] = getattr(caps, field)
-            result["runtimes"][name] = {
-                "available": True,
-                "capabilities": reported,
-            }
-        except Exception as exc:  # noqa: BLE001
-            result["runtimes"][name] = {"available": False, "error": str(exc)}
-    return result
-
-
-class CreateSandboxRequest(BaseModel):
+class CreateSandboxRequest(SandboxSpec):
     command: list[str] = Field(default_factory=list)
-    env: dict[str, str] = Field(default_factory=dict)
     policy: dict[str, Any] | None = None
     policy_mode: PolicyMode = PolicyMode.OVERRIDE
-    sandbox_id: str | None = None
-    #: Explicit runtime backend selection (``bubblewrap`` / ``windows`` /
-    #: ``conch``); defaults to the server default / platform default.
-    sandbox_runtime: str | None = None
+
+    @field_validator("env")
+    @classmethod
+    def reject_reserved_environment(cls, value: dict[str, str]) -> dict[str, str]:
+        if SANDBOX_IP_ENV in value:
+            raise ValueError(f"{SANDBOX_IP_ENV} is reserved by the sandbox runtime")
+        return value
 
 
 class ExecRequest(BaseModel):
     command: list[str]
     workdir: str | None = None
-    env: dict[str, str] | None = None
+    env: dict[str, str | None] | None = None
     stdin: str | None = None
     timeout_seconds: int | None = None
+
+    @field_validator("env")
+    @classmethod
+    def reject_reserved_environment(
+        cls,
+        value: dict[str, str | None] | None,
+    ) -> dict[str, str | None] | None:
+        if value is not None and SANDBOX_IP_ENV in value:
+            raise ValueError(f"{SANDBOX_IP_ENV} is reserved by the sandbox runtime")
+        return value
 
 
 class ListFilesQuery(BaseModel):
@@ -146,7 +106,8 @@ class ListFilesQuery(BaseModel):
 
 
 @router.post("/sandboxes", response_model=SandboxRef, status_code=201)
-async def create_sandbox(request: CreateSandboxRequest):
+async def create_sandbox(request: CreateSandboxRequest, response: Response):
+    response.headers["X-Jiuwenbox-Public-Error"] = "true"
     if request.sandbox_id is None or request.sandbox_id.strip() == "":
         sandbox_id = None
     else:
@@ -155,6 +116,8 @@ async def create_sandbox(request: CreateSandboxRequest):
         env=request.env,
         sandbox_id=sandbox_id,
         sandbox_runtime=request.sandbox_runtime,
+        stdout=request.stdout,
+        stderr=request.stderr,
     )
     return await _mgr().create_sandbox(
         spec,

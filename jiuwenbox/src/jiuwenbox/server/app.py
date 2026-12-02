@@ -13,19 +13,20 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
 
 from jiuwenbox import __version__
 from jiuwenbox.logging_config import configure_logging
 from jiuwenbox.models.sandbox import InvalidJobIdError, InvalidSandboxIdError
+from jiuwenbox.perf_trace import configure_from_env as configure_perf_trace
 from jiuwenbox.server.audit_logger import AuditLogger
 from jiuwenbox.server.auth import BearerTokenAuthMiddleware, consume_service_token
 from jiuwenbox.server.cors import BrowserOriginMiddleware, get_cors_origins
 from jiuwenbox.server.policy_engine import PolicyValidationError
 from jiuwenbox.server.policy_reader import PolicyReader
 from jiuwenbox.server.proxy_manager import ProxyManager
-from jiuwenbox.server.runtime.base import BackgroundJobNotFoundError, RuntimeAdapter
+from jiuwenbox.server.runtime.errors import BackgroundJobNotFoundError
 from jiuwenbox.server.sandbox_manager import (
     SandboxConflictError,
     SandboxManager,
@@ -33,17 +34,6 @@ from jiuwenbox.server.sandbox_manager import (
     SandboxStateError,
 )
 from jiuwenbox.supervisor.win_acl_ownership import WindowsAclCleanupError, WindowsAclOwnershipConflict
-
-
-def _lazy_enable_child_subreaper() -> None:
-    """Become a subreaper for descendant processes (Linux-only; lazily
-    imported so importing ``app`` on Windows never touches ``prctl``)."""
-    if sys.platform == "win32":
-        logger.debug("PR_SET_CHILD_SUBREAPER unavailable on %s", sys.platform)
-        return
-    from jiuwenbox.server.runtime.process import enable_child_subreaper
-
-    enable_child_subreaper()
 
 # Operator-facing env: when set, the audit JSONL is persisted to this
 # directory using a ``{sandbox_id}-{ts}.audit.log`` filename per sandbox.
@@ -54,22 +44,66 @@ def _lazy_enable_child_subreaper() -> None:
 # normalizes the value to an absolute path and writes it back here.
 ENV_SAVE_LOGS_DIR = "JIUWENBOX_SAVE_LOGS_DIR"
 
+def enable_child_subreaper() -> None:
+    """Linux-only. Importing the process runtime on Windows pulls in POSIX modules."""
+    if sys.platform == "win32":
+        return
+    from jiuwenbox.server.runtime.process import enable_child_subreaper as _enable
+    _enable()
+
+
+def cleanup_orphaned_uplinks(*args, **kwargs):
+    if sys.platform == "win32":
+        return None
+    from jiuwenbox.supervisor.network import cleanup_orphaned_uplinks as _cleanup
+    return _cleanup(*args, **kwargs)
+
+
+
+# Operator-facing env: when set to a non-empty string, the ``/health``
+# endpoint returns that exact body as ``text/plain`` (HTTP 200) instead of
+# the default JSON document. Some PaaS liveness probes require a fixed
+# payload and cannot parse the JSON health report; this lets operators
+# configure the expected literal body per deployment. The value is emitted
+# verbatim - no JSON quoting, no appended newline, no charset suffix on the
+# Content-Type. The health determination itself is unchanged; an empty
+# string is treated as unset. Read per-request (same pattern as
+# ``get_configured_token``) so tests and container env wiring stay simple.
+ENV_HEALTH_RESPONSE_BODY = "JIUWENBOX_HEALTH_RESPONSE_BODY"
+
+
+def get_configured_health_body() -> str | None:
+    """Return the custom ``/health`` success body, or ``None`` when unset/empty."""
+    raw = os.environ.get(ENV_HEALTH_RESPONSE_BODY)
+    return raw or None
+
 configure_logging()
 logger = logging.getLogger(__name__)
 
+
+async def _cleanup_orphaned_sandbox_network(reason: str) -> None:
+    """Sweep leftover ``jwb*`` veths / ``jbx-*`` netns from a previous crash.
+
+    Isolated uplink state lives in the kernel, not in the jiuwenbox process, so
+    SIGKILL / OOM / stop-timeout leaves host NICs behind. Best-effort: a
+    failure here must not abort startup or shutdown.
+    """
+    try:
+        await asyncio.to_thread(cleanup_orphaned_uplinks, reason=reason)
+    except Exception:  # noqa: BLE001
+        logger.exception("orphan network cleanup (%s) failed", reason)
+
+
 _sandbox_manager: SandboxManager | None = None
 _proxy_manager: ProxyManager | None = None
-# Windows-only egress proxy asyncio task + its stop event. Started during
-# lifespan startup on win32 and cancelled during lifespan shutdown. Only
-# touched on Windows; the ``windows`` runtime adapter is the only consumer.
-_win_proxy_task: asyncio.Task | None = None
-_win_proxy_stop_event: asyncio.Event | None = None
 # Set during lifespan startup when the policy file only configures
 # ``inference_privacy_proxies``. In that mode we intentionally skip
 # building a ``SandboxManager``; ``get_sandbox_manager`` consults this
 # flag to surface a clean 503 instead of lazily constructing one on
 # the first sandbox-API call.
 _proxy_only_mode: bool = False
+_win_proxy_task: asyncio.Task | None = None
+_win_proxy_stop_event: asyncio.Event | None = None
 
 # Every sandbox API call that talks to the in-sandbox daemon (exec, write_file,
 # read_file, list_dir) is dispatched via ``loop.run_in_executor(None, ...)``
@@ -151,36 +185,6 @@ def _configure_loop_default_executor() -> None:
     )
 
 
-def _default_runtime() -> RuntimeAdapter | None:
-    """Resolve the server default runtime (jiuwenbox runtime selection step 2).
-
-    ``None`` means "use the manager's own default" (the historical
-    ``ProcessRuntime`` singleton). When ``JIUWENBOX_RUNTIME_PROFILE`` is set
-    the corresponding adapter is resolved and, if it cannot load on this
-    host, the manager is intentionally *not* constructed — matching the
-    fail-closed rule that a configured runtime must never silently fall back
-    to a local process backend.
-    """
-    from jiuwenbox.server.runtime.registry import (
-        RUNTIME_PROFILE_ENV,
-        get_runtime,
-        verify_runtime_available,
-    )
-
-    profile = os.environ.get(RUNTIME_PROFILE_ENV)
-    if not profile:
-        return None
-    if not verify_runtime_available(profile):
-        raise HTTPException(
-            status_code=503,
-            detail=(
-                f"Configured runtime {profile!r} is unavailable on this host; "
-                "refusing to start the sandbox subsystem"
-            ),
-        )
-    return get_runtime(profile)
-
-
 def _build_sandbox_manager(policy_reader: PolicyReader | None = None) -> SandboxManager:
     """Construct the global ``SandboxManager``, honoring ``--save-logs DIR``.
 
@@ -205,7 +209,6 @@ def _build_sandbox_manager(policy_reader: PolicyReader | None = None) -> Sandbox
     structured audit log already carries the truncated stdout/stderr of
     every ``exec`` call, which is enough for routine debugging.
     """
-    runtime = _default_runtime()
     save_dir_raw = os.environ.get(ENV_SAVE_LOGS_DIR)
     if not save_dir_raw:
         # Single, prominent breadcrumb: ops should immediately know why
@@ -216,8 +219,6 @@ def _build_sandbox_manager(policy_reader: PolicyReader | None = None) -> Sandbox
             "audit JSONL.",
             ENV_SAVE_LOGS_DIR,
         )
-        if runtime is not None:
-            return SandboxManager(runtime=runtime, policy_reader=policy_reader)
         return SandboxManager(policy_reader=policy_reader)
     save_dir = Path(save_dir_raw).expanduser()
     try:
@@ -230,17 +231,12 @@ def _build_sandbox_manager(policy_reader: PolicyReader | None = None) -> Sandbox
             "Cannot create %s=%s (%s); falling back to disabled log persistence",
             ENV_SAVE_LOGS_DIR, save_dir_raw, exc,
         )
-        if runtime is not None:
-            return SandboxManager(runtime=runtime, policy_reader=policy_reader)
         return SandboxManager(policy_reader=policy_reader)
     logger.info("Per-sandbox audit log will be saved under %s", save_dir)
-    kwargs: dict = {
-        "audit_logger": AuditLogger(log_dir=save_dir, filename_strategy="timestamped"),
-        "policy_reader": policy_reader,
-    }
-    if runtime is not None:
-        kwargs["runtime"] = runtime
-    return SandboxManager(**kwargs)
+    return SandboxManager(
+        audit_logger=AuditLogger(log_dir=save_dir, filename_strategy="timestamped"),
+        policy_reader=policy_reader,
+    )
 
 
 def get_sandbox_manager() -> SandboxManager:
@@ -419,6 +415,8 @@ async def lifespan(application: FastAPI):
 @asynccontextmanager
 async def _service_lifespan(_application: FastAPI, startup: ExitStack):
     global _sandbox_manager, _proxy_manager, _proxy_only_mode
+    # Only opens a log when jiuwenbox-server was started with --perf.
+    configure_perf_trace()
     # Both of these have to run after uvicorn has spun up its event loop -
     # ``set_default_executor`` requires a running loop, and raising NOFILE is
     # only effective within the live process. They are also independent of
@@ -444,9 +442,6 @@ async def _service_lifespan(_application: FastAPI, startup: ExitStack):
             "sandbox subsystem startup",
         )
     else:
-        # Windows: prepare the sandbox environment (jbx-sandbox user, WFP
-        # filters, preinstalled read ACLs) and start the egress proxy before
-        # the manager is built so the runtime adapter can rely on both.
         if sys.platform == "win32":
             from jiuwenbox.server.runner_python import runner_environment, standalone_runner_settings
 
@@ -458,7 +453,11 @@ async def _service_lifespan(_application: FastAPI, startup: ExitStack):
         # SandboxManager might create a runtime that spawns bwrap) is the
         # earliest safe point. No-op on non-Linux / when prctl is denied;
         # logs internally.
-        _lazy_enable_child_subreaper()
+        enable_child_subreaper()
+        # Registry is ephemeral across restarts; leftover host veths / netns
+        # from a previous ungraceful stop are not. Sweep them before any new
+        # sandbox can collide with a stale ``jbx-*`` name or occupy a /30.
+        await _cleanup_orphaned_sandbox_network("startup")
         _sandbox_manager = _build_sandbox_manager(policy_reader=policy_reader)
         # Wire the SIGCHLD-driven zombie reaper onto the running uvicorn
         # loop. Failure is non-fatal: the manager logs and the server keeps
@@ -481,9 +480,23 @@ async def _service_lifespan(_application: FastAPI, startup: ExitStack):
                 "start_idle_reaper failed during lifespan startup; idle sandboxes "
                 "will not be auto-reaped",
             )
+        start_warm_pool = getattr(_sandbox_manager.runtime, "start_warm_pool", None)
+        if start_warm_pool is not None:
+            try:
+                await asyncio.to_thread(start_warm_pool, _sandbox_manager.policy)
+            except Exception:  # noqa: BLE001
+                logger.exception(
+                    "Warm pool failed to start; sandbox create stays on the cold path",
+                )
     _proxy_manager = ProxyManager(policy_reader=policy_reader)
     logger.info("box-server started (version %s)", __version__)
     await _proxy_manager.start()
+    policy_sync = None
+    if _sandbox_manager is not None and os.getenv("JIUWENBOX_RUNTIME_PROFILE", "").strip().lower() == "agentos":
+        from jiuwenbox.server.etcd_sync.service import PolicySyncService
+
+        policy_sync = PolicySyncService.from_env(_sandbox_manager)
+        await policy_sync.start()
     # 在 proxy 起来之后、yield (接受请求) 之前给 UDS 打权限: 此刻 uvicorn 已
     # 经 bind 并 listen 完成, socket inode 必然存在; 改 mode 不会和首个请求
     # 抢时序。
@@ -497,6 +510,22 @@ async def _service_lifespan(_application: FastAPI, startup: ExitStack):
     try:
         yield
     finally:
+        if policy_sync is not None:
+            await policy_sync.stop()
+        # Drop host veths first (milliseconds). Waiting on daemon SIGTERM can
+        # exceed systemd TimeoutStopSec; if SIGKILL then arrives, NICs would
+        # leak. Tear the uplinks down before that wait.
+        try:
+            if _sandbox_manager is not None:
+                stop_warm_pool = getattr(
+                    _sandbox_manager.runtime, "stop_warm_pool", None,
+                )
+                if stop_warm_pool is not None:
+                    await asyncio.to_thread(stop_warm_pool)
+                await asyncio.to_thread(_sandbox_manager.drop_all_host_uplinks)
+        except Exception:  # noqa: BLE001
+            logger.exception("drop_all_host_uplinks failed during lifespan shutdown")
+        await _cleanup_orphaned_sandbox_network("shutdown-fast")
         # Stop accepting MCP requests before tearing down managed resources.
         try:
             await _mcp_session_cm.__aexit__(None, None, None)
@@ -679,6 +708,18 @@ def create_app() -> FastAPI:
         else:
             sandboxes = await _sandbox_manager.list_sandboxes()
             active = sum(1 for s in sandboxes if s.phase.value == "ready")
+
+        # Fixed-payload probe mode (e.g. PaaS liveness expecting a literal
+        # body): same health determination as below, only the success wire
+        # format changes. Auth (BearerTokenAuthMiddleware) and every other
+        # route are untouched.
+        custom_body = get_configured_health_body()
+        if custom_body is not None:
+            return Response(
+                content=custom_body,
+                status_code=200,
+                headers={"Content-Type": "text/plain"},
+            )
 
         return HealthResponse(
             version=__version__,

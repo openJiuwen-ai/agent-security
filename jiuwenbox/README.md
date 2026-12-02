@@ -1,7 +1,5 @@
 # jiuwenbox
 
-English | [简体中文](./README_CN.md)
-
 `jiuwenbox` is a lightweight sandbox service for running agent tools and code
 snippets with layered isolation, on Linux and Windows.
 
@@ -10,29 +8,6 @@ file listing/search, and command execution. The server hands the parsed policy
 to the platform runtime: on Linux, `bubblewrap` starts each sandbox process (a
 long-lived daemon per sandbox plus on-demand background commands); on Windows,
 restricted tokens, a Job object, WFP, and NTFS ACLs enforce the isolation.
-
-## Core concepts
-
-- **Sandbox**: one isolated execution environment created by the server, addressed by `sandbox_id` and running its own process tree.
-- **Policy**: the static YAML document loaded at server startup that supplies the base filesystem, process, network, and resource rules, which a create request may override or append to.
-- **Runtime**: the platform adapter that turns a policy into isolation primitives (`bubblewrap` on Linux, `windows` on Windows).
-- **WFP** (Windows Filtering Platform): the Windows packet filter that blocks sandbox egress except the egress proxy ports.
-- **NTFS ACL**: Windows filesystem permissions granted or denied to the sandbox user; the Windows counterpart of Linux mount permissions.
-- **file-snapshot**: an API operation that reads or conditionally replaces one file inside a sandbox without spawning a command.
-- **Proxy-only mode**: a startup mode where the policy configures only `inference_privacy_proxies` with `listen_port > 0`, so the sandbox subsystem is skipped.
-- **Egress proxy**: the Windows loopback proxy that sandboxed processes must use for outbound traffic; WFP blocks all other egress.
-- **Inference privacy proxy**: a separate HTTP proxy that routes LLM API calls and injects upstream API keys.
-
-Runtime selection:
-
-| Priority | Source | Notes |
-| --- | --- | --- |
-| 1 | `sandbox_runtime` in the create request | Explicit per-sandbox choice |
-| 2 | `JIUWENBOX_RUNTIME_PROFILE` | Service-level default |
-| 3 | Platform default | `windows` on Windows, `bubblewrap` on Linux |
-
-`process` is a legacy alias for `bubblewrap`. `conch` has no implementation in
-this repository; an explicit request for it fails instead of falling back.
 
 ## Features
 
@@ -46,7 +21,10 @@ this repository; an explicit request for it fails instead of falling back.
 - Windows soft delete: deletes go to the recycle bin, with a same-volume archive fallback
 - Python and JavaScript execution support when the corresponding runtimes exist
 - Audit logging and persisted sandbox lifecycle state
-- Inference privacy proxy for LLM API request routing with automatic API key injection
+- Inference Privacy Proxy for LLM API request routing with automatic API key injection
+- Optional `lite` runtime that executes each command in a fresh, isolated
+  process and reclaims it when the command finishes (no long-lived per-sandbox
+  daemon)
 
 ## Architecture
 
@@ -54,13 +32,19 @@ this repository; an explicit request for it fails instead of falling back.
   - FastAPI app that manages sandbox lifecycle, policy loading, audit logs, and
     API routing.
 - `server/runtime`
-  - Runtime adapter layer. It selects an implementation from `sandbox_runtime`,
-    `JIUWENBOX_RUNTIME_PROFILE`, or the platform default.
-  - `bubblewrap`: translates each sandbox policy into a `bubblewrap` command line
-    and spawns it from the server process.
-  - `windows`: two-hop restricted-token launch, Job object, WFP egress control,
-    egress proxy, and NTFS ACLs.
-  - `conch`: reserved for the AgentOS cloud backend; not shipped in this repository.
+  - In-process runtime adapter that translates each sandbox policy into an
+    isolation command and spawns it directly from the server. Two backends are
+    available: the default `process` runtime keeps one long-lived `bubblewrap`
+    daemon per sandbox plus per-call background commands; the optional `lite`
+    runtime uses a fresh one-shot process per command and reclaims it when the
+    command finishes. On Windows the default runtime is `windows`: a two-hop
+    restricted-token launch, a Job object, WFP egress control, an egress proxy,
+    and NTFS ACLs. `lite` and `conch` run only when the request or
+    `JIUWENBOX_RUNTIME_PROFILE` asks for them.
+- `server/proxy_manager`
+  - Manages inference privacy proxies for LLM API routing with API key injection.
+- `server/policy_reader`
+  - Shared policy file reader for sandbox and proxy managers.
 - `supervisor`
   - Policy-to-isolation translation helpers (`bubblewrap` argv builder,
     Landlock payload, seccomp filter, cgroup/network setup, and the Windows
@@ -76,16 +60,17 @@ this repository; an explicit request for it fails instead of falling back.
 
 ## Requirements
 
-| Platform | Requirements |
-| --- | --- |
-| Linux | Python 3.11+, `bubblewrap`; `network.mode: isolated` needs `iproute2`, `iptables`, `nftables`; Landlock and seccomp need kernel support |
-| Windows | Windows x64; a one-time administrator setup for accounts, WFP, and ACLs; Python 3.11+ |
-
+- Linux, or Windows x64
+- Python 3.11+
+- Windows: a one-time administrator setup for the sandbox account, WFP, and NTFS ACLs
+- `bubblewrap`
+- `iproute2`, `iptables`, and `nftables` when `network.mode: isolated` is used
 - `NET_ADMIN` capability and `net.ipv4.ip_forward=1` on the host when isolated
   mode uses uplink egress
+- Kernel support for Landlock and seccomp when those features are enabled
 - `nodejs` if JavaScript execution is needed
-- Concurrent sandbox creation waits for the xtables lock, so iptables races do
-  not fail the create
+- For the `lite` runtime: `bubblewrap`, a host Python interpreter, and libseccomp;
+  user-namespace support in the kernel (see [Lite runtime](#lite-runtime))
 
 On Ubuntu:
 
@@ -96,7 +81,13 @@ sudo apt-get install -y bubblewrap iproute2 iptables nftables python3-pip python
 
 ## Runtime selection and Windows
 
-The runtime is selected as described in [Core concepts](#core-concepts).
+| Priority | Source | Notes |
+| --- | --- | --- |
+| 1 | `sandbox_runtime` in the create request | Explicit per-sandbox choice |
+| 2 | `JIUWENBOX_RUNTIME_PROFILE` | Service-level default |
+| 3 | Platform default | `windows` on Windows, `bubblewrap` on Linux |
+
+`lite` and `conch` start only when a request or `JIUWENBOX_RUNTIME_PROFILE` names them.
 
 `GET /api/v1/capabilities` reports each runtime's availability and capability
 set: local PID, background jobs, fast file IO, recursive search, filesystem ACL,
@@ -158,18 +149,16 @@ The Linux-only `process`, `namespace`, `capabilities`, `landlock`, `syscall`,
 > Linux `filesystem_policy.read_only` maps to Windows `deny_write`, and
 > `read_write` maps to ACL allow.
 
-Runtime and network environment variables:
-
 | Variable | Default | Notes |
 | --- | --- | --- |
-| `JIUWENBOX_RUNTIME_PROFILE` | Platform default | Service-level default runtime: `bubblewrap` / `windows` / `conch` |
+| `JIUWENBOX_RUNTIME_PROFILE` | Platform default | Service-level default runtime: `bubblewrap` / `windows` / `lite` / `conch` |
 | `JIUWENBOX_SOFT_DELETE` | Unset | Set to `1` to enable Windows soft delete |
-| `JIUWENBOX_IPTABLES_LOCK_WAIT_TIME` | `5` | Seconds passed to `iptables -w` on Linux |
+| `JIUWENBOX_IPTABLES_LOCK_WAIT_TIME` | `5` | Seconds passed to `iptables -w` on Linux. `0` or an invalid value drops `-w` |
 
 ## Install From Source
 
 ```bash
-cd jiuwenbox
+cd jiuwenswarm/jiuwenbox
 uv venv
 source .venv/bin/activate
 uv sync
@@ -191,7 +180,7 @@ After installing the wheel, start with the bundled default policy:
 ```bash
 sudo ./.venv/bin/jiuwenbox-server
 # or
-sudo ./.venv/bin/python -m uvicorn jiuwenbox.server.app:app --host 0.0.0.0 --port 8321 --log-level debug
+sudo ./.venv/bin/python -m uvicorn jiuwenbox.server.app:app --host <HTTP_IP_ADDRESS> --port <PORT> --log-level debug
 ```
 
 To use a different policy or port, set `JIUWENBOX_POLICY_PATH` to an **absolute**
@@ -200,7 +189,7 @@ path (or, from a dev tree, `src/jiuwenbox/configs/<name>.yaml`):
 ```bash
 sudo env \
   JIUWENBOX_POLICY_PATH="/absolute/path/to/policy.yaml" \
-  ./.venv/bin/python -m uvicorn jiuwenbox.server.app:app --host 0.0.0.0 --port 9000 --log-level debug
+  ./.venv/bin/python -m uvicorn jiuwenbox.server.app:app --host <HTTP_IP_ADDRESS> --port <PORT> --log-level debug
 ```
 
 ### Docker Start
@@ -208,7 +197,7 @@ sudo env \
 Build the image:
 
 ```bash
-cd jiuwenbox/scripts
+cd jiuwenswarm/jiuwenbox/scripts
 sudo ./build_docker.sh
 ```
 
@@ -216,6 +205,74 @@ Run with the default policy:
 
 ```bash
 sudo ./run_docker.sh
+```
+
+### Lite container image
+
+For `runtime: lite`, use the standard image built by `docker/Dockerfile`: it
+already includes the `bubblewrap` toolchain and installs Python dependencies
+system-wide, so Lite commands work inside the container without manual
+dependency-path fixes.
+
+Build it from the `jiuwenbox` directory:
+
+```bash
+cd jiuwenswarm/jiuwenbox
+docker build -t jiuwenbox:lite .
+```
+
+This adapter requires the enclio engine from !11101. Until !11101 is merged
+into `develop`, build the image from a working tree that also contains enclio
+(for example a local test branch that merges !11101); otherwise the image
+starts but Lite commands fail at import time.
+
+Prepare a policy with `runtime: lite` at the top level (see
+[Enabling it](#enabling-it)), then run over HTTP:
+
+```bash
+docker run --rm \
+  --name jiuwenbox-lite \
+  --security-opt seccomp=unconfined \
+  --security-opt apparmor=unconfined \
+  --security-opt systempaths=unconfined \
+  -v /absolute/path/to/code-agent-lite.yaml:/app/configs/code-agent-lite.yaml:ro \
+  -e JIUWENBOX_POLICY_PATH=/app/configs/code-agent-lite.yaml \
+  -p 8321:8321 \
+  jiuwenbox:lite
+```
+
+The three `--security-opt` flags only relax the container's seccomp, AppArmor
+and system-path checks so that the nested isolation can start. Do **not** add
+`--privileged`, `--cap-add SYS_ADMIN`, or `--cap-add NET_ADMIN`; the lite
+runtime does not need them.
+
+For a same-container UDS deployment, mount a socket directory and override
+`JIUWENBOX_LISTEN`:
+
+```bash
+mkdir -p /tmp/jiuwenbox-sock
+
+docker run --rm \
+  --name jiuwenbox-lite \
+  --security-opt seccomp=unconfined \
+  --security-opt apparmor=unconfined \
+  --security-opt systempaths=unconfined \
+  -v /tmp/jiuwenbox-sock:/run/jiuwenbox \
+  -v /absolute/path/to/code-agent-lite.yaml:/app/configs/code-agent-lite.yaml:ro \
+  -e JIUWENBOX_LISTEN=unix:///run/jiuwenbox/jiuwenbox.sock \
+  -e JIUWENBOX_POLICY_PATH=/app/configs/code-agent-lite.yaml \
+  jiuwenbox:lite
+```
+
+For two-container HTTP, attach both containers to the same user-defined bridge
+network and point the client at `http://jiuwenbox-lite:8321`. Only the
+jiuwenbox container needs the three `--security-opt` flags above.
+
+Verify the endpoint:
+
+```bash
+curl http://127.0.0.1:8321/health
+jiuwenbox --base-url http://127.0.0.1:8321 sandbox ls
 ```
 
 ### Unix Domain Socket Deployment
@@ -229,7 +286,7 @@ conflicts.
 Listen address is controlled by a single env var:
 
 ```bash
-JIUWENBOX_LISTEN=http://0.0.0.0:8321               # default
+JIUWENBOX_LISTEN=http://<HTTP_IP_ADDRESS>:<PORT>               # default
 JIUWENBOX_LISTEN=unix:///run/jiuwenbox/jiuwenbox.sock  # switch to UDS (absolute path required)
 ```
 
@@ -258,11 +315,9 @@ sudo env \
 ```
 
 `run_docker.sh` skips the management-API TCP port mapping under UDS mode and
-bind-mounts the host socket directory into the container; **the inference
-privacy proxy port `${JIUWENBOX_PROXY_PORT:-8322}` is still mapped as TCP**
-because the inference privacy proxy is an independent TCP listener. The
-inference privacy proxy only listens when the policy sets `listen_port > 0`;
-the default `0` disables it, so no proxy port is opened in that case.
+bind-mounts the host socket directory into the container; **the proxy port
+`${JIUWENBOX_PROXY_PORT:-8322}` is still mapped as TCP** because the
+Inference Privacy Proxy is an independent TCP listener.
 
 Reach the server:
 
@@ -272,7 +327,7 @@ jiuwenbox --base-url unix:///tmp/jiuwenbox-sock/jiuwenbox.sock health
 JIUWENBOX_URL=unix:///tmp/jiuwenbox-sock/jiuwenbox.sock jiuwenbox sandbox ls
 
 # pytest in dual transport mode (operator launches the matching server first)
-pytest tests/integration --server-endpoint=http://127.0.0.1:8321
+pytest tests/integration --server-endpoint=http://<HTTP_IP_ADDRESS>:<PORT>
 pytest tests/integration --server-endpoint=unix:///tmp/jiuwenbox-sock/jiuwenbox.sock
 ```
 
@@ -280,7 +335,7 @@ UDS-related env vars:
 
 | Variable | Default | Notes |
 | --- | --- | --- |
-| `JIUWENBOX_LISTEN` | `http://0.0.0.0:8321` | Management API listen URI; accepts `http://host:port` or `unix:///abs/socket/path`. |
+| `JIUWENBOX_LISTEN` | `http://<HTTP_IP_ADDRESS>:<PORT>` | Management API listen URI; accepts `http://host:port` or `unix:///abs/socket/path`. |
 | `JIUWENBOX_UDS_MODE` | `0666` | UDS socket file permissions (octal string). The Docker default is permissive so a non-root host user can connect; for multi-tenant / hardened deployments set `0660` and pass `docker run --user $(id -u):$(id -g)`. |
 | `JIUWENBOX_UDS_HOST_DIR` | `/tmp/jiuwenbox-sock` | Host directory bind-mounted by `run_docker.sh` to expose the socket. |
 | `JIUWENBOX_UDS_CONTAINER_DIR` | `/run/jiuwenbox` | Container-side mount point; must match the directory in `JIUWENBOX_LISTEN`'s socket path. |
@@ -302,7 +357,7 @@ JIUWENBOX_API_TOKEN=$JIUWENBOX_API_TOKEN jiuwenbox-server
 export JIUWENBOX_API_TOKEN=$JIUWENBOX_API_TOKEN
 jiuwenbox health
 
-curl -H "Authorization: Bearer $JIUWENBOX_API_TOKEN" http://127.0.0.1:8321/health
+curl -H "Authorization: Bearer $JIUWENBOX_API_TOKEN" http://<HTTP_IP_ADDRESS>:<PORT>/health
 ```
 
 | Variable / flag | Notes |
@@ -326,13 +381,34 @@ into per-sandbox **audit log** persistence. Files are **kept after the
 sandbox is gone**, which is the shape you want for offline inspection,
 log shipping, or postmortem debugging.
 
-> Note: the historical per-sandbox `runtime.log` and `runtime.bg-N.log`
-> files (raw daemon and background-exec stdout/stderr) were removed.
-> The audit log already carries the truncated per-command stdout/stderr,
-> which has proven to be enough for routine debugging while letting us
-> drop a class of "two files for the same thing" foot-guns. If you do
-> need the full raw byte stream, run the container with `docker run -it`
-> so the bwrap output streams to your terminal.
+Supervisor raw daemon and background-process output can be redirected through
+top-level `stdout` / `stderr` fields on `POST /api/v1/sandboxes`:
+
+```json
+{
+  "stdout": "/opt/adx/logs/runtime/agent.out",
+  "stderr": "/opt/adx/logs/runtime/agent.err"
+}
+```
+
+Omitted fields default to empty strings. For redirection, prepare a dedicated
+directory owned by the management service. Paths must be directly under
+`JIUWENBOX_RUNTIME_LOG_DIR` (default `/opt/adx/logs/runtime`, or
+`/var/log/agentos/adx_sessions/runtime` for the AgentOS profile). If ADX uses
+a custom `runtime_logs.directory`, configure the same value on Jiuwenbox.
+The directory must not be group- or world-writable. Files use mode `0600` when
+created and must be regular, service-owned files without symlinks or hard
+links. The daemon receives write-only output descriptors. Use a separate
+log pair for each sandbox. Redirected launches bypass parked warm slots.
+
+Background commands inherit only the configured streams. Unconfigured background
+streams remain discarded; synchronous `exec` still returns its captured output.
+Background status responses keep `stdout` and `stderr` empty; read the host files
+for raw output. The create/start path retains startup diagnostics and reads only
+bytes appended by this launch, ignoring old ready markers. The parent closes its
+file descriptors after readiness; long-running descendants keep writing.
+Jiuwenbox does not rotate these files; configure retention externally after
+termination. This feature applies to Supervisor, not the Conch adapter.
 
 Every operation produces **a single row** in the audit JSONL, emitted
 after the call returns so the payload carries both intent (command,
@@ -407,6 +483,7 @@ not enabled.
 | --- | --- | --- |
 | `version` | `1` | Policy schema version. Only `1` is supported today. |
 | `name` | `"default"` | Human-readable name shown by the policy API. |
+| `runtime` | `process` | Execution backend: `process` (default, long-lived daemon per sandbox) or `lite` (fresh one-shot process per command). See [Lite runtime](#lite-runtime). |
 | `environment` | `{}` | Environment variables injected into every process inside the sandbox. |
 
 #### `filesystem_policy`
@@ -415,15 +492,11 @@ not enabled.
 | --- | --- |
 | `directories` | Directories created by the server and bound into the sandbox for its lifecycle. Each entry may be a `"/path"` string or a `{ path, permissions }` object (`permissions` is octal, e.g. `"0755"`). |
 | `files` | Empty files created by the server and bound into the sandbox. Same shape as `directories`, with optional `permissions`. |
-| `read_only` | Sandbox-visible paths granted read-only access. These entries do not mount host paths by themselves; pair them with `bind_mounts` / `directories`. |
-| `read_write` | Sandbox-visible paths granted read-write access. Use `directories` or `bind_mounts` to make the paths exist inside the sandbox. |
-| `bind_mounts` | Explicit host-to-sandbox bind mounts with `host_path`, `sandbox_path`, and `mode` (`ro` / `rw`). `host_path` cannot be the literal `"*"`. |
+| `read_only` | Sandbox-visible paths granted read-only access. These entries do not mount host paths by themselves; pair them with `bind_mounts` / `directories`. On Windows this becomes an NTFS `deny_write` ACL. |
+| `read_write` | Sandbox-visible paths granted read-write access. Use `directories` or `bind_mounts` to make the paths exist inside the sandbox. On Windows this maps to an ACL allow. |
+| `bind_mounts` | Explicit host-to-sandbox bind mounts with `host_path`, `sandbox_path`, and `mode` (`ro` / `rw`). `host_path` cannot be the literal `"*"`. Entries that are absent or unresolvable on the current host (including dangling symlinks) are logged as warnings and skipped instead of failing the sandbox start, so a default list may cover several distro layouts. |
 | `bind_root_entries` | Bind every **first-level** child under `host_root` to `sandbox_path/{name}`. Supports `mode`, `include_hidden` (hidden entries excluded by default), and `exclude` (fnmatch globs). Useful for bulk-mounting immediate children of `/usr` and similar trees. |
 | `device` | Device nodes exposed inside the sandbox with `bwrap --dev-bind`; each item has `host_path` and `sandbox_path`. |
-
-Note on `read_only`: on Linux it is a read-only bind mount (the path still has
-to exist through `bind_mounts` / `directories`); on Windows it becomes an NTFS
-`deny_write` ACL. `read_write` maps to ACL allow on Windows.
 
 #### `process`
 
@@ -533,7 +606,7 @@ not affect isolation and are returned for display only.
 
 | Field | Default | Notes |
 | --- | --- | --- |
-| `idle_timeout` | `null` (disabled) | Maximum idle duration in seconds. `null` / `0` / negative disables reaping. Idle means time since the last exec / file IO / list-dir API call; `get_sandbox` / `list_sandboxes` / `get_logs` do not refresh the timer. |
+| `idle_timeout` | `null` (disabled) | Maximum idle duration in seconds. `null` / `0` / negative disables reaping. A sandbox is considered idle only when no operation (exec / background exec / background job query, list, or kill / file IO / list-dir / search) is in flight, no background job is running, and the last activity (including operation or background job completion) is older than `idle_timeout`; `get_sandbox` / `list_sandboxes` / `get_logs` do not refresh the timer. |
 | `idle_check_interval` | `60` | Reaper poll interval in seconds. Must be `> 0`. |
 
 #### `inference_privacy_proxies`
@@ -650,8 +723,8 @@ network:
     allowed_domains: []
     blocked_domains: []
     allowed_ips:
-      - "127.0.0.1/32"
-      - "::1/128"
+      - "<HTTP_IP_ADDRESS>/<MASK>"
+      - "::1/<MASK>"
     blocked_ips: []
     allowed_ports:
       - 443
@@ -663,35 +736,100 @@ network:
     allowed_domains: []
     blocked_domains: []
     allowed_ips:
-      - "127.0.0.1/32"
-      - "::1/128"
+      - "<HTTP_IP_ADDRESS>/<MASK>"
+      - "::1/<MASK>"
     blocked_ips: []
     allowed_ports: []
     blocked_ports:
       - 22
 ```
 
-## HTTP API
+## Lite runtime
 
-Full fields and examples are in [`docs/jiuwenbox_server_api.md`](docs/jiuwenbox_server_api.md). Current routes:
+The default `process` runtime keeps one long-lived daemon per sandbox and runs
+background commands as additional child processes. The optional `lite` runtime
+takes a different approach: every command runs in a fresh isolated process that
+is reclaimed when the command finishes. A sandbox still has a stable id, a
+persistent workspace, and the same management API, but there is no resident
+process between calls. This suits workloads where each tool call is independent
+and you prefer a smaller, shorter-lived process footprint.
 
-| Path | Purpose |
-| --- | --- |
-| `GET /health`, `GET /api/v1/capabilities` | Liveness; runtime availability and capability probe |
-| `POST/GET /api/v1/sandboxes`, `GET/DELETE /api/v1/sandboxes/{id}` | Create, list, inspect, and delete sandboxes |
-| `POST /api/v1/sandboxes/{id}/start`, `stop`, `restart` | Start, stop, and restart |
-| `POST /api/v1/sandboxes/{id}/exec`, `exec_background` | Synchronous and background execution |
-| `GET /api/v1/sandboxes/{id}/background*` | Query, list, and kill background jobs |
-| `GET /api/v1/sandboxes/{id}/logs` | Audit log (empty by default; persisted only with `--save-logs`) |
-| `POST /api/v1/sandboxes/{id}/upload`, `GET .../download` | File transfer |
-| `GET /api/v1/sandboxes/{id}/files`, `search` | Directory listing and glob search |
-| `POST /api/v1/sandboxes/{id}/file-snapshot` | Read a file or perform a conditional replace inside the sandbox |
-| `GET /api/v1/policies/{id}`, `GET/PUT /api/v1/timeout` | Policy inspection and idle-reaper settings |
-| `/api/v1/proxies/*` | Inference privacy proxy management |
-| `/mcp` | MCP Streamable HTTP endpoint |
+### Enabling it
 
-`file-snapshot` lets a caller read or safely replace a file inside the sandbox
-without exec, so it cannot clobber another writer. It has two operations:
+Add `runtime: lite` to the **top level of the effective policy file** — the file
+you pass via `JIUWENBOX_POLICY_PATH`, or the one resolved from
+`sandbox.policy_file` when jiuwenswarm spawns the server. There is no CLI flag or
+environment variable for this switch.
+
+```yaml
+version: 1
+name: code-agent-lite
+runtime: lite
+filesystem_policy:
+  directories:
+    - path: "/srv/workspaces/project"
+      permissions: 0o700
+network:
+  mode: isolated
+  egress:
+    default: deny
+    allowed_domains:
+      - "api.example.com"
+```
+
+The sandbox id must still be supplied through the normal create/exec API; the
+policy field only selects the backend. An explicit `sandbox_runtime` value on a
+create request takes precedence over the policy field. Accepted values are
+`bwrap` (the default `process` runtime), `conch`, and `lite`.
+
+### Behavior worth knowing
+
+- One-shot execution: each `exec` builds a fresh isolation process; there is no
+  warm pool and no daemon to keep alive between calls.
+- Persistent files: the sandbox workspace is created on the host and reused
+  across commands, so file changes made by one command are visible to the next.
+  Files outside the authorized policy are not visible inside the sandbox.
+- Network: `network.mode` is passed through unchanged. `isolated` uses the
+  policy's egress allow-list; `host` shares the host network namespace, in which
+  case in-sandbox egress/ingress rules are not installed (as with the default
+  runtime). Use `isolated` when you need egress restrictions.
+- Capabilities and LSM: the lite runtime does not ask for extra Linux
+  capabilities. In container deployments you may need to relax seccomp,
+  AppArmor, and system-path restrictions so that the nested isolation can start;
+  see [Lite container image](#lite-container-image) for the exact container-side
+  setup.
+- State: sandboxes created with this backend are recorded with `runtime=lite`
+  and no daemon pid. Existing sandboxes keep the backend chosen at creation
+  time; changing the policy affects newly created sandboxes only.
+
+### Host configuration
+
+| Env var | Default | Description |
+| --- | --- | --- |
+| `JIUWENBOX_LITE_BWRAP` | `bwrap` on `PATH`, else `/usr/bin/bwrap` | Path to the `bubblewrap` binary. |
+| `JIUWENBOX_LITE_SANDBOX_PYTHON` | `/usr/bin/python3` | Python interpreter made available inside the sandbox. |
+| `JIUWENBOX_LITE_BACKING_ROOT` | `/tmp/jiuwenbox-lite-runs-<uid>` | Host directory holding per-run backing data, including per-sandbox workspaces; must be writable by the server. |
+
+### Verifying the setup
+
+With a policy that sets `runtime: lite` loaded by the server, create a sandbox
+and run a command through the normal API or CLI:
+
+```bash
+jiuwenbox sandbox create          # inspect the returned id
+jiuwenbox sandbox exec "<id>" -- /bin/pwd
+```
+
+The status file under `~/.jiuwenbox/sandboxes/` should show `"runtime": "lite"`
+and no pid. For container deployments, start from
+[Lite container image](#lite-container-image) instead of the default image. For
+the full case matrix (lite adapter, HTTP layer, and container topologies), see
+`tests/manual/lite_e2e_matrix.py` in the source tree.
+
+## File snapshot
+
+`POST /api/v1/sandboxes/{id}/file-snapshot` reads or conditionally replaces a
+file inside the sandbox without exec, so it cannot clobber another writer.
 
 | Operation | Behavior |
 | --- | --- |
@@ -705,7 +843,7 @@ must be absolute and must not traverse symlinks or reparse points. The per-file
 limit is 256 MiB. The bubblewrap and Windows runtimes support this capability.
 Runtimes without this capability return `unsupported`.
 
-## Enabling jiuwenbox from jiuwenswarm config
+## Enabling jiuwenbox from jiuwenswarm's config file
 
 jiuwenswarm decides **whether the sandbox is on, which jiuwenbox to talk to, whether to spawn its own jiuwenbox subprocess, and which policy file to use** via the `sandbox` section of its `config.yaml`. The TUI's `/sandbox` command writes back to the same section, so you can also pre-populate it by hand.
 
@@ -715,18 +853,22 @@ jiuwenswarm decides **whether the sandbox is on, which jiuwenbox to talk to, whe
 sandbox:
   # -- Endpoint & type --
   url: "http://127.0.0.1:8321"      # jiuwenbox HTTP endpoint; TCP uses http://, UDS uses unix:///abs/socket/path
+                                    # When host is omitted, internal spawn defaults to 127.0.0.1; an explicit host (incl. 0.0.0.0) is kept as-is
   type: "jiuwenbox"                 # sandbox provider name; currently only "jiuwenbox"
 
   # -- Startup & policy --
-  startup_mode: "internal"          # internal = jiuwenswarm spawns jiuwenbox-server; external = you start it yourself
+  startup_mode: "internal"          # internal = agent-server spawns jiuwenbox-server; external = you start it yourself
   policy_file: "code-agent-policy.yaml"   # bare name -> jiuwenbox/configs/<name>; otherwise an absolute / explicit path
   preserve_file_sharing_mode: "mount"     # only `mount` is supported; any other value is rejected
+
+  # -- API auth (optional; mutually exclusive) --
+  token: ""                         # fixed Bearer token; injected via JIUWENBOX_API_TOKEN
+  use_random_token: false           # true = generate one random token per agent-server process (not persisted); internal only
 
   # -- Runtime (also managed by the /sandbox TUI command) --
   enabled: true                     # whether sandbox mode is on
   excluded_commands:                # shell globs whose matches run locally instead of in the sandbox
     - "git *"
-  fallback_on_failure: false        # fall back to local execution when jiuwenbox exec errors (non-zero exit does not fall back)
   files:                            # user-configured write policy; auto-managed paths are injected by the server, no need to repeat them here
     allow: []
     deny: []
@@ -736,19 +878,20 @@ Field reference:
 
 | Field | Values | Default | Notes |
 | --- | --- | --- | --- |
-| `sandbox.url` | URL string | `http://127.0.0.1:8321` | jiuwenbox management API endpoint. TCP: `http://host:port`; UDS: `unix:///abs/socket/path` (mirrors `JIUWENBOX_LISTEN`). |
+| `sandbox.url` | URL string | `http://127.0.0.1:8321` | jiuwenbox management API endpoint. TCP: `http://host:port`; UDS: `unix:///abs/socket/path` (mirrors `JIUWENBOX_LISTEN`). **No explicit host** (missing/empty url or unparseable hostname) → internal spawn binds `127.0.0.1`. **Explicit host** (including `0.0.0.0` or a LAN IP) is used as-is and never rewritten. |
 | `sandbox.type` | string | `jiuwenbox` | Sandbox provider name. Currently jiuwenswarm only wires up `jiuwenbox`. |
-| `sandbox.startup_mode` | `internal` / `external` | `internal` | `internal`: jiuwenswarm spawns `jiuwenbox-server` at boot and persists the effective `url` (auto-picks a free port if the configured one is busy). `external`: jiuwenswarm never touches jiuwenbox; you must start it yourself per the top of this README. |
-| `sandbox.policy_file` | filename or path | `code-agent-policy.yaml` | Bare filename → resolved relative to `jiuwenbox/configs/`; otherwise expanded (`~`, `$VAR`) and used verbatim. **Only honored under `startup_mode=internal`**; in `external` mode the policy is chosen by whoever started jiuwenbox-server (via `JIUWENBOX_POLICY_PATH`). |
+| `sandbox.startup_mode` | `internal` / `external` | `internal` | `internal`: agent-server spawns `jiuwenbox-server` at boot and persists the effective `url` (auto-picks a free port if the configured one is busy). `external`: agent-server never touches jiuwenbox; you must start it yourself per the top of this README. |
+| `sandbox.policy_file` | filename or path | `code-agent-policy.yaml` | Bare filename → resolved relative to `jiuwenbox/configs/`; otherwise expanded (`~`, `$VAR`) and used verbatim. **Only honored under `startup_mode=internal`**; in `external` mode the policy is chosen by whoever started jiuwenbox-server (via `JIUWENBOX_DEFAULT_POLICY_PATH`). |
 | `sandbox.preserve_file_sharing_mode` | `mount` | `mount` | Intrinsic files (`AGENT.md` etc.) and `project_dir` are bind-mounted, with `project_dir/config/config.yaml` auto-added to `deny_write`. Writing any other value is rejected. |
+| `sandbox.token` | string | `""` | Fixed Bearer token between jiuwenswarm and jiuwenbox. When non-empty, injected via `JIUWENBOX_API_TOKEN`; clients must send `Authorization: Bearer <token>`. **Mutually exclusive** with `use_random_token`. |
+| `sandbox.use_random_token` | bool | `false` | When `true`, generates one random token for the agent-server process lifetime (**not written back** to `sandbox.token`) and injects it into both parent and child. Only valid with `startup_mode=internal`; configuring both this and `token` raises an error. |
 | `sandbox.enabled` | bool | `false` | When true, agent rebuilds route tools through the sandbox provider; toggled by `/sandbox enable`. |
-| `sandbox.excluded_commands` | list[str] | `[]` | Shell globs matched against the **full command string**; a match makes that single call run locally instead of in the sandbox. |
-| `sandbox.fallback_on_failure` | bool | `false` | Fall back to host-local execution when `jiuwenbox exec` errors (connection failure, daemon unavailable). A non-zero exit inside the sandbox does not trigger a fallback. |
-| `sandbox.files.allow` / `sandbox.files.deny` | list | `[]` | User-configured write policy. The effective set shown by `/sandbox status` is `auto_managed ∪ user_configured`; see the `/sandbox` design doc in the jiuwenswarm repository. |
+| `sandbox.excluded_commands` | list[str] | `[]` | Shell globs matched per **simple-command leaf**. All matches → whole command on host; no matches → whole command in sandbox; mixed → local bash orchestrates control flow and wraps remote leaves with `jiuwenbox sandbox exec` (CLI required). Unsafe mixed forms run the whole original command in the sandbox. |
+| `sandbox.files.allow` / `sandbox.files.deny` | list | `[]` | User-configured write policy. The effective set shown by `/sandbox status` is `auto_managed ∪ user_configured`; see [the `/sandbox` command reference](../docs/en/SlashCommands.md). |
 
 ### Two typical deployment shapes
 
-#### Shape A: `startup_mode: internal` (jiuwenswarm spawns jiuwenbox for you)
+#### Shape A: `startup_mode: internal` (agent-server spawns jiuwenbox for you)
 
 Good for local development and single-host deployments. Drop this into `config.yaml`:
 
@@ -761,11 +904,12 @@ sandbox:
   enabled: true
 ```
 
-At boot jiuwenswarm will:
+At boot the agent-server will:
 
 1. Resolve `policy_file` to a host absolute path (bare name → `jiuwenbox/configs/<name>`; otherwise expand `~` / `$VAR` and use as-is).
-2. Probe the port in `url`; if taken, switch to a free one and persist the new `url` back into `config.yaml`, so `/sandbox status` shows the real port.
-3. Spawn `jiuwenbox-server` with the resolved policy path. On failure, jiuwenswarm logs the last 10 lines of stderr; you can retry from the TUI via `/sandbox enable`.
+2. Probe the port in `url`; if taken, switch to a free one and persist the new `url` back into `config.yaml`, so `/sandbox status` shows the real port. When no host is configured, bind defaults to `127.0.0.1`.
+3. Resolve `sandbox.token` / `sandbox.use_random_token`, inject the Bearer token via `JIUWENBOX_API_TOKEN` into the child, and sync it onto the agent-server process env (so provider / CLI clients send `Authorization`).
+4. Spawn `jiuwenbox-server` with the resolved policy path and `JIUWENBOX_LISTEN`. On failure, agent-server logs the last 10 lines of stderr; you can retry from the TUI via `/sandbox enable`.
 
 #### Shape B: `startup_mode: external` (you start jiuwenbox-server yourself)
 
@@ -773,13 +917,13 @@ Good when jiuwenbox lives on a different host / container, or when jiuwenswarm s
 
 ```yaml
 sandbox:
-  url: "http://10.0.0.5:8321"   # or unix:///run/jiuwenbox/jiuwenbox.sock
+  url: "http://<HTTP_IP_ADDRESS>:<PORT>"   # example; replace with your host or unix:///run/jiuwenbox/jiuwenbox.sock
   type: "jiuwenbox"
   startup_mode: "external"
   enabled: true
 ```
 
-Under this mode jiuwenswarm **does not** try to spawn jiuwenbox, and `sandbox.policy_file` has **no effect** (the policy is whatever you passed to `jiuwenbox-server` via `JIUWENBOX_POLICY_PATH`). See [`Start The Server`](#start-the-server) and [`Unix Domain Socket Deployment`](#unix-domain-socket-deployment) above for how to start jiuwenbox-server in TCP or UDS mode.
+Under this mode agent-server **does not** try to spawn jiuwenbox, and `sandbox.policy_file` has **no effect** (the policy is whatever you passed to `jiuwenbox-server` via `JIUWENBOX_DEFAULT_POLICY_PATH`). See [`Start The Server`](#start-the-server) and [`Unix Domain Socket Deployment`](#unix-domain-socket-deployment) above for how to start jiuwenbox-server in TCP or UDS mode.
 
 For cross-host setups, the jiuwenbox host has to be able to reach jiuwenswarm's intrinsic agent files on the same host paths: `preserve_file_sharing_mode` is now fixed to `mount`, so jiuwenswarm bind-mounts the intrinsic files (`AGENT.md`, `HEARTBEAT.md`, `IDENTITY.md`, `SOUL.md`, `USER.md`, `memory/daily_memory/`) and `project_dir` into the sandbox. Make the relevant directories visible on the jiuwenbox machine (via shared filesystem, container volume, etc.) and confirm the policy allows writes into them (the bundled `jiuwenbox/configs/code-agent-policy.yaml` already does).
 
@@ -796,7 +940,7 @@ returns the result.
 
 ```bash
 JIUWENBOX_POLICY_PATH=/path/to/default-policy.yaml \
-python -m uvicorn jiuwenbox.server.app:app --host 0.0.0.0 --port 8321 --log-level debug
+python -m uvicorn jiuwenbox.server.app:app --host <HTTP_IP_ADDRESS> --port <PORT> --log-level debug
 ```
 
 ### OpenCode configuration
@@ -815,13 +959,13 @@ python -m uvicorn jiuwenbox.server.app:app --host 0.0.0.0 --port 8321 --log-leve
 
 ### External IP deployment
 
-When JiuwenBox is deployed on an external IP (not `localhost` / `127.0.0.1`),
+When JiuwenBox is deployed on an external IP (not `localhost` / `<HTTP_IP_ADDRESS>`),
 set `JIUWENBOX_MCP_ALLOWED_HOSTS` to allow the client host:
 
 ```bash
-JIUWENBOX_MCP_ALLOWED_HOSTS=10.0.0.5,10.0.0.5:8321 \
+JIUWENBOX_MCP_ALLOWED_HOSTS=<HTTP_IP_ADDRESS>,<HTTP_IP_ADDRESS>:<PORT> \
 JIUWENBOX_POLICY_PATH=/path/to/default-policy.yaml \
-python -m uvicorn jiuwenbox.server.app:app --host 0.0.0.0 --port 8321 --log-level debug
+python -m uvicorn jiuwenbox.server.app:app --host <HTTP_IP_ADDRESS> --port <PORT> --log-level debug
 ```
 
 ### Notes
@@ -839,8 +983,8 @@ The inference privacy proxy enables secure LLM API access from edge servers:
 
 - Path-based routing to different LLM providers (OpenAI, Anthropic, custom)
 - Automatic API key injection (OpenAI `Authorization: Bearer`, Anthropic `X-Api-Key`)
-- Manageable through the REST API at runtime (create/start/stop/update/delete)
-- Configured via policy YAML or dynamically through the API
+- Hot-pluggable via REST API (create/start/stop/update/delete)
+- Configured via policy YAML or dynamically through API
 
 **Architecture**:
 
@@ -858,47 +1002,29 @@ When the policy YAML file **only configures `inference_privacy_proxies`** (top-l
 
 - The sandbox subsystem is skipped entirely (no `ProcessRuntime`, no zombie reaper, no idle reaper).
 - `GET /health` keeps working and reports `sandboxes_active = 0`.
-- Sandbox-side routes (`/api/v1/sandboxes/*`, `/api/v1/policies/*`, `/api/v1/timeout`) return `503 Service Unavailable` because the startup policy has no sandbox configuration.
-- The inference privacy proxy routes (`/api/v1/proxies/*`) and the proxy itself work normally.
+- Sandbox-side routes (`/api/v1/sandboxes/*`, `/api/v1/policy/*`) return `503 Service Unavailable` until the policy file adds sandbox configuration.
+- The proxy routes (`/api/v1/proxy/*`) and the inference proxy itself work normally.
 
-The startup log emits `Proxy-only policy detected (no sandbox config); skipping sandbox subsystem startup`, followed by `Inference privacy proxy listening on http://<host>:<port>` so operators can verify the listener address at a glance. The policy is loaded only at startup, so to leave proxy-only mode you must add sandbox configuration to the policy file and restart the server.
+The startup log emits `Proxy-only policy detected (no sandbox config); skipping sandbox subsystem startup`, followed by `Inference privacy proxy listening on http://<host>:<port>` so operators can verify the listener address at a glance.
 
 See the reference config at [`src/jiuwenbox/configs/inference-policy.yaml`](src/jiuwenbox/configs/inference-policy.yaml) (installed as `jiuwenbox/configs/inference-policy.yaml`).
 
 ### Proxy Configuration
 
-A runnable policy file (a file containing only this section starts in
-proxy-only mode):
+Policy YAML configuration schema:
 
 ```yaml
-version: 1
-name: "inference-policy"
-
 inference_privacy_proxies:
-  listen_host: "127.0.0.1"   # valid IP address; required when listen_port > 0
-  listen_port: 8080          # 0 disables the proxy
+  listen_host: ipaddress, IP address to bind  # MUST
+  listen_port: number, listen port             # MUST, non-zero enables proxy
+
+  # OPTIONAL, can be managed via REST API after startup
   routes:
-    - path_prefix: "openai"
-      target_endpoint: "https://api.openai.com"
-      api_key: "sk_sandbox_managed_openai_key"
-      skip_cert_verify: false
+   - path_prefix: str, path name for forwarding rule
+      target_endpoint: URL, target endpoint
+      api_key: str, api key to inject when forwarding
+      skip_cert_verify: boolean, skip cert verify for self-signed https targets, debug only
 ```
-
-| Field | Type | Required | Notes |
-| --- | --- | --- | --- |
-| `listen_host` | string (IP address) | yes when `listen_port > 0` | Address to bind |
-| `listen_port` | integer | yes | `0` disables the proxy; a non-zero port enables it |
-| `routes[].path_prefix` | string | yes | Single-level path prefix, e.g. `openai` or `/openai`; root `/` is rejected |
-| `routes[].target_endpoint` | string (URL) | yes | `http` or `https` upstream base URL |
-| `routes[].api_key` | string | no | Key injected when forwarding |
-| `routes[].skip_cert_verify` | boolean | no | Skip certificate verification for self-signed HTTPS targets; debug only |
-
-Routes can also be managed through the REST API after startup.
-
-### URL Routing
-
-`http://<listen_host>:<listen_port>/<path_prefix>/<api_path>` is forwarded to
-`<target_endpoint>/<api_path>`.
 
 ### API Key Injection
 
@@ -907,44 +1033,43 @@ Routes can also be managed through the REST API after startup.
 
 ### Configuration Example
 
-`Note: The network endpoints https://api.openai.com and http://192.168.1.100:9000 are examples only`
+`Note: The network endpoints https://api.openai.com and http://<IP_ADDRESS>:9000 are examples only`
 
 #### Policy YAML Example
 
 ```yaml
-version: 1
-name: "inference-policy"
-
 inference_privacy_proxies:
-  listen_host: "127.0.0.1"
+
+  listen_host: "<HTTP_IP_ADDRESS>"
   listen_port: 8080
+  
   routes:
     - path_prefix: "openai"
       target_endpoint: "https://api.openai.com"
-      api_key: "sk_sandbox_managed_openai_key"
-    - path_prefix: "custom"
-      target_endpoint: "http://192.168.1.100:9000"
-      api_key: "sk_sandbox_managed_custom_key"
+      api_key: "${OPENAI_API_KEY}"
+   - path_prefix: "custom"
+      target_endpoint: "http://<HTTP_IP_ADDRESS>:<PORT>"  # example only; replace with your endpoint
+      api_key: "${CUSTOM_LLM_API_KEY}"
 ```
 
-For edge servers, use `listen_host: "0.0.0.0"` to accept connections from all interfaces.
+For edge servers, use `listen_host: "<HTTP_IP_ADDRESS>"` to accept connections from all interfaces.
 
 #### Forwarding Example
 
 ```text
-Client request:  POST http://127.0.0.1:8322/openai/v1/chat/completions -H "Authorization: Bearer sk_fake_key"
-Proxy forwards:  POST https://api.openai.com/v1/chat/completions       -H "Authorization: Bearer sk_sandbox_managed_openai_key"
+Client request:  POST http://<HTTP_IP_ADDRESS>:<PORT>/openai/v1/chat/completions -H "Authorization: Bearer sk_fake_key"
+Proxy forwards:  POST https://api.openai.com/v1/chat/completions       -H "Authorization: Bearer <your-api-key>"
 
-Client request:  POST http://127.0.0.1:8322/custom/v1/chat/completions -H "Authorization: Bearer sk_fake_key"
-Proxy forwards:  POST http://192.168.1.100:9000/v1/chat/completions    -H "Authorization: Bearer sk_sandbox_managed_custom_key"
+Client request:  POST http://<HTTP_IP_ADDRESS>:<PORT>/custom/v1/chat/completions -H "Authorization: Bearer sk_fake_key"
+Proxy forwards:  POST http://<HTTP_IP_ADDRESS>:<PORT>/v1/chat/completions    -H "Authorization: Bearer <your-api-key>"
 ```
 
 #### jiuwenswarm Configuration Example
 
 | Config    | Old Value                     | New Value                          |
 | --------- | ----------------------------- | ---------------------------------- |
-| api_base  | http://192.168.1.100:9000/v1/ | http://127.0.0.1:8322/custom/v1/   |
-| api_key   | sk_sandbox_managed_custom_key | sk_fake_key                        |
+| api_base  | http://<HTTP_IP_ADDRESS>:<PORT>/v1/ | http://<HTTP_IP_ADDRESS>:<PORT>/custom/v1/   |
+| api_key   | <your-api-key> | sk_fake_key                        |
 
 ## Run Integration Tests
 
@@ -955,13 +1080,13 @@ jiuwenbox CLI. Use `--server-endpoint=URI` to switch between transports;
 flag to maintain in sync:
 
 ```bash
-# TCP (default, equivalent to --server-endpoint=http://127.0.0.1:8321; the
+# TCP (default, equivalent to --server-endpoint=http://<HTTP_IP_ADDRESS>:<PORT>; the
 # server should be launched with default-policy.yaml as its security policy)
 ./tests/test.sh default
 
 # Custom TCP listener (a bare host:port gets http:// prepended automatically)
-./tests/test.sh default --server-endpoint=http://127.0.0.1:18321
-./tests/test.sh default --server-endpoint=127.0.0.1:18321
+./tests/test.sh default --server-endpoint=http://<HTTP_IP_ADDRESS>:<PORT>
+./tests/test.sh default --server-endpoint=<HTTP_IP_ADDRESS>:<PORT>
 
 # UDS: pass the absolute socket path as a unix:// URL
 ./tests/test.sh default --server-endpoint=unix:///tmp/jiuwenbox.sock
@@ -969,14 +1094,14 @@ flag to maintain in sync:
 ```
 
 `test.sh` does **not** start the server; launch jiuwenbox first on the
-selected transport (TCP with `JIUWENBOX_LISTEN=http://0.0.0.0:8321` or a
+selected transport (TCP with `JIUWENBOX_LISTEN=http://<HTTP_IP_ADDRESS>:<PORT>` or a
 custom port, UDS with `JIUWENBOX_LISTEN=unix:///...`).
 
 Run specific test cases:
 
 ```bash
-python3 -m pytest tests/integration/test_server_api_default.py::TestPolicyEnforcement::test_network_mode_isolated_allows_external_http_requests -s --server-endpoint 127.0.0.1:8321
-python3 -m pytest tests/integration/test_server_api_default.py::TestPolicyEnforcement::test_network_mode_isolated_blocked_ip_rejects_egress -s --server-endpoint 127.0.0.1:8321
+python3 -m pytest tests/integration/test_server_api_default.py::TestPolicyEnforcement::test_network_mode_isolated_allows_external_http_requests -s --server-endpoint <HTTP_IP_ADDRESS>:<PORT>
+python3 -m pytest tests/integration/test_server_api_default.py::TestPolicyEnforcement::test_network_mode_isolated_blocked_ip_rejects_egress -s --server-endpoint <HTTP_IP_ADDRESS>:<PORT>
 ```
 
 ### MCP Integration Tests
@@ -987,7 +1112,7 @@ python3 -m pytest tests/integration/test_server_api_default.py::TestPolicyEnforc
 
 ```bash
 # TCP
-python3 -m pytest tests/integration/test_mcp_default.py -v --server-endpoint 127.0.0.1:8321
+python3 -m pytest tests/integration/test_mcp_default.py -v --server-endpoint <HTTP_IP_ADDRESS>:<PORT>
 
 # UDS
 python3 -m pytest tests/integration/test_mcp_default.py -v --server-endpoint=unix:///tmp/jiuwenbox.sock
@@ -1002,7 +1127,7 @@ command failure propagation, timeout clamping, and concurrent sessions.
 Run the office-workload performance suite:
 
 ```bash
-./tests/test.sh performance --server-endpoint 127.0.0.1:8321
+./tests/test.sh performance --server-endpoint <HTTP_IP_ADDRESS>:<PORT>
 ```
 
 Tune sandbox count, per-sandbox concurrency, and per-task loop count:
@@ -1012,7 +1137,7 @@ Tune sandbox count, per-sandbox concurrency, and per-task loop count:
   --sandbox-count 2 \
   --concurrency 16 \
   --loop 8 \
-  --server-endpoint 127.0.0.1:8321
+  --server-endpoint <HTTP_IP_ADDRESS>:<PORT>
 ```
 
 The script maps these arguments to environment variables used by the performance
@@ -1071,7 +1196,7 @@ jiuwenbox sandbox rm "$ID" --yes
 jiuwenbox policy get "$ID"
 
 # Proxies
-jiuwenbox proxy create --prefix /openai --target https://api.openai.com --api-key sk-xxx
+jiuwenbox proxy create --prefix /openai --target https://api.openai.com --api-key "$OPENAI_API_KEY"
 jiuwenbox proxy logs openai --lines 50
 ```
 
@@ -1079,7 +1204,7 @@ Global flags:
 
 | Flag | Default | Env var | Description |
 | --- | --- | --- | --- |
-| `--base-url` | `http://127.0.0.1:8321` | `JIUWENBOX_URL` | Server endpoint. Accepts `http://host:port` or `unix:///abs/socket/path` |
+| `--base-url` | `http://<HTTP_IP_ADDRESS>:<PORT>` | `JIUWENBOX_URL` | Server endpoint. Accepts `http://host:port` or `unix:///abs/socket/path` |
 | `--api-token` | _unset_ | `JIUWENBOX_API_TOKEN` | Bearer token; required when the server has auth enabled |
 | `--timeout` | `30` | `JIUWENBOX_TIMEOUT` | HTTP timeout seconds |
 | `--verbose / -v` | off | – | Debug logging on stderr |
@@ -1094,3 +1219,4 @@ exit code; `sandbox bg-exec` returns `3` when `started=false`.
 ## License
 
 Apache-2.0
+

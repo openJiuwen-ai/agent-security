@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import enum
+import ipaddress
 import os
 from pathlib import Path
 from typing import Literal
@@ -11,23 +12,12 @@ from typing import Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from jiuwenbox.supervisor.daemon_ipc import SANDBOX_IP_ENV
+
 
 def _expand_path(value: str) -> str:
-    """Expand ``~`` and environment variables without requiring the path to exist.
-
-    A POSIX absolute path such as ``/usr/lib`` must stay unchanged on Windows.
-    ``Path`` there rewrites it to ``\\usr\\lib``, which is neither a POSIX nor
-    a Windows absolute path, so the shared policy check would reject a path
-    the Linux runtime accepts.
-    """
-    expanded = os.path.expandvars(value)
-    if expanded == "~" or expanded.startswith("~/") or expanded.startswith("~\\"):
-        return str(Path(expanded).expanduser())
-    # Single leading slash is a POSIX sandbox path. ``//server/share`` is UNC
-    # and still goes through ``Path``.
-    if expanded.startswith("/") and not expanded.startswith("//"):
-        return expanded
-    return str(Path(expanded).expanduser())
+    """Expand shell-style path markers without requiring the path to exist."""
+    return str(Path(os.path.expandvars(value)).expanduser())
 
 
 def _contains_crlf_or_null(value: str) -> bool:
@@ -470,10 +460,50 @@ class NetworkRulePolicy(BaseModel):
     blocked_ports: list[int] = Field(default_factory=list)
 
 
+class ProxyBasicAuth(BaseModel):
+    """HTTP Basic credentials for a proxy route.
+
+    ``password`` is inline (dev/test only; like ``api_key`` it is stored in the
+    policy YAML in plaintext). ``password_file`` is the production-recommended
+    source: a server-side readable file (Kubernetes Secret / Docker Secret /
+    Linux restricted file) whose content is read at route-assembly time. The
+    resolved password lives only in the in-memory runtime route and is never
+    serialized back to YAML or returned by any API.
+
+    Fields are intentionally all optional with defaults and no raising
+    validators live here: every structural check (non-empty username, exactly
+    one password source, file existence/readability, CR/LF/NUL injection
+    prevention) is performed at route-assembly time in
+    :func:`build_proxy_route`, which raises ``ValueError`` with a generic
+    message. This keeps the password out of Pydantic ``ValidationError`` reprs
+    (which echo raw input) and therefore out of API 400 responses and startup
+    logs.
+    """
+
+    username: str = ""
+    password: str = ""
+    password_file: str = ""
+
+    @field_validator("password_file", mode="before")
+    @classmethod
+    def expand_password_file_path(cls, value: object) -> object:
+        if isinstance(value, str) and value:
+            return _expand_path(value)
+        return value
+
+    def __repr__(self) -> str:
+        # Never expose the password in reprs / tracebacks.
+        return (
+            f"ProxyBasicAuth(username={self.username!r}, password=***, "
+            f"password_file={self.password_file!r})"
+        )
+
+
 class ProxyRouteEntry(BaseModel):
     path_prefix: str  # Required - no default (must be single-level, non-root)
     target_endpoint: str = "https://api.openai.com"
     api_key: str = ""
+    basic_auth: ProxyBasicAuth | None = None
     skip_cert_verify: bool = False
 
     @field_validator("path_prefix", mode="after")
@@ -584,7 +614,6 @@ class InferencePrivacyProxyPolicy(BaseModel):
     @field_validator("listen_host", mode="after")
     @classmethod
     def validate_listen_host(cls, value: str | None, info) -> str | None:
-        import ipaddress
         listen_port = info.data.get("listen_port", 0)
         if listen_port <= 0:
             return value
@@ -605,8 +634,6 @@ class NetworkUplinkPolicy(BaseModel):
     @field_validator("subnet", mode="after")
     @classmethod
     def validate_subnet(cls, value: str) -> str:
-        import ipaddress
-
         if not value.strip():
             return ""
         try:
@@ -744,6 +771,227 @@ class TimeoutPolicy(BaseModel):
         if number <= 0:
             raise ValueError("idle_check_interval must be > 0")
         return number
+
+
+CONCH_NETWORK_MAX_DESTINATIONS = 1024
+CONCH_INGRESS_DENY_ALL_CIDR = "0.0.0.0/0"
+
+
+def _normalize_conch_ipv4(value: object, *, field_name: str) -> str:
+    """Normalize a Conch network destination to IPv4 address or CIDR text."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} entries must be non-empty IPv4 addresses or CIDRs")
+    text = value.strip()
+    try:
+        if "/" in text:
+            network = ipaddress.ip_network(text, strict=False)
+            if network.version != 4:
+                raise ValueError(f"{field_name} only supports IPv4 addresses or CIDRs")
+            return str(network)
+        address = ipaddress.ip_address(text)
+        if address.version != 4:
+            raise ValueError(f"{field_name} only supports IPv4 addresses or CIDRs")
+        return str(address)
+    except ValueError as exc:
+        raise ValueError(
+            f"{field_name} contains unsupported destination {text!r}; "
+            "only IPv4 addresses and CIDRs are supported"
+        ) from exc
+
+
+class ConchFilesystemPolicy(BaseModel):
+    """Conch-only filesystem mounts (mapped to SDK volume_mounts)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    bind_mounts: list[BindMount] = Field(default_factory=list)
+
+
+class ConchDirectionPolicy(BaseModel):
+    """IP-only direction policy; mirrors NetworkRulePolicy without domains/ports."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    default: Literal["allow", "deny"] = "allow"
+    allowed_ips: list[str] = Field(default_factory=list)
+    blocked_ips: list[str] = Field(default_factory=list)
+
+    @field_validator("allowed_ips", "blocked_ips", mode="before")
+    @classmethod
+    def normalize_ip_lists(cls, value: object, info) -> object:
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            raise ValueError(f"{info.field_name} must be a list of IPv4 addresses or CIDRs")
+        return [
+            _normalize_conch_ipv4(item, field_name=info.field_name)
+            for item in value
+        ]
+
+
+class ConchNetworkPolicy(BaseModel):
+    """Conch network filter policy (mapped to Conch SandboxNetworkConfig)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ingress: ConchDirectionPolicy = Field(default_factory=ConchDirectionPolicy)
+    egress: ConchDirectionPolicy = Field(default_factory=ConchDirectionPolicy)
+
+    @model_validator(mode="after")
+    def enforce_destination_limit(self) -> ConchNetworkPolicy:
+        total = (
+            len(self.ingress.allowed_ips)
+            + len(self.ingress.blocked_ips)
+            + len(self.egress.allowed_ips)
+            + len(self.egress.blocked_ips)
+        )
+        # Account for the synthetic deny-all CIDR injected at mapping time.
+        if (
+            self.ingress.default == "deny"
+            and not self.ingress.allowed_ips
+            and CONCH_INGRESS_DENY_ALL_CIDR not in self.ingress.blocked_ips
+        ):
+            total += 1
+        if total > CONCH_NETWORK_MAX_DESTINATIONS:
+            raise ValueError(
+                f"conch.network supports at most {CONCH_NETWORK_MAX_DESTINATIONS} "
+                f"destinations across ingress/egress lists, got {total}"
+            )
+        return self
+
+
+class ConchPolicy(BaseModel):
+    """Conch backend policy; ignored by the bwrap ProcessRuntime path."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    template_name: str = ""
+    vcpu_num: int | None = None
+    vcpu_max: int | None = None
+    ram_mb: int | None = None
+    # Optional guest identity; resolved on the host to uid/gid at create time.
+    # Pair required: both set or both omitted. Distinct from process.run_as_*.
+    run_as_user: str | None = None
+    run_as_group: str | None = None
+    env: dict[str, str] = Field(default_factory=dict)
+    filesystem_policy: ConchFilesystemPolicy = Field(default_factory=ConchFilesystemPolicy)
+    network: ConchNetworkPolicy = Field(default_factory=ConchNetworkPolicy)
+
+    @field_validator("template_name", mode="before")
+    @classmethod
+    def normalize_template_name(cls, value: object) -> str:
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError("conch.template_name must be a string")
+        return value.strip()
+
+    @field_validator("vcpu_num", "vcpu_max", "ram_mb", mode="before")
+    @classmethod
+    def normalize_optional_positive_int(cls, value: object, info) -> int | None:
+        if value is None or value == "":
+            return None
+        if isinstance(value, bool):
+            raise ValueError(f"conch.{info.field_name} must be an integer, not a boolean")
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return None
+            try:
+                number = int(text)
+            except ValueError as exc:
+                raise ValueError(
+                    f"conch.{info.field_name} must be an integer, got {value!r}"
+                ) from exc
+        elif isinstance(value, int):
+            number = value
+        elif isinstance(value, float) and value.is_integer():
+            number = int(value)
+        else:
+            raise ValueError(
+                f"conch.{info.field_name} must be an integer, got {type(value).__name__}"
+            )
+        if number < 1:
+            raise ValueError(f"conch.{info.field_name} must be >= 1, got {number}")
+        return number
+
+    @field_validator("run_as_user", "run_as_group", mode="before")
+    @classmethod
+    def normalize_optional_run_as_name(cls, value: object, info) -> str | None:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise ValueError(
+                f"conch.{info.field_name} must be a string or non-negative integer, "
+                "not a boolean"
+            )
+        if isinstance(value, int):
+            if value < 0:
+                raise ValueError(
+                    f"conch.{info.field_name} must be a non-negative integer, got {value}"
+                )
+            return str(value)
+        if isinstance(value, float) and value.is_integer():
+            number = int(value)
+            if number < 0:
+                raise ValueError(
+                    f"conch.{info.field_name} must be a non-negative integer, got {value}"
+                )
+            return str(number)
+        if isinstance(value, str):
+            text = value.strip()
+            return text or None
+        raise ValueError(
+            f"conch.{info.field_name} must be a string or non-negative integer, "
+            f"got {type(value).__name__}"
+        )
+
+    @field_validator("env", mode="before")
+    @classmethod
+    def normalize_env(cls, value: object) -> dict[str, str]:
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            raise ValueError("conch.env must be a mapping of string keys to string values")
+        normalized: dict[str, str] = {}
+        for key, item in value.items():
+            if not isinstance(key, str) or not key:
+                raise ValueError("conch.env keys must be non-empty strings")
+            if item is None:
+                raise ValueError(f"conch.env[{key!r}] must be a string, got None")
+            if isinstance(item, bool) or not isinstance(item, (str, int, float)):
+                raise ValueError(
+                    f"conch.env[{key!r}] must be a string, got {type(item).__name__}"
+                )
+            normalized[key] = str(item)
+        return normalized
+
+    @model_validator(mode="after")
+    def validate_vcpu_bounds(self) -> ConchPolicy:
+        if self.vcpu_max is not None and self.vcpu_num is None:
+            raise ValueError(
+                "conch.vcpu_max requires conch.vcpu_num to be set"
+            )
+        if (
+            self.vcpu_num is not None
+            and self.vcpu_max is not None
+            and self.vcpu_max < self.vcpu_num
+        ):
+            raise ValueError(
+                f"conch.vcpu_max must be >= conch.vcpu_num "
+                f"({self.vcpu_num}), got {self.vcpu_max}"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def validate_run_as_pair(self) -> ConchPolicy:
+        user_set = self.run_as_user is not None
+        group_set = self.run_as_group is not None
+        if user_set != group_set:
+            raise ValueError(
+                "conch.run_as_user and conch.run_as_group must both be set or both omitted"
+            )
+        return self
 
 
 class WindowsProxyPolicy(BaseModel):
@@ -931,12 +1179,12 @@ class SecurityPolicy(BaseModel):
     """Complete static security policy for a sandbox."""
 
     version: int = 1
-    #: Policy schema version (design doc section 4.2 / 5.5). Old YAML files
-    #: carry no ``schema_version`` and are loadable through the compat
-    #: parser; new configs should set this explicitly and reject unknown
-    #: future versions (see ``jiuwenbox.policy.loader``).
     schema_version: int = 1
     name: str = "default"
+    # Execution backend: omitted / "process" keeps the persistent local runtime,
+    # "lite" selects the one-shot runtime. Selection reads the effective policy
+    # in SandboxManager.create_sandbox; an explicit sandbox_runtime request wins.
+    runtime: Literal["process", "lite"] = "process"
     environment: dict[str, str] = Field(default_factory=dict)
     filesystem_policy: FilesystemPolicy = Field(default_factory=FilesystemPolicy)
     process: ProcessPolicy = Field(default_factory=ProcessPolicy)
@@ -947,27 +1195,19 @@ class SecurityPolicy(BaseModel):
     network: NetworkPolicy = Field(default_factory=NetworkPolicy)
     cgroup: CgroupPolicy = Field(default_factory=CgroupPolicy)
     timeout: TimeoutPolicy = Field(default_factory=TimeoutPolicy)
+    conch: ConchPolicy = Field(default_factory=ConchPolicy)
     inference_privacy_proxies: InferencePrivacyProxyPolicy = Field(default_factory=InferencePrivacyProxyPolicy)
-    # Windows 专用配置. Linux 下存在但忽略 (运行时分支只在 win32 读取).
+    # Windows-only. Ignored by the Linux runtimes.
     windows: WindowsPolicy = Field(default_factory=WindowsPolicy)
 
     @field_validator("environment")
     @classmethod
-    def forbid_reserved_env_vars(cls, value: dict[str, str]) -> dict[str, str]:
-        """Reject policy-level overrides of runtime-reserved env vars.
-
-        ``SANDBOX_IP`` is injected by the runtime and is part of the
-        sandbox's network identity contract; a policy must not be able to
-        pre-set or shadow it (design doc section 9.2 "保留变量无法由用户覆盖").
-        """
-        from jiuwenbox.models.common import RESERVED_ENV_VARS
-
-        collisions = sorted(RESERVED_ENV_VARS & set(value))
-        if collisions:
-            raise ValueError(
-                "environment contains runtime-reserved variable(s): "
-                + ", ".join(collisions)
-            )
+    def reject_reserved_environment(
+        cls,
+        value: dict[str, str],
+    ) -> dict[str, str]:
+        if SANDBOX_IP_ENV in value:
+            raise ValueError(f"{SANDBOX_IP_ENV} is reserved by the sandbox runtime")
         return value
 
     def tostring(self) -> str:

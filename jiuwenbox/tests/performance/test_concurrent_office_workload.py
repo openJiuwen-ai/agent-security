@@ -1,5 +1,3 @@
-# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-
 """Performance tests for concurrent jiuwenbox office-style workloads."""
 
 from __future__ import annotations
@@ -12,6 +10,8 @@ import time
 from dataclasses import dataclass
 
 import pytest
+
+from tests.performance.conftest import process_create_body
 
 pytestmark = [pytest.mark.performance, pytest.mark.slow, pytest.mark.asyncio]
 
@@ -132,7 +132,7 @@ def _record_summary(
 
 
 async def _create_ready_sandbox(client) -> dict:
-    response = await client.post("/api/v1/sandboxes", json={})
+    response = await client.post("/api/v1/sandboxes", json=process_create_body())
     assert response.status_code == 201, response.text
     sandbox = response.json()
     assert sandbox["phase"] == "ready", sandbox

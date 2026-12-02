@@ -44,11 +44,26 @@ SANDBOX_LAUNCHER_PATH = f"{SANDBOX_RESERVED_DIR}/landlock-launcher.py"
 # children with ``close_fds=True`` so the inherited fd is not exposed
 # either).
 LISTENER_FD_ENV = "JIUWENBOX_CONTROL_LISTENER_FD"
-CONTROL_TOKEN_BYTES = 32
+SANDBOX_IP_ENV = "SANDBOX_IP"
+
+
+def apply_sandbox_ip_env(
+    env: dict[str, str],
+    sandbox_ip: str | None,
+) -> None:
+    """Force ``SANDBOX_IP`` to the lifecycle snapshot (or remove if unavailable).
+
+    Callers must not invent a value when discovery fails; strip any prior
+    entry first so policy / create / host env cannot leave a fabricated IP.
+    """
+    env.pop(SANDBOX_IP_ENV, None)
+    if sandbox_ip:
+        env[SANDBOX_IP_ENV] = sandbox_ip
+
 
 # Daemon argv vector. ``-S`` shaves the ``import site`` cost so the daemon
 # starts faster; the daemon is stdlib-only so ``site`` is unnecessary.
-SANDBOX_DAEMON_COMMAND = ["python3", "-S", SANDBOX_DAEMON_SANDBOX_PATH]
+SANDBOX_DAEMON_COMMAND = ["python3", "-S", "-u", SANDBOX_DAEMON_SANDBOX_PATH]
 
 # Outgoing request types accepted by the daemon.
 REQUEST_TYPE_EXEC = "exec"
@@ -67,15 +82,8 @@ REQUEST_TYPE_SEARCH_FILES = "search_files"  # Windows runner
 REQUEST_TYPE_EXEC_BACKGROUND = "exec_background"
 REQUEST_TYPE_BG_STATUS = "bg_status"
 REQUEST_TYPE_BG_KILL = "bg_kill"
-# Windows runner 日志订阅 (仅 win32 路径用). box-server 创建 sandbox 后
-# 主动 connect control_port 发此握手帧, runner 识别后把该连接作为日志长连,
-# 持续往里 push log 帧; 短连 exec/write_file/... 仍走一连接一请求.
 REQUEST_TYPE_SUBSCRIBE_LOG = "subscribe_log"
-
-# runner 往日志长连上 push 的帧载荷 type (与请求 type 同名字段区分: 请求是
-# box-server->runner, log 是 runner->box-server).
 LOG_FRAME_TYPE = "log"
-# log 帧载荷字段名.
 LOG_FIELD_LEVEL = "level"
 LOG_FIELD_MESSAGE = "msg"
 LOG_FIELD_TIMESTAMP = "ts"

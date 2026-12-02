@@ -17,50 +17,14 @@ import os
 import sys
 import textwrap
 import time
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from jiuwenbox.api.limits import clamp_exec_timeout
-from jiuwenbox.logging_config import configure_logging
-from jiuwenbox.models.common import AuditEventType
-from jiuwenbox.models.policy import SecurityPolicy, TimeoutPolicy
-from jiuwenbox.models.sandbox import (
-    BackgroundExecResult,
-    BackgroundJobStatus,
-    BackgroundJobSummary,
-    ExecResult,
-    KillBackgroundJobResult,
-    PolicyMode,
-    SandboxPhase,
-    SandboxRef,
-    SandboxSpec,
-    generate_job_id,
-    generate_sandbox_id,
-    validate_custom_job_id,
-    validate_custom_sandbox_id,
-)
-from jiuwenbox.server.audit_logger import AuditLogger
-from jiuwenbox.server.policy_engine import PolicyEngine
-from jiuwenbox.server.policy_reader import PolicyReader
-from jiuwenbox.server.runtime.base import (
-    BackgroundJobNotFoundError,
-    RuntimeAdapter,
-    RuntimeBackgroundExecRequest,
-    RuntimeExecRequest,
-    RuntimeFileOpResult,
-)
-from jiuwenbox.server.runtime.registry import (
-    get_runtime,
-    resolve_runtime_name,
-)
-from jiuwenbox.server.workspace import JIUWENBOX_HOME
-from jiuwenbox.supervisor.win_acl_ownership import WindowsAclCleanupError, WindowsAclOwnershipConflict
-
-configure_logging()
-logger = logging.getLogger(__name__)
 
 # Cap stdout/stderr at this many chars per audit event. Large model
 # completions can dump megabytes, which is fine to keep in the runtime
@@ -68,6 +32,11 @@ logger = logging.getLogger(__name__)
 # be cheap to ``tail -f``). 4 KiB is enough to keep error messages /
 # tracebacks intact while keeping the audit file bounded.
 _AUDIT_OUTPUT_LIMIT = 4096
+
+
+def _local_now() -> datetime:
+    """Current local time. UTC is converted so the zone argument stays explicit."""
+    return datetime.now(timezone.utc).astimezone()
 
 
 def _truncate_for_audit(text: str | None, *, limit: int = _AUDIT_OUTPUT_LIMIT) -> str:
@@ -88,13 +57,113 @@ def _is_daemon_ipc_exec_failure(result: ExecResult) -> bool:
     stderr = result.stderr or ""
     if result.exit_code == 124 and "daemon IPC timeout" in stderr:
         return True
-    return "daemon IPC channel unavailable" in stderr
+    # Only retry pre-execution daemon unavailability; mid-exec transport
+    # failures may already have run non-idempotent commands or hit OOM.
+    return (
+        "daemon IPC channel unavailable" in stderr
+        or "daemon IPC unavailable" in stderr
+    )
 
 
 def _is_daemon_ipc_file_op_failure(result: RuntimeFileOpResult) -> bool:
     if result.ok:
         return False
     return result.error in ("daemon_unavailable", "transport_failure")
+
+from jiuwenbox import perf_trace
+from jiuwenbox.logging_config import configure_logging
+from jiuwenbox.models.common import AuditEventType
+from jiuwenbox.models.policy import (
+    ConchDirectionPolicy,
+    ConchNetworkPolicy,
+    NetworkMode,
+    NetworkRulePolicy,
+    SecurityPolicy,
+    TimeoutPolicy,
+)
+from jiuwenbox.models.sandbox import (
+    BackgroundExecResult,
+    BackgroundJobStatus,
+    BackgroundJobSummary,
+    ExecResult,
+    KillBackgroundJobResult,
+    PolicyMode,
+    SandboxPhase,
+    SandboxRef,
+    SandboxSpec,
+    generate_job_id,
+    generate_sandbox_id,
+    validate_custom_job_id,
+    validate_custom_sandbox_id,
+)
+from jiuwenbox.server.audit_logger import AuditLogger
+from jiuwenbox.server.policy_engine import PolicyEngine, PolicyValidationError
+from jiuwenbox.server.policy_reader import PolicyReader
+from jiuwenbox.server.runtime.base import (
+    RuntimeAdapter,
+    RuntimeBackgroundExecRequest,
+    RuntimeExecRequest,
+    RuntimeFileOpResult,
+)
+from jiuwenbox.server.runtime.errors import BackgroundJobNotFoundError
+from jiuwenbox.supervisor.network import NetworkSetupError
+from jiuwenbox.server.workspace import JIUWENBOX_HOME
+from jiuwenbox.supervisor.win_acl_ownership import WindowsAclCleanupError, WindowsAclOwnershipConflict
+from jiuwenbox.server.policy_update_store import PolicyUpdateStore
+from jiuwenbox.server.runtime.errors import (
+    SandboxConflictError,
+    SandboxCreateError,
+    SandboxNotFoundError,
+    SandboxStateError,
+)
+
+RUNTIME_PROCESS = "process"
+RUNTIME_CONCH = "conch"
+RUNTIME_LITE = "lite"
+
+
+def _public_start_error(error: Exception, fallback: str) -> str:
+    if isinstance(error, SandboxCreateError):
+        return error.public_message
+    if isinstance(error, NetworkSetupError):
+        if "xtables lock" in str(error).lower():
+            return "Sandbox network setup failed: xtables lock is busy"
+        return "Sandbox network setup failed"
+    return fallback
+
+
+def normalize_sandbox_runtime(sandbox_runtime: str | None) -> str:
+    """Map API ``sandbox_runtime`` create values to stored SandboxRef values."""
+    if sandbox_runtime is None:
+        return RUNTIME_PROCESS
+    value = sandbox_runtime.strip().lower()
+    if value == "" or value == "bwrap":
+        return RUNTIME_PROCESS
+    if value == "conch":
+        return RUNTIME_CONCH
+    if value == RUNTIME_LITE:
+        return RUNTIME_LITE
+    if value == "windows":
+        return "windows"
+    raise PolicyValidationError(
+        f"Unsupported sandbox_runtime {sandbox_runtime!r}; "
+        "expected 'bwrap', 'conch', 'lite' or 'windows'"
+    )
+
+
+configure_logging()
+logger = logging.getLogger(__name__)
+
+
+class CodePolicyDenialError(Exception):
+    """Raised when code-level policy enforcement denies a file operation.
+
+    Fallback defense when ACL/Landlock cannot be applied. See ``_enforce_path_policy``.
+    """
+
+    def __init__(self, *args: object) -> None:
+        super().__init__(*args)
+        logger.warning("%s: %s", self.__class__.__name__, str(self))
 
 
 @dataclass(frozen=True)
@@ -124,33 +193,14 @@ class SandboxListRequest:
     include_dirs: bool = True
 
 
-class SandboxNotFoundError(Exception):
-    def __init__(self, *args: object) -> None:
-        super().__init__(*args)
-        logger.error("%s: %s", self.__class__.__name__, str(self))
 
-
-class SandboxStateError(Exception):
-    def __init__(self, *args: object) -> None:
-        super().__init__(*args)
-        logger.error("%s: %s", self.__class__.__name__, str(self))
-
-
-class SandboxConflictError(Exception):
-    """Raised for expected request conflicts such as duplicate sandbox IDs."""
-
-
-class CodePolicyDenialError(Exception):
-    """Raised when code-level policy enforcement denies a file operation.
-
-    Fallback defense when ACL/Landlock cannot be applied (e.g. Windows ACL
-    WRITE_DAC denied on owner-mismatched folders like D:/software where
-    SetNamedSecurityInfo fails with WinError 5). See ``_enforce_path_policy``.
-    """
-
-    def __init__(self, *args: object) -> None:
-        super().__init__(*args)
-        logger.warning("%s: %s", self.__class__.__name__, str(self))
+def _default_runtime():
+    """Linux uses the upstream process runtime. Windows uses this tree's runtime."""
+    if sys.platform == "win32":
+        from jiuwenbox.server.runtime.registry import get_runtime
+        return get_runtime("windows")
+    from jiuwenbox.server.runtime.process import ProcessRuntime
+    return ProcessRuntime()
 
 
 class SandboxManager:
@@ -164,13 +214,16 @@ class SandboxManager:
         state_dir: Path | None = None,
         policy_reader: PolicyReader | None = None,
         policy_path: Path | None = None,
+        update_policy_path: Path | None = None,
     ) -> None:
-        if runtime is None:
-            # Resolve the default runtime lazily so a Windows user who never
-            # requests a sandbox doesn't import the Linux adapter.
-            runtime = get_runtime()
-        self.runtime = runtime
-        self._runtime_name = getattr(self.runtime, "runtime_name", "process")
+        self.runtime = runtime or _default_runtime()
+        self._conch_runtime = None
+        self._lite = None
+        self._policy_updates_enabled = (
+            os.getenv("JIUWENBOX_RUNTIME_PROFILE", "").lower() == "agentos"
+            or update_policy_path is not None
+        )
+        self.update_store = PolicyUpdateStore(path=update_policy_path)
         self.policy_engine = policy_engine or PolicyEngine()
         self.audit = audit_logger or AuditLogger()
         self.state_dir = state_dir or JIUWENBOX_HOME / "sandboxes"
@@ -179,11 +232,13 @@ class SandboxManager:
             policy_engine=self.policy_engine,
             policy_path=policy_path,
         )
-        self.policy = self.policy_reader.load_policy()
+        base_policy = self.policy_reader.load_policy()
+        self.policy = self.update_store.resolve(base_policy) if self._policy_updates_enabled else base_policy
 
         self._lock = asyncio.Lock()
         self._sandboxes: dict[str, SandboxRef] = {}
         self._policies: dict[str, SecurityPolicy] = {}
+        self._inflight_ops: dict[str, int] = {}
         # 空闲沙箱淘汰: 后台 reaper task 句柄 + stop event。``None`` 表示当前没有
         # reaper 在跑 (idle_timeout 未配置 / 已被禁用 / 服务尚未 startup)。
         self._idle_reaper_task: asyncio.Task | None = None
@@ -198,39 +253,6 @@ class SandboxManager:
         # subsequent jiuwenbox launch never sees stale sandbox descriptors. This
         # avoids accidentally "reviving" dead sandboxes whose backing bubblewrap
         # processes / netns / cgroup state no longer exist.
-
-    def _runtime_for_spec(self, spec: SandboxSpec) -> RuntimeAdapter:
-        """Return the runtime adapter to use for ``spec``.
-
-        Applies runtime selection precedence (explicit ``sandbox_runtime``
-        field, then server default) but never falls back silently: an
-        explicitly-requested runtime that cannot resolve raises.
-        """
-        if spec.sandbox_runtime:
-            canonical = resolve_runtime_name(spec.sandbox_runtime)
-            return get_runtime(canonical)
-        return self.runtime
-
-    @staticmethod
-    def _validate_runtime_capabilities(
-        policy: SecurityPolicy,
-        runtime: RuntimeAdapter,
-    ) -> None:
-        """Fail-closed capability check (design doc section 5.3).
-
-        Only enforced when the runtime exposes ``capabilities`` (i.e. the
-        new adapter contract). The legacy ``ProcessRuntime`` alias resolves
-        to ``BubblewrapRuntime`` which does expose them; runtimes without the
-        optional method are skipped to preserve test doubles.
-        """
-        caps_method = getattr(runtime, "capabilities", None)
-        if caps_method is None:
-            return
-        from jiuwenbox.policy.capabilities import validate_policy_capabilities
-
-        warnings = validate_policy_capabilities(policy, caps_method())
-        for warning in warnings:
-            logger.warning("capability fallback: %s", warning)
 
     def _resolve_effective_policy(
         self,
@@ -314,6 +336,22 @@ class SandboxManager:
                 directory,
             )
 
+        # Match the docstring: preserve (recreate if missing) so late writers
+        # during shutdown cannot FileNotFoundError on state_dir / policies_dir.
+        for label, directory in (
+            ("sandbox state", self.state_dir),
+            ("sandbox policy", self.policy_engine.policies_dir),
+        ):
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                logger.warning(
+                    "clear_persistent_state: failed to recreate %s dir %s: %s",
+                    label,
+                    directory,
+                    exc,
+                )
+
     async def shutdown_all_sandboxes(self) -> None:
         """Best-effort teardown of every registered sandbox.
 
@@ -353,6 +391,12 @@ class SandboxManager:
                     sandbox_id,
                 )
 
+    def drop_all_host_uplinks(self) -> None:
+        """Best-effort: drop isolated-mode host veths without waiting on daemons."""
+        drop = getattr(self.runtime, "drop_all_host_uplinks", None)
+        if callable(drop):
+            drop()
+
     def start_idle_reaper(self) -> None:
         """Spin up the background idle-sandbox reaper task if configured.
 
@@ -360,8 +404,8 @@ class SandboxManager:
         ``<= 0`` (the default), the feature is disabled and this method is
         a no-op. Otherwise a single asyncio task runs forever in the
         background polling every ``idle_check_interval`` seconds and
-        deletes any sandbox whose ``last_active_at`` is older than
-        ``idle_timeout``.
+        deletes any idle sandbox (no in-flight operations, no running
+        background jobs, and latest activity older than ``idle_timeout``).
 
         Must be called from inside the running event loop (e.g. the
         FastAPI lifespan startup hook). Safe to call multiple times --
@@ -448,6 +492,244 @@ class SandboxManager:
             self._idle_reaper_task = None
             self._idle_reaper_stop = None
 
+    @staticmethod
+    def _reference_active_ts_utc(ref: SandboxRef) -> datetime:
+        """Return the sandbox's latest activity timestamp normalized to UTC."""
+        reference_ts = ref.last_active_at or ref.started_at or ref.created_at
+        # Naive values are local wall time (same as created_at).
+        # astimezone() converts those, and older UTC values, to UTC.
+        return reference_ts.astimezone(timezone.utc)
+
+    async def _check_sandbox_background_activity(
+        self,
+        sandbox_id: str,
+        runtime: RuntimeAdapter,
+    ) -> tuple[int, datetime | None, bool]:
+        """Inspect background job state for idle-reaping decisions.
+
+        Returns:
+            Tuple ``(running_jobs, latest_finished_at_utc, probe_failed)``.
+            When ``runtime.is_running(sandbox_id)`` reports the sandbox is no
+            longer alive, returns ``(0, None, False)`` so stale job records
+            cannot pin a dead sandbox forever on any runtime.
+        """
+        try:
+            jobs = await runtime.list_background_jobs(sandbox_id, running_only=False)
+        except (SandboxNotFoundError, NotImplementedError):
+            return 0, None, False
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "idle reaper: failed to inspect background jobs for sandbox %s; skipping this cycle",
+                sandbox_id,
+                exc_info=True,
+            )
+            return 0, None, True
+
+        running_count = 0
+        latest_finished_at: datetime | None = None
+        for job in jobs:
+            if job.running:
+                running_count += 1
+                continue
+            if job.finished_at is not None:
+                finished_utc = job.finished_at.astimezone(timezone.utc)
+                if latest_finished_at is None or finished_utc > latest_finished_at:
+                    latest_finished_at = finished_utc
+
+        if running_count > 0:
+            try:
+                alive = await runtime.is_running(sandbox_id)
+            except SandboxNotFoundError:
+                return 0, None, False
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "idle reaper: failed to check liveness for sandbox %s; skipping this cycle",
+                    sandbox_id,
+                    exc_info=True,
+                )
+                return 0, None, True
+            if not alive:
+                return 0, None, False
+
+        return running_count, latest_finished_at, False
+
+    async def _try_claim_idle_sandbox_for_delete(
+        self,
+        sandbox_id: str,
+        *,
+        cutoff: float,
+    ) -> RuntimeAdapter | None:
+        """Atomically re-verify idleness under ``self._lock`` and enter ``DELETING``."""
+        async with self._lock:
+            ref = self._sandboxes.get(sandbox_id)
+            if ref is None or ref.phase != SandboxPhase.READY:
+                return None
+            inflight = self._inflight_ops.get(sandbox_id, 0)
+            if inflight > 0:
+                logger.info(
+                    "idle reaper: skipping sandbox %s before delete "
+                    "(reason=in_flight_ops, in_flight_ops=%d)",
+                    sandbox_id,
+                    inflight,
+                )
+                return None
+            if self._reference_active_ts_utc(ref).timestamp() >= cutoff:
+                logger.info(
+                    "idle reaper: skipping sandbox %s before delete (reason=became_active)",
+                    sandbox_id,
+                )
+                return None
+            runtime = self._runtime_for(ref)
+            ref.phase = SandboxPhase.DELETING
+            self._save_state(ref)
+            return runtime
+
+    async def _teardown_deleting_sandbox(
+        self,
+        sandbox_id: str,
+        runtime: RuntimeAdapter,
+        *,
+        idle_timeout: float | None = None,
+    ) -> None:
+        """Run runtime cleanup, audit logging, and registry removal for a ``DELETING`` sandbox."""
+        # Cleanup can wait on processes and namespace teardown. Keep it outside
+        # the global state lock so deleting one sandbox does not block unrelated
+        # sandbox operations.
+        try:
+            await runtime.cleanup(sandbox_id)
+        except WindowsAclCleanupError as exc:
+            async with self._lock:
+                current = self._sandboxes.get(sandbox_id)
+                if current is not None:
+                    self._record_acl_cleanup_failure(current, exc)
+            raise
+        self.policy_engine.delete_sandbox_policy(sandbox_id)
+        if idle_timeout is not None:
+            self.audit.log(
+                AuditEventType.SANDBOX_DELETED,
+                sandbox_id,
+                reason="idle_timeout",
+                idle_timeout_seconds=idle_timeout,
+            )
+        else:
+            self.audit.log(AuditEventType.SANDBOX_DELETED, sandbox_id)
+
+        async with self._lock:
+            self._sandboxes.pop(sandbox_id, None)
+            self._policies.pop(sandbox_id, None)
+            self._delete_state(sandbox_id)
+
+    def _collect_idle_candidates_unlocked(
+        self,
+        *,
+        cutoff: float,
+    ) -> list[tuple[str, RuntimeAdapter]]:
+        """Collect READY idle candidates while holding ``self._lock``."""
+        candidates: list[tuple[str, RuntimeAdapter]] = []
+        for sid, ref in self._sandboxes.items():
+            # Only consider READY sandboxes: PROVISIONING is still spinning up
+            # its bwrap / daemon; DELETING/STOPPED/ERROR have no live daemon.
+            if ref.phase != SandboxPhase.READY:
+                continue
+            try:
+                if self._reference_active_ts_utc(ref).timestamp() >= cutoff:
+                    continue
+                inflight = self._inflight_ops.get(sid, 0)
+                if inflight > 0:
+                    logger.info(
+                        "idle reaper: skipping sandbox %s "
+                        "(reason=in_flight_ops, in_flight_ops=%d)",
+                        sid,
+                        inflight,
+                    )
+                    continue
+                candidates.append((sid, self._runtime_for(ref)))
+            except Exception:  # noqa: BLE001
+                logger.exception(
+                    "idle reaper: failed to inspect sandbox %s",
+                    sid,
+                )
+        return candidates
+
+    async def _reap_idle_sandboxes_once(self, *, idle_timeout: float) -> list[str]:
+        """Run one idle-reaper sweep and return the list of reaped sandbox IDs.
+
+        A sandbox is only considered idle when all three hold:
+        1. No in-flight sandbox manager operations (exec / background / file ops).
+        2. No running background jobs inside the sandbox.
+        3. Last activity (including completion of recent operations or background
+           jobs) is older than ``idle_timeout``.
+        """
+        now = datetime.now(timezone.utc)
+        cutoff = now.timestamp() - idle_timeout
+        async with self._lock:
+            candidates = self._collect_idle_candidates_unlocked(cutoff=cutoff)
+
+        if not candidates:
+            return []
+
+        reaped: list[str] = []
+        for sid, runtime in candidates:
+            running_jobs, latest_finished_at, probe_failed = (
+                await self._check_sandbox_background_activity(sid, runtime)
+            )
+            if probe_failed:
+                continue
+            if running_jobs > 0:
+                logger.info(
+                    "idle reaper: skipping sandbox %s "
+                    "(reason=running_background_jobs, running_jobs=%d)",
+                    sid,
+                    running_jobs,
+                )
+                continue
+            try:
+                if latest_finished_at is not None:
+                    async with self._lock:
+                        ref = self._sandboxes.get(sid)
+                        if (
+                            ref is not None
+                            and ref.phase == SandboxPhase.READY
+                            and latest_finished_at.timestamp()
+                            > self._reference_active_ts_utc(ref).timestamp()
+                        ):
+                            ref.last_active_at = latest_finished_at.astimezone()
+                    if latest_finished_at.timestamp() >= cutoff:
+                        logger.info(
+                            "idle reaper: skipping sandbox %s "
+                            "(reason=recent_background_job_finished, finished_at=%s)",
+                            sid,
+                            latest_finished_at.isoformat(),
+                        )
+                        continue
+
+                claimed_runtime = await self._try_claim_idle_sandbox_for_delete(
+                    sid,
+                    cutoff=cutoff,
+                )
+                if claimed_runtime is None:
+                    continue
+
+                logger.info(
+                    "idle reaper: deleting sandbox %s idle > %.1fs",
+                    sid,
+                    idle_timeout,
+                )
+                await self._teardown_deleting_sandbox(
+                    sid,
+                    claimed_runtime,
+                    idle_timeout=idle_timeout,
+                )
+                reaped.append(sid)
+            except SandboxNotFoundError:
+                # Raced with an external delete; treat as a clean teardown.
+                continue
+            except Exception:  # noqa: BLE001
+                logger.exception(
+                    "idle reaper: delete_sandbox(%s) failed", sid,
+                )
+        return reaped
+
     async def _idle_reaper_loop(
         self,
         *,
@@ -458,13 +740,12 @@ class SandboxManager:
         """Per-``check_interval`` poll: delete sandboxes idle longer than
         ``idle_timeout``.
 
-        Idleness is measured against ``last_active_at`` (in-memory only),
-        falling back to ``started_at`` / ``created_at`` for sandboxes that
-        somehow have no recorded activity yet. ``DELETING`` / ``STOPPED``
-        sandboxes are skipped because they are either already on the way
-        out or carry no live daemon to reap. Per-sandbox failures are
-        swallowed (logged with stack trace) so a single broken sandbox
-        cannot stall the entire reaper.
+        Idleness requires no in-flight operations, no running background jobs,
+        and ``last_active_at`` (falling back to ``started_at`` / ``created_at``)
+        older than ``idle_timeout``. ``DELETING`` / ``STOPPED`` sandboxes are
+        skipped because they are either already on the way out or carry no live
+        daemon to reap. Per-sandbox failures are swallowed (logged with stack
+        trace) so a single broken sandbox cannot stall the entire reaper.
         """
         while True:
             try:
@@ -474,51 +755,10 @@ class SandboxManager:
             except asyncio.TimeoutError:
                 pass
 
-            now = datetime.now(timezone.utc)
-            cutoff = now.timestamp() - idle_timeout
-            async with self._lock:
-                expired_ids: list[str] = []
-                for sid, ref in self._sandboxes.items():
-                    # Only consider READY sandboxes: PROVISIONING is still
-                    # spinning up its bwrap / daemon (user code hasn't had a
-                    # chance to touch it yet, so an idle judgment would be
-                    # bogus); DELETING/STOPPED/ERROR have no live daemon to
-                    # reap.
-                    if ref.phase != SandboxPhase.READY:
-                        continue
-                    reference_ts = ref.last_active_at or ref.started_at or ref.created_at
-                    if reference_ts.tzinfo is None:
-                        # SandboxRef.created_at uses datetime.now() (naive) by
-                        # default; coerce to UTC so the comparison is well-defined.
-                        reference_ts = reference_ts.replace(tzinfo=timezone.utc)
-                    if reference_ts.timestamp() < cutoff:
-                        expired_ids.append(sid)
-
-            if not expired_ids:
-                continue
-
-            logger.info(
-                "idle reaper: deleting %d sandbox(es) idle > %.1fs: %s",
-                len(expired_ids),
-                idle_timeout,
-                expired_ids,
-            )
-            for sid in expired_ids:
-                try:
-                    self.audit.log(
-                        AuditEventType.SANDBOX_DELETED,
-                        sid,
-                        reason="idle_timeout",
-                        idle_timeout_seconds=idle_timeout,
-                    )
-                    await self.delete_sandbox(sid)
-                except SandboxNotFoundError:
-                    # Raced with an external delete; treat as a clean teardown.
-                    continue
-                except Exception:  # noqa: BLE001
-                    logger.exception(
-                        "idle reaper: delete_sandbox(%s) failed", sid,
-                    )
+            try:
+                await self._reap_idle_sandboxes_once(idle_timeout=idle_timeout)
+            except Exception:  # noqa: BLE001
+                logger.exception("idle reaper: sweep cycle failed")
 
     def register_zombie_reaper(
         self,
@@ -546,8 +786,34 @@ class SandboxManager:
             return
         unregister(loop)
 
+    async def _resolve_sandbox_ip_address(
+        self,
+        sandbox_id: str,
+        runtime: RuntimeAdapter | None = None,
+    ) -> str | None:
+        """Best-effort IPv4 snapshot after create/start. Failures yield None."""
+        adapter = runtime
+        if adapter is None:
+            ref = self._sandboxes.get(sandbox_id)
+            if ref is None:
+                return None
+            adapter = self._runtime_for(ref)
+        try:
+            return await adapter.get_sandbox_ip_address(sandbox_id)
+        except Exception:
+            logger.debug(
+                "Failed to resolve IP address for sandbox %s",
+                sandbox_id,
+                exc_info=True,
+            )
+            return None
+
     def _save_state(self, sandbox: SandboxRef) -> None:
         """Persist a single sandbox's state to disk."""
+        # Defend against a missing state_dir (e.g. wiped after process start):
+        # mkdir only happens in ``__init__`` otherwise, so a vanished parent
+        # would turn every create into an unhandled FileNotFoundError / HTTP 500.
+        self.state_dir.mkdir(parents=True, exist_ok=True)
         path = self.state_dir / f"{sandbox.id}.json"
         path.write_text(sandbox.model_dump_json(indent=2))
 
@@ -563,14 +829,57 @@ class SandboxManager:
 
     @staticmethod
     def _mark_active(ref: SandboxRef) -> None:
-        """Stamp ``ref.last_active_at`` with the current UTC time.
+        """Stamp ``ref.last_active_at`` with the current local time.
 
         Caller must already hold ``self._lock`` (typical pattern: call this
         right after the phase==READY check inside the same ``async with``
         block, so the timestamp is established before the IO call leaves the
         lock and races with the idle reaper).
         """
-        ref.last_active_at = datetime.now(timezone.utc)
+        ref.last_active_at = _local_now()
+
+    @asynccontextmanager
+    async def _track_active_op(
+        self,
+        sandbox_id: str,
+        *,
+        require_ready: bool = True,
+        action_desc: str = "operate on",
+    ) -> AsyncIterator[tuple[SandboxRef, RuntimeAdapter, str]]:
+        """Track an active sandbox operation across its entire execution window.
+
+        Stamps ``last_active_at`` on entry and completion (while READY) and
+        maintains an in-flight counter so the idle reaper never kills a sandbox
+        mid-operation or immediately after a long operation finishes.
+        """
+        async with self._lock:
+            ref = self._get_sandbox(sandbox_id)
+            if require_ready and ref.phase != SandboxPhase.READY:
+                raise SandboxStateError(
+                    f"Cannot {action_desc} sandbox '{sandbox_id}': state is {ref.phase.value}"
+                )
+            if ref.phase == SandboxPhase.READY:
+                self._mark_active(ref)
+            self._inflight_ops[sandbox_id] = self._inflight_ops.get(sandbox_id, 0) + 1
+            runtime = self._runtime_for(ref)
+            runtime_name = ref.runtime
+
+        try:
+            yield ref, runtime, runtime_name
+        finally:
+            remaining = self._inflight_ops.get(sandbox_id, 0) - 1
+            if remaining <= 0:
+                self._inflight_ops.pop(sandbox_id, None)
+            else:
+                self._inflight_ops[sandbox_id] = remaining
+            current = self._sandboxes.get(sandbox_id)
+            if current is ref and current.phase == SandboxPhase.READY:
+                self._mark_active(current)
+
+    def _is_sandbox_ready_for_restart(self, sandbox_id: str) -> bool:
+        """Return whether a sandbox is still active and eligible for IPC-failure restart."""
+        ref = self._sandboxes.get(sandbox_id)
+        return ref is not None and ref.phase == SandboxPhase.READY
 
     async def create_sandbox(
         self,
@@ -579,8 +888,9 @@ class SandboxManager:
         policy_mode: PolicyMode = PolicyMode.OVERRIDE,
     ) -> SandboxRef:
         """Create a new sandbox."""
-        runtime = self._runtime_for_spec(spec)
+        lock_wait = perf_trace.begin("api.lock_wait", spec.sandbox_id or "-")
         async with self._lock:
+            lock_wait.close()
             if spec.sandbox_id is None:
                 sandbox_id = generate_sandbox_id()
                 while sandbox_id in self._sandboxes:
@@ -592,60 +902,97 @@ class SandboxManager:
                         f"Sandbox '{spec.sandbox_id}' already exists"
                     )
                 sandbox_id = spec.sandbox_id
-            policy = self._resolve_effective_policy(policy_data, policy_mode)
-            logger.debug("Creating sandbox %s with policy %s", sandbox_id, str(policy))
-            self.policy_engine.validate_policy(policy)
-            self._validate_runtime_capabilities(policy, runtime)
-            # Create sandbox ref
-            ref = SandboxRef(
-                id=sandbox_id,
-                phase=SandboxPhase.PROVISIONING,
-                runtime=getattr(runtime, "runtime_name", "process"),
-                env=dict(spec.env),
-            )
-            self._sandboxes[sandbox_id] = ref
-            self._policies[sandbox_id] = policy
-            self._save_state(ref)
-
-            self.audit.log(AuditEventType.SANDBOX_CREATED, sandbox_id)
-
-            # Write resolved policy
-            policy_path = self.policy_engine.write_sandbox_policy(sandbox_id, policy)
-            self.audit.log(AuditEventType.POLICY_APPLIED, sandbox_id, policy_name=policy.name)
+            logger.info("Creating sandbox %s", sandbox_id)
+            with perf_trace.span("api.prepare", sandbox_id):
+                runtime_name = normalize_sandbox_runtime(spec.sandbox_runtime)
+                policy = self._resolve_effective_policy(policy_data, policy_mode)
+                # An explicit runtime wins; otherwise fall back to the effective policy.
+                if runtime_name == RUNTIME_PROCESS and not (spec.sandbox_runtime or "").strip():
+                    if getattr(policy, "runtime", "") == RUNTIME_LITE:
+                        runtime_name = RUNTIME_LITE
+                logger.debug(
+                    "Creating sandbox %s with policy %s", sandbox_id, str(policy),
+                )
+                self.policy_engine.validate_policy(policy)
+                if runtime_name == RUNTIME_CONCH:
+                    if spec.stdout or spec.stderr:
+                        raise PolicyValidationError("Conch does not support host stdout/stderr redirects")
+                    self.policy_engine.validate_conch_policy(policy)
+                # Create sandbox ref
+                ref = SandboxRef(
+                    id=sandbox_id,
+                    phase=SandboxPhase.PROVISIONING,
+                    runtime=runtime_name,
+                    env=dict(spec.env),
+                    stdout=spec.stdout,
+                    stderr=spec.stderr,
+                )
+                self._sandboxes[sandbox_id] = ref
+                self._policies[sandbox_id] = policy
+                try:
+                    self._save_state(ref)
+                    self.audit.log(AuditEventType.SANDBOX_CREATED, sandbox_id)
+                    # Write resolved policy
+                    policy_path = self.policy_engine.write_sandbox_policy(
+                        sandbox_id, policy,
+                    )
+                    self.audit.log(
+                        AuditEventType.POLICY_APPLIED,
+                        sandbox_id,
+                        policy_name=policy.name,
+                    )
+                except Exception:
+                    # Roll back in-memory registration so a failed persist cannot
+                    # leave a stuck PROVISIONING orphan that idle reaper skips.
+                    self._sandboxes.pop(sandbox_id, None)
+                    self._policies.pop(sandbox_id, None)
+                    self._delete_state(sandbox_id)
+                    self.policy_engine.delete_sandbox_policy(sandbox_id)
+                    raise
+                runtime = self._runtime_for(ref)
 
         # Runtime startup can be expensive. Do it outside the manager-wide lock
         # so independent sandboxes can start in parallel.
         try:
-            instance = await runtime.create(
-                sandbox_id=sandbox_id,
-                policy_path=policy_path,
-                env=ref.env,
-            )
-            cleanup_after_create = False
-            async with self._lock:
-                current_ref = self._sandboxes.get(sandbox_id)
-                if current_ref is not ref or ref.phase == SandboxPhase.DELETING:
-                    cleanup_after_create = True
+            with perf_trace.span("api.runtime_create", sandbox_id):
+                pid = await runtime.create(
+                    sandbox_id=sandbox_id,
+                    policy_path=policy_path,
+                    env=ref.env,
+                    stdout=ref.stdout,
+                    stderr=ref.stderr,
+                )
+            with perf_trace.span("api.finalize", sandbox_id):
+                ip_address = await self._resolve_sandbox_ip_address(
+                    sandbox_id, runtime=runtime,
+                )
+                cleanup_after_create = False
+                async with self._lock:
+                    current_ref = self._sandboxes.get(sandbox_id)
+                    if current_ref is not ref or ref.phase == SandboxPhase.DELETING:
+                        cleanup_after_create = True
+                    else:
+                        ref.phase = SandboxPhase.READY
+                        ref.pid = pid
+                        ref.ip_address = ip_address
+                        now = _local_now()
+                        ref.started_at = now
+                        # 沙箱刚创建即视为最近一次活跃, 避免在第一次 exec 到来之前就被
+                        # reaper 当成 idle 误杀 (理论上不会, 但显式初始化更直白)。
+                        ref.last_active_at = now
+                        self._save_state(ref)
+                if cleanup_after_create:
+                    await runtime.cleanup(sandbox_id)
                 else:
-                    ref.phase = SandboxPhase.READY
-                    ref.pid = instance.pid
-                    ref.ip_address = instance.ip_address
-                    ref.runtime = getattr(runtime, "runtime_name", "process")
-                    now = datetime.now(timezone.utc)
-                    ref.started_at = now
-                    # 沙箱刚创建即视为最近一次活跃, 避免在第一次 exec 到来之前就被
-                    # reaper 当成 idle 误杀 (理论上不会, 但显式初始化更直白)。
-                    ref.last_active_at = now
-                    self._save_state(ref)
-            if cleanup_after_create:
-                await runtime.cleanup(sandbox_id)
+                    logger.info("Created sandbox %s", sandbox_id)
         except Exception as e:
             async with self._lock:
                 current_ref = self._sandboxes.get(sandbox_id)
                 if current_ref is not ref or ref.phase == SandboxPhase.DELETING:
                     return ref
                 ref.phase = SandboxPhase.ERROR
-                ref.error_message = str(e)
+                ref.error_message = _public_start_error(e, "Sandbox backend failed to create the sandbox")
+                ref.ip_address = None
                 logger.error("Failed to create sandbox %s: %s", sandbox_id, e)
                 self._save_state(ref)
             if isinstance(e, WindowsAclOwnershipConflict):
@@ -656,11 +1003,12 @@ class SandboxManager:
     async def get_sandbox(self, sandbox_id: str) -> SandboxRef:
         async with self._lock:
             ref = self._get_sandbox(sandbox_id)
+            runtime = self._runtime_for(ref)
             # Refresh running status
             if ref.phase == SandboxPhase.READY:
-                if not await self.runtime.is_running(sandbox_id):
+                if not await runtime.is_running(sandbox_id):
                     ref.phase = SandboxPhase.STOPPED
-                    diagnostics = getattr(self.runtime, "get_exit_diagnostics", None)
+                    diagnostics = getattr(runtime, "get_exit_diagnostics", None)
                     if diagnostics is not None:
                         ref.error_message = diagnostics(sandbox_id)
                     self._save_state(ref)
@@ -676,8 +1024,9 @@ class SandboxManager:
 
     async def _start_sandbox_unlocked(self, sandbox_id: str) -> SandboxRef:
         ref = self._get_sandbox(sandbox_id)
+        runtime = self._runtime_for(ref)
         if ref.phase == SandboxPhase.READY:
-            if await self.runtime.is_running(sandbox_id):
+            if await runtime.is_running(sandbox_id):
                 return ref
 
         policy = self._policies.get(sandbox_id)
@@ -693,22 +1042,28 @@ class SandboxManager:
             policy_path = self.policy_engine.write_sandbox_policy(sandbox_id, policy)
 
         try:
-            instance = await self.runtime.create(
+            pid = await runtime.create(
                 sandbox_id=sandbox_id,
                 policy_path=policy_path,
                 env=ref.env,
+                stdout=ref.stdout,
+                stderr=ref.stderr,
+            )
+            ip_address = await self._resolve_sandbox_ip_address(
+                sandbox_id, runtime=runtime,
             )
             ref.phase = SandboxPhase.READY
-            ref.pid = instance.pid
-            ref.ip_address = instance.ip_address
-            now = datetime.now(timezone.utc)
+            ref.pid = pid
+            ref.ip_address = ip_address
+            now = _local_now()
             ref.started_at = now
             ref.last_active_at = now
             ref.error_message = None
         except Exception as e:
             logger.error("Failed to start sandbox %s: %s", sandbox_id, e, exc_info=True)
             ref.phase = SandboxPhase.ERROR
-            ref.error_message = str(e)
+            ref.error_message = _public_start_error(e, "Sandbox backend failed to start the sandbox")
+            ref.ip_address = None
             if isinstance(e, (WindowsAclOwnershipConflict, WindowsAclCleanupError)):
                 self._save_state(ref)
                 raise
@@ -723,8 +1078,14 @@ class SandboxManager:
 
     async def _stop_sandbox_unlocked(self, sandbox_id: str) -> SandboxRef:
         ref = self._get_sandbox(sandbox_id)
+        if ref.runtime == RUNTIME_CONCH:
+            raise SandboxStateError(
+                f"Cannot stop sandbox '{sandbox_id}': Conch runtime does not "
+                "support stop; use DELETE to destroy the sandbox or "
+                "POST .../restart for cold recreate"
+            )
         try:
-            await self.runtime.stop(sandbox_id)
+            await self._runtime_for(ref).stop(sandbox_id)
         except WindowsAclCleanupError as exc:
             self._record_acl_cleanup_failure(ref, exc)
             raise
@@ -736,31 +1097,83 @@ class SandboxManager:
 
     async def restart_sandbox(self, sandbox_id: str) -> SandboxRef:
         async with self._lock:
-            await self._stop_sandbox_unlocked(sandbox_id)
-            return await self._start_sandbox_unlocked(sandbox_id)
+            ref = self._get_sandbox(sandbox_id)
+            if ref.phase == SandboxPhase.DELETING:
+                raise SandboxStateError(
+                    f"Cannot restart sandbox '{sandbox_id}': state is {ref.phase.value}"
+                )
+            if ref.runtime != RUNTIME_CONCH:
+                await self._stop_sandbox_unlocked(sandbox_id)
+                return await self._start_sandbox_unlocked(sandbox_id)
+            runtime = self._runtime_for(ref)
+            policy = self._policies.get(sandbox_id)
+            if policy is None:
+                policy_path = self.policy_engine.get_sandbox_policy_path(sandbox_id)
+                if policy_path:
+                    policy = self.policy_engine.load_policy_from_file(policy_path)
+                    self._policies[sandbox_id] = policy
+                else:
+                    raise SandboxStateError(f"No policy found for sandbox {sandbox_id}")
+            policy_path = self.policy_engine.get_sandbox_policy_path(sandbox_id)
+            if policy_path is None:
+                policy_path = self.policy_engine.write_sandbox_policy(sandbox_id, policy)
+            env = dict(ref.env)
+
+        # Conch has no stop: cold recreate via delete + create with retries.
+        recreate = getattr(runtime, "recreate", None)
+        try:
+            if recreate is not None:
+                pid = await recreate(
+                    sandbox_id=sandbox_id,
+                    policy_path=policy_path,
+                    env=env,
+                )
+            else:
+                await runtime.cleanup(sandbox_id)
+                pid = await runtime.create(
+                    sandbox_id=sandbox_id,
+                    policy_path=policy_path,
+                    env=env,
+                )
+            ip_address = await self._resolve_sandbox_ip_address(
+                sandbox_id, runtime=runtime,
+            )
+            async with self._lock:
+                current = self._get_sandbox(sandbox_id)
+                current.phase = SandboxPhase.READY
+                current.pid = pid
+                current.ip_address = ip_address
+                now = _local_now()
+                current.started_at = now
+                current.last_active_at = now
+                current.error_message = None
+                self._save_state(current)
+                self.audit.log(AuditEventType.SANDBOX_STARTED, sandbox_id)
+                return current
+        except Exception as e:
+            logger.error(
+                "Failed to restart Conch sandbox %s: %s",
+                sandbox_id,
+                e,
+                exc_info=True,
+            )
+            async with self._lock:
+                current = self._get_sandbox(sandbox_id)
+                current.phase = SandboxPhase.ERROR
+                current.error_message = str(e)
+                current.pid = None
+                current.ip_address = None
+                self._save_state(current)
+                return current
 
     async def delete_sandbox(self, sandbox_id: str) -> None:
         async with self._lock:
             ref = self._get_sandbox(sandbox_id)
+            runtime = self._runtime_for(ref)
             ref.phase = SandboxPhase.DELETING
             self._save_state(ref)
 
-        # Cleanup can wait on processes and namespace teardown. Keep it outside
-        # the global state lock so deleting one sandbox does not block unrelated
-        # sandbox operations.
-        try:
-            await self.runtime.cleanup(sandbox_id)
-        except WindowsAclCleanupError as exc:
-            async with self._lock:
-                self._record_acl_cleanup_failure(ref, exc)
-            raise
-        self.policy_engine.delete_sandbox_policy(sandbox_id)
-        self.audit.log(AuditEventType.SANDBOX_DELETED, sandbox_id)
-
-        async with self._lock:
-            self._sandboxes.pop(sandbox_id, None)
-            self._policies.pop(sandbox_id, None)
-            self._delete_state(sandbox_id)
+        await self._teardown_deleting_sandbox(sandbox_id, runtime)
 
     def _record_acl_cleanup_failure(self, ref: SandboxRef, exc: WindowsAclCleanupError) -> None:
         ref.phase = SandboxPhase.ERROR
@@ -773,14 +1186,25 @@ class SandboxManager:
         sandbox_id: str,
         request: SandboxExecRequest,
     ) -> ExecResult:
-        async with self._lock:
-            ref = self._get_sandbox(sandbox_id)
-            if ref.phase != SandboxPhase.READY:
-                raise SandboxStateError(
-                    f"Cannot exec in sandbox '{sandbox_id}': state is {ref.phase.value}"
-                )
-            self._mark_active(ref)
+        async with self._track_active_op(
+            sandbox_id,
+            require_ready=True,
+            action_desc="exec in",
+        ) as (_, runtime, runtime_name):
+            return await self._exec_in_sandbox_tracked(
+                sandbox_id,
+                request,
+                runtime,
+                runtime_name,
+            )
 
+    async def _exec_in_sandbox_tracked(
+        self,
+        sandbox_id: str,
+        request: SandboxExecRequest,
+        runtime: RuntimeAdapter,
+        runtime_name: str,
+    ) -> ExecResult:
         # One audit row per exec, emitted **after** the runtime returns so
         # the payload covers both intent (command/workdir) and outcome
         # (exit_code, stdout/stderr tail, duration, error). The earlier
@@ -800,8 +1224,12 @@ class SandboxManager:
             timeout=effective_timeout,
         )
         try:
-            result = await self.runtime.exec(sandbox_id, runtime_request)
-            if _is_daemon_ipc_exec_failure(result):
+            result = await runtime.exec(sandbox_id, runtime_request)
+            if (
+                runtime_name == RUNTIME_PROCESS
+                and _is_daemon_ipc_exec_failure(result)
+                and self._is_sandbox_ready_for_restart(sandbox_id)
+            ):
                 logger.warning(
                     "Daemon IPC exec failed for sandbox %s (exit=%s), "
                     "restarting sandbox once",
@@ -809,7 +1237,7 @@ class SandboxManager:
                     result.exit_code,
                 )
                 await self.restart_sandbox(sandbox_id)
-                result = await self.runtime.exec(sandbox_id, runtime_request)
+                result = await runtime.exec(sandbox_id, runtime_request)
         except Exception as exc:
             self.audit.log(
                 AuditEventType.EXEC_COMMAND,
@@ -839,20 +1267,30 @@ class SandboxManager:
         sandbox_id: str,
         request: SandboxBackgroundExecRequest,
     ) -> BackgroundExecResult:
-        async with self._lock:
-            ref = self._get_sandbox(sandbox_id)
-            if ref.phase != SandboxPhase.READY:
-                raise SandboxStateError(
-                    f"Cannot exec in sandbox '{sandbox_id}': state is {ref.phase.value}"
-                )
-            self._mark_active(ref)
+        async with self._track_active_op(
+            sandbox_id,
+            require_ready=True,
+            action_desc="exec in",
+        ) as (_, runtime, _):
+            return await self._exec_background_in_sandbox_tracked(
+                sandbox_id,
+                request,
+                runtime,
+            )
+
+    async def _exec_background_in_sandbox_tracked(
+        self,
+        sandbox_id: str,
+        request: SandboxBackgroundExecRequest,
+        runtime: RuntimeAdapter,
+    ) -> BackgroundExecResult:
 
         job_id = (
             generate_job_id()
             if request.job_id is None or request.job_id.strip() == ""
             else validate_custom_job_id(request.job_id.strip())
         )
-        existing = await self.runtime.list_background_jobs(sandbox_id)
+        existing = await runtime.list_background_jobs(sandbox_id)
         if any(item.job_id == job_id for item in existing):
             raise SandboxConflictError(
                 f"Background job '{job_id}' already exists in sandbox '{sandbox_id}'",
@@ -860,7 +1298,7 @@ class SandboxManager:
 
         start = time.monotonic()
         try:
-            result = await self.runtime.exec_background(
+            result = await runtime.exec_background(
                 sandbox_id,
                 RuntimeBackgroundExecRequest(
                     command=request.command,
@@ -904,9 +1342,11 @@ class SandboxManager:
         sandbox_id: str,
         job_id: str,
     ) -> BackgroundJobStatus:
-        async with self._lock:
-            self._get_sandbox(sandbox_id)
-        return await self.runtime.get_background_job(sandbox_id, job_id)
+        async with self._track_active_op(
+            sandbox_id,
+            require_ready=False,
+        ) as (_, runtime, _):
+            return await runtime.get_background_job(sandbox_id, job_id)
 
     async def list_background_jobs_in_sandbox(
         self,
@@ -914,12 +1354,14 @@ class SandboxManager:
         *,
         running_only: bool = False,
     ) -> list[BackgroundJobSummary]:
-        async with self._lock:
-            self._get_sandbox(sandbox_id)
-        return await self.runtime.list_background_jobs(
+        async with self._track_active_op(
             sandbox_id,
-            running_only=running_only,
-        )
+            require_ready=False,
+        ) as (_, runtime, _):
+            return await runtime.list_background_jobs(
+                sandbox_id,
+                running_only=running_only,
+            )
 
     async def kill_background_job_in_sandbox(
         self,
@@ -927,18 +1369,29 @@ class SandboxManager:
         job_id: str,
         signal: int = 15,
     ) -> KillBackgroundJobResult:
-        async with self._lock:
-            ref = self._get_sandbox(sandbox_id)
-            if ref.phase != SandboxPhase.READY:
-                raise SandboxStateError(
-                    f"Cannot kill background job in sandbox '{sandbox_id}': "
-                    f"state is {ref.phase.value}"
-                )
-            self._mark_active(ref)
+        async with self._track_active_op(
+            sandbox_id,
+            require_ready=True,
+            action_desc="kill background job in",
+        ) as (_, runtime, _):
+            return await self._kill_background_job_in_sandbox_tracked(
+                sandbox_id,
+                job_id,
+                signal,
+                runtime,
+            )
+
+    async def _kill_background_job_in_sandbox_tracked(
+        self,
+        sandbox_id: str,
+        job_id: str,
+        signal: int,
+        runtime: RuntimeAdapter,
+    ) -> KillBackgroundJobResult:
 
         start = time.monotonic()
         try:
-            result = await self.runtime.kill_background_job(
+            result = await runtime.kill_background_job(
                 sandbox_id,
                 job_id,
                 signum=signal,
@@ -968,52 +1421,31 @@ class SandboxManager:
         )
         return result
 
-    async def file_snapshot(
-        self,
-        sandbox_id: str,
-        payload: dict[str, Any],
-        content: bytes = b"",
-    ) -> tuple[dict[str, Any], bytes]:
-        async with self._lock:
-            ref = self._get_sandbox(sandbox_id)
-            if ref.phase != SandboxPhase.READY:
-                raise SandboxStateError(
-                    f"Cannot access snapshot in sandbox '{sandbox_id}': state is {ref.phase.value}"
-                )
-            self._mark_active(ref)
-        operation = payload["operation"]
-        await self._enforce_path_policy(
-            sandbox_id,
-            payload["path"],
-            op="write" if operation == "compare_replace" else "read",
-        )
-        response, raw = await self.runtime.file_snapshot(sandbox_id, payload, content)
-        self.audit.log(
-            AuditEventType.FILE_TRANSFER,
-            sandbox_id,
-            direction="upload" if operation == "compare_replace" else "download",
-            operation=operation,
-            sandbox_path=payload["path"],
-            size=len(content) if content else len(raw),
-            ok=response.get("ok") is True,
-            error=response.get("error"),
-            path="snapshot_ipc",
-        )
-        return response, raw
-
     async def upload_file_to_sandbox(
         self,
         sandbox_id: str,
         sandbox_path: str,
         content: bytes,
     ) -> None:
-        async with self._lock:
-            ref = self._get_sandbox(sandbox_id)
-            if ref.phase != SandboxPhase.READY:
-                raise SandboxStateError(
-                    f"Cannot upload to sandbox '{sandbox_id}': state is {ref.phase.value}"
-                )
-            self._mark_active(ref)
+        async with self._track_active_op(
+            sandbox_id,
+            require_ready=True,
+            action_desc="upload to",
+        ) as (_, runtime, _):
+            await self._upload_file_to_sandbox_tracked(
+                sandbox_id,
+                sandbox_path,
+                content,
+                runtime,
+            )
+
+    async def _upload_file_to_sandbox_tracked(
+        self,
+        sandbox_id: str,
+        sandbox_path: str,
+        content: bytes,
+        runtime: RuntimeAdapter,
+    ) -> None:
 
         # One audit row per upload, emitted after the call returns so the
         # payload covers both intent (path/size) and outcome (ok, error,
@@ -1040,7 +1472,7 @@ class SandboxManager:
         # spawning ``bash -c 'cat > "$target"'`` but skips the bash
         # cold-start and an extra fork/exec roundtrip per upload.
         try:
-            result = await self.runtime.write_file(
+            result = await runtime.write_file(
                 sandbox_id,
                 sandbox_path,
                 content,
@@ -1068,9 +1500,7 @@ class SandboxManager:
             return
 
         detail = result.detail or result.error or "unknown failure"
-        winerror = getattr(result, "winerror", None)
-        diagnostics = {"winerror": winerror} if winerror is not None else {}
-        _emit_result(False, error=detail, path="ipc", **diagnostics)
+        _emit_result(False, error=detail, path="ipc")
         raise SandboxStateError(
             f"Failed to upload file to '{sandbox_path}': {detail}"
         )
@@ -1138,14 +1568,25 @@ class SandboxManager:
         sandbox_id: str,
         sandbox_path: str,
     ) -> bytes:
-        async with self._lock:
-            ref = self._get_sandbox(sandbox_id)
-            if ref.phase != SandboxPhase.READY:
-                raise SandboxStateError(
-                    f"Cannot download from sandbox '{sandbox_id}': state is {ref.phase.value}"
-                )
-            self._mark_active(ref)
+        async with self._track_active_op(
+            sandbox_id,
+            require_ready=True,
+            action_desc="download from",
+        ) as (_, runtime, runtime_name):
+            return await self._download_file_from_sandbox_tracked(
+                sandbox_id,
+                sandbox_path,
+                runtime,
+                runtime_name,
+            )
 
+    async def _download_file_from_sandbox_tracked(
+        self,
+        sandbox_id: str,
+        sandbox_path: str,
+        runtime: RuntimeAdapter,
+        runtime_name: str,
+    ) -> bytes:
         # Mirror of ``upload_file_to_sandbox``: a single post-result row
         # carrying intent + outcome. ``size`` is filled in on success
         # (from the actual bytes returned), 0 otherwise.
@@ -1168,18 +1609,22 @@ class SandboxManager:
         # any path that user code couldn't read. Binary content survives
         # the IPC unchanged - no base64 round-trip.
         try:
-            result = await self.runtime.read_file(sandbox_id, sandbox_path)
+            result = await runtime.read_file(sandbox_id, sandbox_path)
         except Exception as exc:
             _emit_result(False, error=repr(exc), path="ipc")
             raise
-        if not result.ok and _is_daemon_ipc_file_op_failure(result):
+        if (
+            runtime_name == RUNTIME_PROCESS
+            and _is_daemon_ipc_file_op_failure(result)
+            and self._is_sandbox_ready_for_restart(sandbox_id)
+        ):
             logger.warning(
                 "Daemon IPC read failed for sandbox %s (%s), restarting sandbox once",
                 sandbox_id,
                 result.error,
             )
             await self.restart_sandbox(sandbox_id)
-            result = await self.runtime.read_file(sandbox_id, sandbox_path)
+            result = await runtime.read_file(sandbox_id, sandbox_path)
         if result.ok:
             content = result.content or b""
             _emit_result(True, size=len(content), path="ipc")
@@ -1261,18 +1706,28 @@ class SandboxManager:
         sandbox_id: str,
         request: SandboxListRequest,
     ) -> list[dict[str, object]]:
-        async with self._lock:
-            ref = self._get_sandbox(sandbox_id)
-            if ref.phase != SandboxPhase.READY:
-                raise SandboxStateError(
-                    f"Cannot list files in sandbox '{sandbox_id}': state is {ref.phase.value}"
-                )
-            self._mark_active(ref)
+        async with self._track_active_op(
+            sandbox_id,
+            require_ready=True,
+            action_desc="list files in",
+        ) as (_, runtime, _):
+            return await self._list_files_in_sandbox_tracked(
+                sandbox_id,
+                request,
+                runtime,
+            )
+
+    async def _list_files_in_sandbox_tracked(
+        self,
+        sandbox_id: str,
+        request: SandboxListRequest,
+        runtime: RuntimeAdapter,
+    ) -> list[dict[str, object]]:
 
         # Fast path: ask the daemon to walk the directory in-process.
         # Saves the python3 cold start and the fork+exec that the legacy
         # helper paid on every call.
-        result = await self.runtime.list_dir(
+        result = await runtime.list_dir(
             sandbox_id,
             request.sandbox_path,
             recursive=request.recursive,
@@ -1394,26 +1849,65 @@ class SandboxManager:
         pattern: str,
         exclude_patterns: list[str] | None = None,
     ) -> list[dict[str, object]]:
-        if self._runtime_name == "windows":
-            await self._enforce_path_policy(sandbox_id, sandbox_path, op="read")
-            async with self._lock:
-                ref = self._get_sandbox(sandbox_id)
-                if ref.phase != SandboxPhase.READY:
-                    raise SandboxStateError(f"Cannot search sandbox '{sandbox_id}': state is {ref.phase.value}")
-                self._mark_active(ref)
-            try:
-                items = await self.runtime.search_files(sandbox_id, sandbox_path, pattern, exclude_patterns)
-            except FileNotFoundError:
-                raise
-            except NotADirectoryError as exc:
-                raise SandboxStateError(f"Sandbox path '{sandbox_path}' is not a directory") from exc
-            except OSError as exc:
-                raise SandboxStateError(f"Failed to search files in '{sandbox_path}': {exc}") from exc
-            self.audit.log(
-                AuditEventType.FILE_SEARCH, sandbox_id,
-                path=sandbox_path, pattern=pattern, ok=True, result_count=len(items),
+        async with self._track_active_op(
+            sandbox_id,
+            require_ready=True,
+            action_desc="search files in",
+        ) as (_, runtime, runtime_name):
+            if runtime_name == "windows":
+                await self._enforce_path_policy(sandbox_id, sandbox_path, op="read")
+                try:
+                    items = await runtime.search_files(
+                        sandbox_id, sandbox_path, pattern, exclude_patterns,
+                    )
+                except FileNotFoundError:
+                    raise
+                except NotADirectoryError as exc:
+                    raise SandboxStateError(
+                        f"Sandbox path '{sandbox_path}' is not a directory"
+                    ) from exc
+                except OSError as exc:
+                    raise SandboxStateError(
+                        f"Failed to search files in '{sandbox_path}': {exc}"
+                    ) from exc
+                self.audit.log(
+                    AuditEventType.FILE_SEARCH, sandbox_id,
+                    path=sandbox_path, pattern=pattern, ok=True, result_count=len(items),
+                )
+                return items
+            return await self._search_files_in_sandbox_tracked(
+                sandbox_id,
+                sandbox_path,
+                pattern,
+                exclude_patterns,
+                runtime,
             )
-            return items
+
+    async def _search_files_in_sandbox_tracked(
+        self,
+        sandbox_id: str,
+        sandbox_path: str,
+        pattern: str,
+        exclude_patterns: list[str] | None,
+        runtime: RuntimeAdapter,
+    ) -> list[dict[str, object]]:
+
+        result = await runtime.search_files(
+            sandbox_id,
+            sandbox_path,
+            [pattern],
+            exclude_patterns=exclude_patterns,
+        )
+        if result.ok:
+            return list(result.items or [])
+        if result.error != "unsupported":
+            if result.error == "not_found":
+                raise FileNotFoundError(sandbox_path)
+            raise SandboxStateError(
+                f"Failed to search files in '{sandbox_path}': "
+                f"{result.detail or result.error}"
+            )
+
         script = textwrap.dedent(
             """
             import datetime
@@ -1492,13 +1986,44 @@ class SandboxManager:
             self._get_sandbox(sandbox_id)
             return self.audit.read_logs_raw(sandbox_id)
 
+    async def file_snapshot(
+        self,
+        sandbox_id: str,
+        payload: dict[str, Any],
+        content: bytes = b"",
+    ) -> tuple[dict[str, Any], bytes]:
+        async with self._track_active_op(
+            sandbox_id,
+            require_ready=True,
+            action_desc="access snapshot in",
+        ) as (_, runtime, _):
+            operation = payload["operation"]
+            await self._enforce_path_policy(
+                sandbox_id,
+                payload["path"],
+                op="write" if operation == "compare_replace" else "read",
+            )
+            response, raw = await runtime.file_snapshot(sandbox_id, payload, content)
+            self.audit.log(
+                AuditEventType.FILE_TRANSFER,
+                sandbox_id,
+                direction="upload" if operation == "compare_replace" else "download",
+                operation=operation,
+                sandbox_path=payload["path"],
+                size=len(content) if content else len(raw),
+                ok=response.get("ok") is True,
+                error=response.get("error"),
+                path="snapshot_ipc",
+            )
+            return response, raw
+
     @staticmethod
     def _normalize_policy_path(path: str) -> str:
         """Normalize a path for case-insensitive matching."""
-        p = os.path.normpath(path)
+        normalized = os.path.normpath(path)
         if sys.platform == "win32":
-            p = p.lower()
-        return p
+            normalized = normalized.lower()
+        return normalized
 
     @staticmethod
     def _path_matches_rule(path_norm: str, rule_norm: str) -> bool:
@@ -1531,7 +2056,7 @@ class SandboxManager:
         else:
             deny_rules = list(getattr(fs, "deny_write", None) or [])
 
-        deny_rules = [r for r in deny_rules if r and "{{" not in r]
+        deny_rules = [rule for rule in deny_rules if rule and "{{" not in rule]
         if not deny_rules:
             return
 
@@ -1559,3 +2084,696 @@ class SandboxManager:
             policy = self.policy_engine.load_policy_from_file(policy_path)
             self._policies[sandbox_id] = policy
             return policy
+
+    _POLICY_UPDATE_TOP_KEYS = frozenset({"network", "conch"})
+    _CONCH_UPDATE_KEYS = frozenset({"network"})
+    _NETWORK_UPDATE_KEYS = frozenset({"egress", "ingress"})
+
+    @classmethod
+    def validate_network_policy_update(
+        cls,
+        policy_data: Mapping[str, object] | None,
+    ) -> tuple[dict[str, object] | None, dict[str, object] | None]:
+        """Validate a process-runtime network update payload.
+
+        Kept for compatibility with callers that only touch ``policy.network``.
+        """
+        process = cls.validate_policy_update_payload(
+            policy_data,
+            allow_network=True,
+            allow_conch=False,
+            require_any=True,
+        )
+        return process["network"]
+
+    def _merge_network_rules_update(
+        self,
+        current: SecurityPolicy,
+        egress: dict[str, object] | None,
+        ingress: dict[str, object] | None,
+        policy_mode: PolicyMode,
+    ) -> SecurityPolicy:
+        """Apply egress/ingress update onto a sandbox's current effective policy."""
+        if not self._policy_updates_enabled and policy_mode == PolicyMode.OVERRIDE:
+            # Personal ProcessRuntime retains develop's full directional
+            # replacement. AgentOS updates instead preserve absent leaves.
+            network = current.network.model_copy(deep=True)
+            if egress is not None:
+                network.egress = NetworkRulePolicy.model_validate(egress)
+            if ingress is not None:
+                network.ingress = NetworkRulePolicy.model_validate(ingress)
+            return current.model_copy(deep=True, update={"network": network})
+        network_fragment: dict[str, object] = {}
+        if egress is not None:
+            network_fragment["egress"] = egress
+        if ingress is not None:
+            network_fragment["ingress"] = ingress
+        fragment: dict[str, object] = {"network": network_fragment}
+        return self.policy_engine.merge_policy(
+            current, fragment, mode=policy_mode.value,
+        )
+
+    async def _load_sandbox_policy_unlocked(self, sandbox_id: str) -> SecurityPolicy:
+        policy = self._policies.get(sandbox_id)
+        if policy is not None:
+            return policy
+        policy_path = self.policy_engine.get_sandbox_policy_path(sandbox_id)
+        if policy_path is None:
+            raise SandboxStateError(f"No policy found for sandbox {sandbox_id}")
+        policy = self.policy_engine.load_policy_from_file(policy_path)
+        self._policies[sandbox_id] = policy
+        return policy
+
+    async def _apply_network_policy_update_unlocked(
+        self,
+        sandbox_id: str,
+        egress: dict[str, object] | None,
+        ingress: dict[str, object] | None,
+        policy_mode: PolicyMode,
+        *,
+        reject_host: bool,
+    ) -> SecurityPolicy | None:
+        """Merge, persist, and optionally hot-apply process network rules."""
+        ref = self._get_sandbox(sandbox_id)
+        if ref.runtime != RUNTIME_PROCESS:
+            if reject_host:
+                raise PolicyValidationError(
+                    f"Sandbox '{sandbox_id}' uses runtime '{ref.runtime}'; "
+                    "update policy.conch.network instead of policy.network"
+                )
+            return None
+
+        current = await self._load_sandbox_policy_unlocked(sandbox_id)
+        if current.network.mode != NetworkMode.ISOLATED:
+            if reject_host:
+                raise PolicyValidationError(
+                    f"Cannot update network rules for sandbox '{sandbox_id}': "
+                    f"network.mode is '{current.network.mode.value}' "
+                    "(only isolated sandboxes support dynamic network updates)"
+                )
+            return None
+
+        updated = self._merge_network_rules_update(
+            current, egress, ingress, policy_mode,
+        )
+        self.policy_engine.validate_policy(updated)
+        self._persist_updated_policy(sandbox_id, updated)
+
+        runtime = self._runtime_for(ref)
+        hot_apply = (
+            ref.phase == SandboxPhase.READY
+            and await runtime.is_running(sandbox_id)
+        )
+        if hot_apply:
+            update_fn = getattr(runtime, "update_network_policy", None)
+            if update_fn is None:
+                raise SandboxStateError(
+                    f"Runtime cannot hot-update network policy for sandbox '{sandbox_id}'"
+                )
+            await update_fn(sandbox_id, updated.network)
+
+        return updated
+
+    async def update_policy(
+        self,
+        sandbox_id: str,
+        policy_data: Mapping[str, object] | None,
+        policy_mode: PolicyMode = PolicyMode.OVERRIDE,
+    ) -> SecurityPolicy:
+        """Update network ingress/egress for a single sandbox."""
+        if self._get_sandbox(sandbox_id).runtime != RUNTIME_CONCH:
+            return await self._update_process_policy(sandbox_id, policy_data=policy_data, policy_mode=policy_mode)
+        async with self._lock:
+            ref = self._get_sandbox(sandbox_id)
+            if ref.runtime == RUNTIME_CONCH:
+                fragments = self.validate_policy_update_payload(
+                    policy_data,
+                    allow_network=False,
+                    allow_conch=True,
+                    require_any=True,
+                )
+                conch = fragments["conch"]
+                if conch is None:
+                    raise PolicyValidationError(
+                        "policy.conch.network is required for Conch network update"
+                    )
+                egress, ingress = conch
+                updated = await self._apply_conch_network_policy_update_unlocked(
+                    sandbox_id,
+                    egress,
+                    ingress,
+                    policy_mode,
+                    reject_mismatch=True,
+                )
+            else:
+                fragments = self.validate_policy_update_payload(
+                    policy_data,
+                    allow_network=True,
+                    allow_conch=False,
+                    require_any=True,
+                )
+                network = fragments["network"]
+                if network is None:
+                    raise PolicyValidationError(
+                        "policy.network is required for process network update"
+                    )
+                egress, ingress = network
+                updated = await self._apply_network_policy_update_unlocked(
+                    sandbox_id,
+                    egress,
+                    ingress,
+                    policy_mode,
+                    reject_host=True,
+                )
+            if updated is None:
+                raise SandboxStateError(
+                    f"Failed to update network policy for sandbox '{sandbox_id}'"
+                )
+            return updated
+
+    async def update_all_policies(
+        self,
+        policy_data: Mapping[str, object] | None,
+        policy_mode: PolicyMode = PolicyMode.OVERRIDE,
+        update_default_policy: bool = False,
+        update_existing_sandboxes: bool = True,
+    ) -> dict[str, object]:
+        """Apply a policy fragment to the default template and/or live sandboxes.
+
+        When ``update_default_policy`` is true the (full sandbox) fragment is
+        deep-merged into ``self.policy`` and the result is written to
+        ``update_policy.yaml`` (single merged document, overwritten each time).
+        On restart that file becomes the default policy when present.
+        The warm pool then adopts that policy: parked sandboxes that no longer
+        match are discarded and later refills use the new template.
+        ``timeout`` changes also restart the idle reaper.
+        ``inference_privacy_proxies`` is ignored.
+
+        When ``update_existing_sandboxes`` is true only ``network`` /
+        ``conch.network`` egress/ingress are hot-applied to registered sandboxes.
+        """
+        # Fast path: no default-policy persistence and no conch sandbox to
+        # fan out to, so only live network policies need a hot update.
+        fast_path = (
+            not self._policy_updates_enabled
+            and not update_default_policy
+            and update_existing_sandboxes
+        )
+        if fast_path and all(
+            ref.runtime != RUNTIME_CONCH for ref in self._sandboxes.values()
+        ):
+            result = await self._update_all_network_policies(policy_data=policy_data, policy_mode=policy_mode)
+            return {**result, "default_updated": False, "default_policy": None}
+        if update_default_policy and not self._policy_updates_enabled:
+            raise PolicyValidationError("default policy persistence requires AgentOS profile")
+        fragment = self._strip_batch_policy_fragment(policy_data)
+        process_fragment = None
+        conch_fragment = None
+        if update_existing_sandboxes:
+            hot_fragments = self._extract_hot_update_network_fragments(fragment)
+            process_fragment = hot_fragments["network"]
+            conch_fragment = hot_fragments["conch"]
+
+        default_policy: dict[str, object] | None = None
+        sandbox_ids: list[str] = []
+        async with self._lock:
+            if update_default_policy:
+                # Merge against the latest committed default under the lock;
+                # concurrent API and watch updates must not lose each other.
+                candidate = self.policy_engine.merge_policy(
+                    self.policy, fragment, mode=policy_mode.value,
+                )
+                self.policy_engine.validate_policy(candidate)
+                self.policy_engine.validate_conch_policy(candidate)
+                previous_timeout = self.policy.timeout
+                self.update_store.save(candidate)
+                self.policy = candidate
+                default_policy = self.policy.model_dump(mode="json")
+                logger.info(
+                    "default sandbox policy updated (mode=%s); "
+                    "persisted to %s",
+                    policy_mode.value,
+                    self.update_store.path,
+                )
+                if self.policy.timeout != previous_timeout:
+                    # update_timeout_policy grabs no outer lock itself; we already
+                    # hold ``self._lock``. Re-apply timeout via stop/start reaper
+                    # without re-entering the lock-dependent paths that mutate
+                    # ``self.policy`` twice: set timeout is already on self.policy.
+                    await self.stop_idle_reaper()
+                    self.start_idle_reaper()
+            if update_existing_sandboxes:
+                sandbox_ids = list(self._sandboxes.keys())
+
+        if update_default_policy:
+            await self._refresh_warm_pool(self.policy)
+
+        updated_ids: list[str] = []
+        skipped: list[dict[str, str]] = []
+        failed: list[dict[str, str]] = []
+
+        if not update_existing_sandboxes:
+            return {
+                "updated": updated_ids,
+                "skipped": skipped,
+                "failed": failed,
+                "default_updated": update_default_policy,
+                "default_policy": default_policy,
+            }
+
+        for sandbox_id in sandbox_ids:
+            try:
+                async with self._lock:
+                    ref = self._get_sandbox(sandbox_id)
+                    if ref.runtime == RUNTIME_CONCH:
+                        if conch_fragment is None:
+                            skipped.append({
+                                "sandbox_id": sandbox_id,
+                                "reason": "no conch.network fragment in request",
+                            })
+                            continue
+                        egress, ingress = conch_fragment
+                        result = await self._apply_conch_network_policy_update_unlocked(
+                            sandbox_id,
+                            egress,
+                            ingress,
+                            policy_mode,
+                            reject_mismatch=False,
+                        )
+                        skip_reason = "runtime mismatch"
+                    else:
+                        if process_fragment is None:
+                            skipped.append({
+                                "sandbox_id": sandbox_id,
+                                "reason": "no network fragment in request",
+                            })
+                            continue
+                        egress, ingress = process_fragment
+                        result = await self._apply_network_policy_update_unlocked(
+                            sandbox_id,
+                            egress,
+                            ingress,
+                            policy_mode,
+                            reject_host=False,
+                        )
+                        skip_reason = "network.mode is host"
+                if result is None:
+                    skipped.append({
+                        "sandbox_id": sandbox_id,
+                        "reason": skip_reason,
+                    })
+                else:
+                    updated_ids.append(sandbox_id)
+            except SandboxNotFoundError:
+                skipped.append({
+                    "sandbox_id": sandbox_id,
+                    "reason": "sandbox no longer exists",
+                })
+            except Exception as exc:
+                logger.exception(
+                    "Failed to update network policy for sandbox %s",
+                    sandbox_id,
+                )
+                failed.append({
+                    "sandbox_id": sandbox_id,
+                    "error": str(exc) or exc.__class__.__name__,
+                })
+
+        return {
+            "updated": updated_ids,
+            "skipped": skipped,
+            "failed": failed,
+            "default_updated": update_default_policy,
+            "default_policy": default_policy,
+        }
+
+    async def _refresh_warm_pool(self, policy: SecurityPolicy) -> None:
+        """Apply a new default policy to the process warm pool, if one is running."""
+        replace = getattr(self.runtime, "replace_warm_pool_template", None)
+        if replace is None:
+            return
+        try:
+            await asyncio.to_thread(replace, policy)
+        except Exception:
+            logger.exception(
+                "Failed to refresh warm pool after default policy update",
+            )
+
+    @staticmethod
+    def _strip_batch_policy_fragment(
+        policy_data: Mapping[str, object] | None,
+    ) -> dict[str, object]:
+        if policy_data is None:
+            raise PolicyValidationError("'policy' is required")
+        if not isinstance(policy_data, Mapping):
+            raise PolicyValidationError("'policy' must be an object")
+        fragment = dict(policy_data)
+        fragment.pop("inference_privacy_proxies", None)
+        return fragment
+
+
+    def _extract_hot_update_network_fragments(
+        self,
+        policy_data: Mapping[str, object],
+    ) -> dict[str, tuple[dict[str, object] | None, dict[str, object] | None] | None]:
+        """Pull egress/ingress for live sandboxes; ignore other policy fields."""
+        result: dict[
+            str, tuple[dict[str, object] | None, dict[str, object] | None] | None
+        ] = {"network": None, "conch": None}
+
+        network = policy_data.get("network")
+        if isinstance(network, Mapping) and (
+            "egress" in network or "ingress" in network
+        ):
+            result["network"] = self._parse_network_directions(
+                {
+                    key: network[key]
+                    for key in ("egress", "ingress")
+                    if key in network
+                },
+                label="network",
+                model_cls=NetworkRulePolicy,
+            )
+
+        conch = policy_data.get("conch")
+        if isinstance(conch, Mapping) and "network" in conch:
+            conch_network = conch["network"]
+            if not isinstance(conch_network, Mapping):
+                raise PolicyValidationError("'policy.conch.network' must be an object")
+            if "egress" in conch_network or "ingress" in conch_network:
+                result["conch"] = self._parse_network_directions(
+                    {
+                        key: conch_network[key]
+                        for key in ("egress", "ingress")
+                        if key in conch_network
+                    },
+                    label="conch.network",
+                    model_cls=ConchDirectionPolicy,
+                )
+        return result
+
+
+    def _runtime_for(self, ref: SandboxRef) -> RuntimeAdapter:
+        if ref.runtime == RUNTIME_CONCH:
+            if self._conch_runtime is None:
+                from jiuwenbox.server.runtime.conch import ConchRuntime
+                self._conch_runtime = ConchRuntime()
+            return self._conch_runtime
+        if ref.runtime == RUNTIME_LITE:
+            if getattr(self, "_lite", None) is None:
+                from jiuwenbox.server.runtime.lite import LiteRuntime
+                self._lite = LiteRuntime()
+            return self._lite
+        if ref.runtime == "windows":
+            from jiuwenbox.server.runtime.registry import get_runtime
+            return get_runtime("windows")
+        return self.runtime
+
+
+    @classmethod
+    def _parse_direction_fragment(
+        cls,
+        raw: object,
+        *,
+        label: str,
+        model_cls: type,
+    ) -> dict[str, object] | None:
+        if raw is None:
+            return None
+        if not isinstance(raw, Mapping):
+            raise PolicyValidationError(f"'{label}' must be an object")
+        try:
+            model_cls.model_validate(raw)
+        except Exception as exc:
+            raise PolicyValidationError(f"Invalid {label}: {exc}") from exc
+        fields = set(model_cls.model_fields)
+        return {key: raw[key] for key in raw if key in fields}
+
+
+    @classmethod
+    def _parse_network_directions(
+        cls,
+        network: object,
+        *,
+        label: str,
+        model_cls: type,
+    ) -> tuple[dict[str, object] | None, dict[str, object] | None]:
+        if not isinstance(network, Mapping):
+            raise PolicyValidationError(f"'{label}' must be an object")
+        unexpected_net = sorted(set(network.keys()) - cls._NETWORK_UPDATE_KEYS)
+        if unexpected_net:
+            raise PolicyValidationError(
+                f"Only {label}.egress/ingress can be updated dynamically; "
+                f"unsupported fields: {unexpected_net}"
+            )
+        if "egress" not in network and "ingress" not in network:
+            raise PolicyValidationError(
+                f"At least one of {label}.egress or {label}.ingress is required"
+            )
+        egress = cls._parse_direction_fragment(
+            network.get("egress"), label=f"{label}.egress", model_cls=model_cls,
+        )
+        ingress = cls._parse_direction_fragment(
+            network.get("ingress"), label=f"{label}.ingress", model_cls=model_cls,
+        )
+        return egress, ingress
+
+
+    @classmethod
+    def validate_policy_update_payload(
+        cls,
+        policy_data: Mapping[str, object] | None,
+        *,
+        allow_network: bool,
+        allow_conch: bool,
+        require_any: bool,
+    ) -> dict[str, tuple[dict[str, object] | None, dict[str, object] | None] | None]:
+        """Validate dynamic network update payload for process and/or Conch."""
+        if policy_data is None:
+            raise PolicyValidationError("'policy' is required")
+        if not isinstance(policy_data, Mapping):
+            raise PolicyValidationError("'policy' must be an object")
+
+        allowed: set[str] = set()
+        if allow_network:
+            allowed.add("network")
+        if allow_conch:
+            allowed.add("conch")
+        unexpected = sorted(set(policy_data.keys()) - allowed)
+        if unexpected:
+            supported = " / ".join(f"'policy.{key}'" for key in sorted(allowed)) or "none"
+            raise PolicyValidationError(
+                f"Only {supported} updates are supported in this API; "
+                f"unsupported fields: {unexpected}"
+            )
+
+        result: dict[
+            str, tuple[dict[str, object] | None, dict[str, object] | None] | None
+        ] = {"network": None, "conch": None}
+
+        if allow_network and "network" in policy_data:
+            result["network"] = cls._parse_network_directions(
+                policy_data["network"],
+                label="network",
+                model_cls=NetworkRulePolicy,
+            )
+
+        if allow_conch and "conch" in policy_data:
+            conch = policy_data["conch"]
+            if not isinstance(conch, Mapping):
+                raise PolicyValidationError("'policy.conch' must be an object")
+            unexpected_conch = sorted(set(conch.keys()) - cls._CONCH_UPDATE_KEYS)
+            if unexpected_conch:
+                raise PolicyValidationError(
+                    "Only 'policy.conch.network' can be updated dynamically; "
+                    f"unsupported fields: {unexpected_conch}"
+                )
+            if "network" not in conch:
+                raise PolicyValidationError("'policy.conch.network' is required")
+            result["conch"] = cls._parse_network_directions(
+                conch["network"],
+                label="conch.network",
+                model_cls=ConchDirectionPolicy,
+            )
+
+        if require_any and result["network"] is None and result["conch"] is None:
+            raise PolicyValidationError(
+                "At least one of policy.network or policy.conch.network is required"
+            )
+        return result
+
+
+    def _merge_conch_network_rules_update(
+        self,
+        current: SecurityPolicy,
+        egress: dict[str, object] | None,
+        ingress: dict[str, object] | None,
+        policy_mode: PolicyMode,
+    ) -> SecurityPolicy:
+        """Apply Conch egress/ingress update onto current effective policy."""
+        network_fragment: dict[str, object] = {}
+        if egress is not None:
+            network_fragment["egress"] = egress
+        if ingress is not None:
+            network_fragment["ingress"] = ingress
+        fragment: dict[str, object] = {
+            "conch": {"network": network_fragment},
+        }
+        return self.policy_engine.merge_policy(
+            current, fragment, mode=policy_mode.value,
+        )
+
+
+    def _persist_updated_policy(
+        self,
+        sandbox_id: str,
+        updated: SecurityPolicy,
+    ) -> None:
+        self.policy_engine.write_sandbox_policy(sandbox_id, updated)
+        self._policies[sandbox_id] = updated
+        self.audit.log(
+            AuditEventType.POLICY_APPLIED,
+            sandbox_id,
+            policy_name=updated.name,
+        )
+
+
+    async def _apply_conch_network_policy_update_unlocked(
+        self,
+        sandbox_id: str,
+        egress: dict[str, object] | None,
+        ingress: dict[str, object] | None,
+        policy_mode: PolicyMode,
+        *,
+        reject_mismatch: bool,
+    ) -> SecurityPolicy | None:
+        """Merge and optionally hot-apply Conch network rules for one sandbox."""
+        ref = self._get_sandbox(sandbox_id)
+        if ref.runtime != RUNTIME_CONCH:
+            if reject_mismatch:
+                raise PolicyValidationError(
+                    f"Sandbox '{sandbox_id}' uses runtime '{ref.runtime}'; "
+                    "update policy.network instead of policy.conch.network"
+                )
+            return None
+
+        current = await self._load_sandbox_policy_unlocked(sandbox_id)
+        updated = self._merge_conch_network_rules_update(
+            current, egress, ingress, policy_mode,
+        )
+        # Re-validate Conch network constraints (destination limits, IPv4).
+        ConchNetworkPolicy.model_validate(updated.conch.network.model_dump())
+        self.policy_engine.validate_policy(updated)
+
+        runtime = self._runtime_for(ref)
+        hot_apply = (
+            ref.phase == SandboxPhase.READY
+            and await runtime.is_running(sandbox_id)
+        )
+        if hot_apply:
+            update_fn = getattr(runtime, "update_network_policy", None)
+            if update_fn is None:
+                raise SandboxStateError(
+                    f"Runtime cannot hot-update Conch network policy for "
+                    f"sandbox '{sandbox_id}'"
+                )
+            await update_fn(sandbox_id, updated.conch.network)
+            try:
+                self._persist_updated_policy(sandbox_id, updated)
+            except Exception:
+                try:
+                    await update_fn(sandbox_id, current.conch.network)
+                except Exception:
+                    logger.exception(
+                        "Failed to rollback Conch network policy for sandbox %s "
+                        "after persist failure",
+                        sandbox_id,
+                    )
+                raise
+            return updated
+
+        # STOPPED/ERROR (or not running): persist only; next start applies rules.
+        self._persist_updated_policy(sandbox_id, updated)
+        return updated
+
+
+    async def _update_all_network_policies(
+        self,
+        policy_data: Mapping[str, object] | None,
+        policy_mode: PolicyMode = PolicyMode.OVERRIDE,
+    ) -> dict[str, object]:
+        """Apply the same network update to every registered sandbox.
+
+        Request-body validation failures raise before any sandbox is touched.
+        Per-sandbox host-mode sandboxes are skipped; other failures are
+        collected without aborting the batch.
+        """
+        egress, ingress = self.validate_network_policy_update(policy_data)
+
+        async with self._lock:
+            sandbox_ids = list(self._sandboxes.keys())
+
+        updated_ids: list[str] = []
+        skipped: list[dict[str, str]] = []
+        failed: list[dict[str, str]] = []
+
+        for sandbox_id in sandbox_ids:
+            try:
+                async with self._lock:
+                    result = await self._apply_network_policy_update_unlocked(
+                        sandbox_id,
+                        egress,
+                        ingress,
+                        policy_mode,
+                        reject_host=False,
+                    )
+                if result is None:
+                    skipped.append({
+                        "sandbox_id": sandbox_id,
+                        "reason": "network.mode is host",
+                    })
+                else:
+                    updated_ids.append(sandbox_id)
+            except SandboxNotFoundError:
+                # Deleted between snapshot and update — treat as skip.
+                skipped.append({
+                    "sandbox_id": sandbox_id,
+                    "reason": "sandbox no longer exists",
+                })
+            except Exception as exc:
+                logger.exception(
+                    "Failed to update network policy for sandbox %s",
+                    sandbox_id,
+                )
+                failed.append({
+                    "sandbox_id": sandbox_id,
+                    "error": str(exc) or exc.__class__.__name__,
+                })
+
+        return {
+            "updated": updated_ids,
+            "skipped": skipped,
+            "failed": failed,
+        }
+
+    async def _update_process_policy(
+        self,
+        sandbox_id: str,
+        policy_data: Mapping[str, object] | None,
+        policy_mode: PolicyMode = PolicyMode.OVERRIDE,
+    ) -> SecurityPolicy:
+        """Update network ingress/egress for a single sandbox."""
+        egress, ingress = self.validate_network_policy_update(policy_data)
+        async with self._lock:
+            updated = await self._apply_network_policy_update_unlocked(
+                sandbox_id,
+                egress,
+                ingress,
+                policy_mode,
+                reject_host=True,
+            )
+            if updated is None:
+                raise SandboxStateError(
+                    f"Failed to update network policy for sandbox '{sandbox_id}'"
+                )
+            return updated
