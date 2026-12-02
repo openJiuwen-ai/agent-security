@@ -19,6 +19,7 @@ are supplied by the caller.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -74,6 +75,41 @@ class SkillContextBuilder:
         skill_path: Path,
         config: object = None,
         llm_client: LLMClient | None = None,
+        declaration_doc: str = "SKILL.md",
+    ) -> SkillContext:
+        """Build a context off the event loop, then optionally compress it."""
+        context = await asyncio.to_thread(
+            self._build_sync,
+            skill_path,
+            config,
+            declaration_doc,
+        )
+        if llm_client is not None:
+            for _rel_path, chunks in context.chunks.items():
+                for chunk in chunks:
+                    if (
+                        chunk.is_truncated
+                        and not chunk.is_code
+                        and chunk.compression_status == CompressionStatus.RAW
+                    ):
+                        try:
+                            compressed = await llm_client.compress(chunk.content)
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning(
+                                "chunk compression failed for %s: %s",
+                                _rel_path,
+                                exc,
+                            )
+                            continue
+                        if compressed is not None:
+                            chunk.compressed_content = compressed
+                            chunk.compression_status = CompressionStatus.LLM_COMPRESSED
+        return context
+
+    def _build_sync(
+        self,
+        skill_path: Path,
+        config: object = None,
         declaration_doc: str = "SKILL.md",
     ) -> SkillContext:
         """Scan *skill_path* and return a fully populated ``SkillContext``.
@@ -305,24 +341,6 @@ class SkillContextBuilder:
         for rel_path, cs in chunks.items():
             e = extension_of(rel_path)
             chunks_by_ext.setdefault(e, []).extend(cs)
-
-        # ── 5. (Optional) LLM compression of large text chunks ──
-        if llm_client is not None:
-            for _rel_path, cs in chunks.items():
-                for chunk in cs:
-                    if chunk.is_truncated and not chunk.is_code and chunk.compression_status == CompressionStatus.RAW:
-                        try:
-                            compressed = await llm_client.compress(chunk.content)
-                        except Exception as exc:  # noqa: BLE001
-                            logger.warning(
-                                "chunk compression failed for %s: %s",
-                                _rel_path,
-                                exc,
-                            )
-                            continue
-                        if compressed is not None:
-                            chunk.compressed_content = compressed
-                            chunk.compression_status = CompressionStatus.LLM_COMPRESSED
 
         return SkillContext(
             skill_path=resolved_root,
