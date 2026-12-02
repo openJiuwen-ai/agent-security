@@ -110,68 +110,39 @@ def _is_pure_comment_line(line: str, markers: tuple[str, ...] = ("#", "//")) -> 
     return any(stripped.startswith(m) for m in markers)
 
 
-def _serialize_python(source: str) -> tuple[str, dict[int, int]]:
-    """Drop pure-comment lines + blank lines; strip trailing inline comments."""
-    comment_ranges = _find_python_comments(source)
-    lines = source.split("\n")
-    line_action: dict[int, str] = {}
-    for sl, sc, el, ec in comment_ranges:
-        line = lines[sl - 1] if 0 <= sl - 1 < len(lines) else ""
-        line_action[sl] = "drop" if _is_pure_comment_line(line, ("#",)) else "strip"
-        for covered_line in range(sl + 1, el + 1):
-            line_action[covered_line] = "drop"
+def _strip_comment_ranges(
+    lines: list[str], ranges: list[tuple[int, int, int, int]]
+) -> tuple[str, dict[int, int]]:
+    """Remove only the comment spans, preserving code before/after them."""
     new_lines: list[str] = []
     line_map: dict[int, int] = {}
-    new_line_no = 0
     for old_line_no, line in enumerate(lines, start=1):
-        action = line_action.get(old_line_no)
-        if action == "drop":
+        cuts: list[tuple[int, int]] = []
+        for sl, sc, el, ec in ranges:
+            if sl <= old_line_no <= el:
+                start = sc if old_line_no == sl else 0
+                end = ec if old_line_no == el else len(line)
+                if start < end:
+                    cuts.append((start, end))
+        if cuts:
+            for start, end in sorted(cuts, reverse=True):
+                line = line[:start] + line[end:]
+        if not line.strip():
+            # Pure comment line, or the comment was the only content.
             continue
-        if not line.strip() and action is None:
-            continue
-        if action == "strip":
-            for sl, sc, el, ec in comment_ranges:
-                if sl == old_line_no:
-                    line = line[:sc].rstrip()
-                    break
-            if not line.strip():
-                continue
-        new_line_no += 1
-        line_map[new_line_no] = old_line_no
-        new_lines.append(line)
+        new_lines.append(line.rstrip())
+        line_map[len(new_lines)] = old_line_no
     return "\n".join(new_lines), line_map
+
+
+def _serialize_python(source: str) -> tuple[str, dict[int, int]]:
+    """Drop pure-comment lines + blank lines; strip inline comments."""
+    return _strip_comment_ranges(source.split("\n"), _find_python_comments(source))
 
 
 def _serialize_ts(ext: str, source: str) -> tuple[str, dict[int, int]]:
-    """Drop JS/TS/Bash pure-comment lines + blank lines; strip trailing comments."""
-    comment_ranges = _find_ts_comments(ext, source)
-    lines = source.split("\n")
-    line_action: dict[int, str] = {}
-    for sl, sc, el, ec in comment_ranges:
-        line = lines[sl - 1] if 0 <= sl - 1 < len(lines) else ""
-        line_action[sl] = "drop" if _is_pure_comment_line(line, ("#", "//")) else "strip"
-        for covered_line in range(sl + 1, el + 1):
-            line_action[covered_line] = "drop"
-    new_lines: list[str] = []
-    line_map: dict[int, int] = {}
-    new_line_no = 0
-    for old_line_no, line in enumerate(lines, start=1):
-        action = line_action.get(old_line_no)
-        if action == "drop":
-            continue
-        if not line.strip() and action is None:
-            continue
-        if action == "strip":
-            for sl, sc, el, ec in comment_ranges:
-                if sl == old_line_no:
-                    line = line[:sc].rstrip()
-                    break
-            if not line.strip():
-                continue
-        new_line_no += 1
-        line_map[new_line_no] = old_line_no
-        new_lines.append(line)
-    return "\n".join(new_lines), line_map
+    """Drop JS/TS/Bash pure-comment lines + blank lines; strip inline comments."""
+    return _strip_comment_ranges(source.split("\n"), _find_ts_comments(ext, source))
 
 
 def serialize_code(source: str, ext: str) -> CompressionResult:
