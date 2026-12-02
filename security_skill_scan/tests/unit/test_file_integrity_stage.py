@@ -130,7 +130,8 @@ class TestSymlinkEscape:
         assert "symlink" in evidence
         assert str(Path("/tmp/test") / "payload.sh") in evidence
 
-    def test_evidence_names_the_full_path(self) -> None:
+    @staticmethod
+    def test_evidence_names_the_full_path() -> None:
         """Evidence is not truncated: it carries the resolved path verbatim."""
         findings = _run(
             [

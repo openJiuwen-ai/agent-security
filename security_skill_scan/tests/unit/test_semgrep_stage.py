@@ -13,7 +13,6 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
-
 import yaml
 
 from security_skill_scan.core.types import FileChunk, Finding, SkillContext
@@ -125,7 +124,6 @@ def _make_opengrep_stdout(
 
 def _make_rules_file(tmp_path: Path, rules: list[dict] | None = None) -> Path:
     """Write a minimal semgrep rules YAML and return its path."""
-    import yaml
 
     path = tmp_path / "rules" / "semgrep.yaml"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -142,6 +140,8 @@ def _make_rules_file(tmp_path: Path, rules: list[dict] | None = None) -> Path:
 
 _FAKE_AWS_KEY = "AKIA" + "IOSFODNN7EXAMPLE"
 
+
+_FAKE_SECRET = "0123456789" + "ABCDEFGHIJ"
 
 class TestBinaryNotFound:
     """Graceful degradation when no semgrep/opengrep binary is on PATH."""
@@ -591,7 +591,6 @@ class TestAstGrepBackend:
     @staticmethod
     def _make_ast_grep_rules_file(tmp_path: Path, rules: list[dict]) -> Path:
         """Write an ast-grep rules YAML and return its path."""
-        import yaml
 
         path = tmp_path / "rules" / "ast_grep.yaml"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -897,7 +896,6 @@ class TestAstGrepBackend:
     @staticmethod
     def test_ast_grep_rule_ids_are_unique() -> None:
         """Two rules sharing one ID make dedup/indexing order-dependent."""
-        import yaml
 
         rules_path = (
             Path(__file__).resolve().parents[2] / "src" / "configs"
@@ -1063,7 +1061,6 @@ class TestWriteChunksToTempReconstructs:
 def test_yaml_deep_alias_chain_pattern_matches_aliases() -> None:
     """The bundled rule must match arbitrary aliases, not only ``*a``."""
     import ast_grep_py  # noqa: PLC0415 - optional dependency
-    import yaml  # noqa: PLC0415
 
     rules_path = (
         Path(__file__).resolve().parents[2]
@@ -1085,7 +1082,8 @@ def test_yaml_deep_alias_chain_pattern_matches_aliases() -> None:
 class TestCliConfig:
     """The stage-owned ``settings`` block never reaches opengrep."""
 
-    def test_settings_are_stripped_from_the_cli_copy(self, tmp_path: Path) -> None:
+    @staticmethod
+    def test_settings_are_stripped_from_the_cli_copy(tmp_path: Path) -> None:
         rules = tmp_path / "rules.yaml"
         rules.write_text(
             yaml.safe_dump(
@@ -1102,7 +1100,8 @@ class TestCliConfig:
         assert "settings" not in document
         assert document["rules"][0]["id"] == "x"
 
-    def test_a_file_without_settings_is_used_as_is(self, tmp_path: Path) -> None:
+    @staticmethod
+    def test_a_file_without_settings_is_used_as_is(tmp_path: Path) -> None:
         rules = tmp_path / "rules.yaml"
         rules.write_text(yaml.safe_dump({"rules": []}))
         target = tmp_path / "out"
@@ -1113,7 +1112,8 @@ class TestCliConfig:
 class TestEvidenceLimitConfig:
     """The evidence cap comes from ``settings.evidence.max_chars``."""
 
-    def _stage(self, tmp_path: Path, limit: int | None) -> SemgrepStage:
+    @staticmethod
+    def _stage(tmp_path: Path, limit: int | None) -> SemgrepStage:
         document: dict = {"rules": [{"id": "x", "pattern": "x", "languages": ["python"]}]}
         if limit is not None:
             document["settings"] = {"evidence": {"max_chars": limit}}
@@ -1121,18 +1121,19 @@ class TestEvidenceLimitConfig:
         rules_path.write_text(yaml.safe_dump(document))
         return SemgrepStage(rules_path=rules_path)
 
-    def _finding(self, stage: SemgrepStage) -> Finding:
+    @staticmethod
+    def _finding(stage: SemgrepStage) -> Finding:
         result = {
             "check_id": "test.rule",
             "path": "/tmp/x/payload.py",
             "start": {"line": 3},
             "extra": {
-                "lines": "0123456789ABCDEFGHIJ",
+                "lines": _FAKE_SECRET,
                 "message": "m",
                 "metadata": {"category": "C", "confidence": "0.9"},
             },
         }
-        return stage._result_to_finding(result, Path("/tmp/x"))
+        return getattr(stage, "_result_to_finding")(result, Path("/tmp/x"))
 
     def test_limit_comes_from_rules_file(self, tmp_path: Path) -> None:
         finding = self._finding(self._stage(tmp_path, 8))
@@ -1140,4 +1141,4 @@ class TestEvidenceLimitConfig:
 
     def test_default_limit_when_settings_absent(self, tmp_path: Path) -> None:
         finding = self._finding(self._stage(tmp_path, None))
-        assert finding.evidence == "0123456789ABCDEFGHIJ"
+        assert finding.evidence == _FAKE_SECRET

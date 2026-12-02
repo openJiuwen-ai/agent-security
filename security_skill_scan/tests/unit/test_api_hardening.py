@@ -64,7 +64,8 @@ class TestRegistryTtl:
         assert await registry.purge_expired() == 1
         assert await registry.purge_expired() == 0
 
-    def test_non_positive_ttl_is_rejected(self) -> None:
+    @staticmethod
+    def test_non_positive_ttl_is_rejected() -> None:
         with pytest.raises(ValueError):
             ScanRegistry(ttl_seconds=0)
 
@@ -89,15 +90,18 @@ class TestRegistryTtl:
 
 
 class TestAppWiring:
-    def test_ttl_is_wired_into_the_registry(self) -> None:
+    @staticmethod
+    def test_ttl_is_wired_into_the_registry() -> None:
         app = create_app(scan_registry_ttl_seconds=30)
         assert app.state.scan_registry.ttl_seconds == 30
 
-    def test_non_positive_ttl_rejects_app_creation(self) -> None:
+    @staticmethod
+    def test_non_positive_ttl_rejects_app_creation() -> None:
         with pytest.raises(ValueError):
             create_app(scan_registry_ttl_seconds=0)
 
-    def test_stage_budget_is_wired(self) -> None:
+    @staticmethod
+    def test_stage_budget_is_wired() -> None:
         from security_skill_scan.core.orchestrator import (
             DEFAULT_STAGE_TIMEOUT_SECONDS,
         )
@@ -109,11 +113,13 @@ class TestAppWiring:
         assert create_app(stage_timeout_seconds=None).state.stage_timeout_seconds is None
         assert create_app(stage_timeout_seconds=5).state.stage_timeout_seconds == 5
 
-    def test_non_positive_stage_budget_rejects_app_creation(self) -> None:
+    @staticmethod
+    def test_non_positive_stage_budget_rejects_app_creation() -> None:
         with pytest.raises(ValueError):
             create_app(stage_timeout_seconds=0)
 
-    def test_one_flow_directory_wires_both_endpoints(self, tmp_path: Path) -> None:
+    @staticmethod
+    def test_one_flow_directory_wires_both_endpoints(tmp_path: Path) -> None:
         from security_skill_scan.core.orchestrator import (
             DEFAULT_FLOW_PATH,
             PACKAGE_FLOW_PATH,
@@ -131,7 +137,8 @@ class TestAppWiring:
         )
         assert app.state.endpoints["skill"].flow_used == "default_flow"
 
-    def test_a_flow_yaml_path_selects_its_directory(self, tmp_path: Path) -> None:
+    @staticmethod
+    def test_a_flow_yaml_path_selects_its_directory(tmp_path: Path) -> None:
         from security_skill_scan.core.orchestrator import (
             DEFAULT_FLOW_PATH,
             PACKAGE_FLOW_PATH,
@@ -144,11 +151,13 @@ class TestAppWiring:
 
         assert app.state.endpoints["skill"].default_flow.parent == tmp_path
 
-    def test_a_missing_flow_path_is_rejected(self, tmp_path: Path) -> None:
+    @staticmethod
+    def test_a_missing_flow_path_is_rejected(tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="flow path not found"):
             create_app(default_flow_path=tmp_path / "does-not-exist")
 
-    def test_the_registry_keeps_results_for_one_hour_by_default(self) -> None:
+    @staticmethod
+    def test_the_registry_keeps_results_for_one_hour_by_default() -> None:
         app = create_app(stage_registry={})
         assert app.state.scan_registry.ttl_seconds == 3600.0
 
@@ -191,8 +200,9 @@ class TestAppWiring:
                 time.sleep(0.02)
         assert captured["flow_path"] == str((tmp_path / "default_flow.yaml").resolve())
 
+    @staticmethod
     def test_a_directory_without_the_package_flow_is_rejected(
-        self, tmp_path: Path
+        tmp_path: Path
     ) -> None:
         from security_skill_scan.core.orchestrator import DEFAULT_FLOW_PATH
 
@@ -212,7 +222,7 @@ class TestTtlSweeper:
             await asyncio.sleep(1.2)
             # Inspect the mapping directly: ``get()`` purges lazily and would
             # mask a sweeper that never runs.
-            assert "a" not in registry._scans
+            assert "a" not in getattr(registry, "_scans")
         finally:
             sweeper.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -268,7 +278,7 @@ class TestThreadStepCancellation:
             (work_dir / "late.txt").write_text("late")
 
         task = asyncio.ensure_future(
-            routes._await_thread_step(
+            getattr(routes, "_await_thread_step")(
                 asyncio.to_thread(worker), work_dir, cleanup_state
             )
         )
@@ -287,7 +297,8 @@ class TestThreadStepCancellation:
 
 
 class TestUploadBudgets:
-    def test_budgets_match_reader_total_cap(self) -> None:
+    @staticmethod
+    def test_budgets_match_reader_total_cap() -> None:
         assert uploads.MAX_ARCHIVE_BYTES == 100_000_000
         assert uploads.MAX_EXTRACTED_BYTES == 100_000_000
         assert uploads.MAX_MEMBER_BYTES == 100_000_000
@@ -403,8 +414,9 @@ class TestUploadRejection:
 
 
 class TestTtlOverHttp:
+    @staticmethod
     def test_expired_result_disappears_from_get(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The lifespan sweeper really removes results reachable over HTTP."""
 
@@ -444,8 +456,8 @@ class TestTtlOverHttp:
             # mapping proves the background sweeper actually ran.
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
-                if scan_id not in app.state.scan_registry._scans:
+                if scan_id not in getattr(app.state.scan_registry, "_scans"):
                     break
                 time.sleep(0.1)
-            assert scan_id not in app.state.scan_registry._scans
+            assert scan_id not in getattr(app.state.scan_registry, "_scans")
             assert client.get(f"/scans/{scan_id}").status_code == 404

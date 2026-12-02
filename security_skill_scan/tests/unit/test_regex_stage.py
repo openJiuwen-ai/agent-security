@@ -405,7 +405,8 @@ class TestEvidenceTruncation:
 class TestMultilineEvidence:
     """Multi-line matches are compacted; single-line matches stay verbatim."""
 
-    def _find(self, tmp_path: Path, content: str, settings: dict | None = None) -> str:
+    @staticmethod
+    def _find(tmp_path: Path, content: str, settings: dict | None = None) -> str:
         rules = [
             {
                 "id": "multi-line",

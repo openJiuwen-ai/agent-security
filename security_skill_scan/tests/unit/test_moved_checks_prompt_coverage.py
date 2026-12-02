@@ -56,7 +56,8 @@ def _prompt(path: Path) -> str:
 
 
 class TestTheStageKeepsOnlyCoverageGaps:
-    def test_the_gap_rules_are_the_ones_left(self) -> None:
+    @staticmethod
+    def test_the_gap_rules_are_the_ones_left() -> None:
         source = (
             Path(__file__).resolve().parents[2]
             / "src" / "stages"

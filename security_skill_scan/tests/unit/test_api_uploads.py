@@ -169,7 +169,7 @@ def test_zip64_cd_size_sentinel_is_not_a_member_count(tmp_path: Path) -> None:
     # EOCD layout: signature(4) disk(2) cd_disk(2) disk_entries(2)
     # entries(2) cd_size(4) cd_offset(4) comment_len(2)
     eocd = data.rfind(b"PK\x05\x06")
-    data[eocd + 12 : eocd + 16] = b"\xff\xff\xff\xff"
+    data[eocd + 12:eocd + 16] = b"\xff\xff\xff\xff"
     archive.write_bytes(bytes(data))
 
     # The real count is still 1: the marker is not read as a count.

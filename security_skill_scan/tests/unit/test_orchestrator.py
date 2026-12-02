@@ -394,7 +394,8 @@ class TestStageBudget:
         class HangingSync:
             name = "hanging_sync"
 
-            def run(self, ctx: Any, upstream: Any, **kw: Any) -> list[Finding]:
+            @staticmethod
+            def run(ctx: Any, upstream: Any, **kw: Any) -> list[Finding]:
                 time.sleep(2)
                 return []
 
@@ -560,7 +561,8 @@ class TestStageBudget:
         class SlowSync:
             name = "slow_sync"
 
-            def run(self, ctx: Any, upstream: Any, **kw: Any) -> list[Finding]:
+            @staticmethod
+            def run(ctx: Any, upstream: Any, **kw: Any) -> list[Finding]:
                 started.set()
                 time.sleep(0.5)
                 return [Finding(rule_id="late", severity="low", confidence=0.5)]
@@ -609,7 +611,8 @@ class TestStageBudget:
         class SlowFinding:
             name = "slow_finding"
 
-            def run(self, ctx: Any, upstream: Any, **kw: Any) -> list[Finding]:
+            @staticmethod
+            def run(ctx: Any, upstream: Any, **kw: Any) -> list[Finding]:
                 time.sleep(1)
                 return [Finding(rule_id="late", severity="low", confidence=0.5)]
 
