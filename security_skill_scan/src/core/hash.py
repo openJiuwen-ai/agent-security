@@ -26,11 +26,12 @@ def compute_dir_hash(skill_path: Path) -> str:
 
     §coverage: symlink-escape files (resolved path outside *skill_path*) are
     NOT special-cased here — their symlink path string contributes to the
-    hash, but the target's bytes are read via ``read_bytes`` (follows the link).
-    This is deliberate: ``FileIntegrityStage`` (planned) will emit a critical
-    finding for symlink escapes, so the hash layer does not need to defend.
-    Keeping the hash algorithm simple lets other modules reuse the same logic
-    for skill-content comparison.
+    hash, and the target's bytes are read through the link (following it is
+    deliberate: ``FileIntegrityStage`` emits a critical finding for symlink
+    escapes, so the hash layer does not need to defend).  Files are read in
+    blocks rather than with a single ``read_bytes`` call so a large tree does
+    not have to fit in memory; a file whose read fails part-way is skipped
+    entirely instead of hashing a truncated prefix.
     """
     hasher = hashlib.sha256()
 
@@ -39,13 +40,19 @@ def compute_dir_hash(skill_path: Path) -> str:
             continue
         try:
             rel = str(fpath.relative_to(skill_path))
-            content = fpath.read_bytes()
+            # Hash into a copy so a failed read leaves no partial state while
+            # the digest for a successful read is byte-identical to the
+            # straight-through stream.
+            candidate = hasher.copy()
+            with fpath.open("rb") as fh:
+                candidate.update(rel.encode("utf-8"))
+                candidate.update(b"\0")
+                for block in iter(lambda: fh.read(_HASH_BLOCK_BYTES), b""):
+                    candidate.update(block)
+                candidate.update(b"\0")
         except (OSError, ValueError) as exc:
             logger.warning("skipping unreadable file %s: %s", fpath, exc)
             continue
-        hasher.update(rel.encode("utf-8"))
-        hasher.update(b"\0")
-        hasher.update(content)
-        hasher.update(b"\0")
+        hasher = candidate
 
     return hasher.hexdigest()

@@ -236,8 +236,10 @@ class FlowLoader:
 
         for entry in user_cfg.stages:
             if entry.name in default_by_name:
-                # Re-declaration of a default stage
-                if entry.params:  # Rule 2: params belong to the default
+                # Re-declaration of a default stage.  Params that match the
+                # default exactly are a copy, not an override (this is what
+                # ``loader.load(default_path)`` produces).
+                if entry.params and entry.params != default_by_name[entry.name].params:
                     raise FlowValidationError(
                         f"Cannot override params on default stage '{entry.name}': "
                         f"{entry.params}. "

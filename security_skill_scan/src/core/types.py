@@ -77,9 +77,11 @@ class Finding:
     evidence: str | None = None
     """Snippet of the matched content.
 
-    Semgrep/ast-grep cap it at 500 characters; the regex stages intentionally
-    keep the full match (see ``TestEvidenceTruncation``), so this is not a
-    hard invariant.
+    Semgrep/ast-grep cap it at ``settings.evidence.max_chars`` from their
+    rules YAML (500 by default).  The regex stages fold and cap multi-line
+    matches per their own ``settings.evidence``, but keep single-line matches
+    verbatim (see ``TestEvidenceTruncation``), so this is not a hard
+    invariant.
     """
 
     refers_to: tuple[str, ...] = ()
@@ -394,6 +396,7 @@ AuditEventType = Literal[
     "stage_completed",
     "stage_failed",
     "stage_skipped",
+    "stage_timeout",
     "finding_emitted",
     "audit_subscriber_error",
     "file_excluded",
@@ -473,6 +476,10 @@ class ScanResult:
 
     status: str = "completed"
     """Terminal status: ``"completed"`` or ``"failed"``.
+
+    ``"completed"`` means every stage ran within its time budget.
+    ``"failed"`` also covers a scan whose stage timed out: a partial run must
+    not present itself as complete.
 
     A cancelled scan never produces a result: ``DELETE /scans/{id}`` removes
     the entry instead of storing a ``"cancelled"`` one.
