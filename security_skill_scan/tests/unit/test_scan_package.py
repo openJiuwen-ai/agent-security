@@ -106,6 +106,19 @@ class TestPackageTarget:
         } <= set(result.stage_durations)
 
 
+class _FakeLLMClient:
+    """Deterministic stand-in so the package flow reaches the README check."""
+
+    async def chat(self, **_kwargs: object) -> str:
+        return "[]"
+
+    async def __aenter__(self) -> "_FakeLLMClient":
+        return self
+
+    async def __aexit__(self, *_args: object) -> None:
+        return None
+
+
 class TestPackageWithoutReadme:
     """A package need not declare itself at all."""
 
@@ -126,11 +139,28 @@ class TestPackageWithoutReadme:
         assert "llm_tp4" in result.stage_durations
 
     @pytest.mark.asyncio
-    async def test_llm_tp4_skips_with_a_warning(self, tmp_path: Path) -> None:
+    async def test_llm_tp4_skips_with_a_warning(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """The declared-vs-code cross-check is skipped, audibly."""
         pkg = tmp_path / "pkg"
         pkg.mkdir()
         (pkg / "tool.py").write_text("import json\nprint(json.dumps({}))\n")
+
+        monkeypatch.setattr(
+            "security_skill_scan.core.orchestrator.load_config",
+            lambda: {
+                "base_url": "http://localhost:8000/v1",
+                "api_key": "test-key",
+                "model": "test-model",
+                "max_concurrency": 1,
+                "timeout_seconds": 30,
+            },
+        )
+        monkeypatch.setattr(
+            "security_skill_scan.core.orchestrator.LLMClient",
+            lambda **_kwargs: _FakeLLMClient(),
+        )
 
         result = await scan_package(pkg)
 

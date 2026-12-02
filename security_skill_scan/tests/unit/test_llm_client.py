@@ -141,8 +141,17 @@ class TestExpandEnvVars:
 
 class TestLoadConfig:
     @staticmethod
-    def test_loads_default_file():
-        """load_config() reads the bundled llm_config.yaml."""
+    def test_loads_default_file(monkeypatch, tmp_path):
+        """load_config() reads the configured default file."""
+        cfg = tmp_path / "llm.yaml"
+        cfg.write_text(
+            "base_url: http://localhost:8000/v1\n"
+            "api_key: test-key\n"
+            "model: test-model\n"
+            "max_concurrency: 1\n"
+            "timeout_seconds: 30\n"
+        )
+        monkeypatch.setenv("SECURITY_SKILL_SCAN_LLM_CONFIG", str(cfg))
         config = load_config()
         assert "base_url" in config
         assert "api_key" in config

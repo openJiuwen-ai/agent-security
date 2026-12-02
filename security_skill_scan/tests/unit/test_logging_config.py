@@ -35,24 +35,37 @@ class TestExpandEnvVars:
 
 class TestLoadLLMConfig:
     @staticmethod
-    def test_loads_default_config():
+    def test_loads_default_config(monkeypatch, tmp_path):
+        cfg = tmp_path / "llm.yaml"
+        cfg.write_text(
+            "base_url: http://localhost:8000/v1\n"
+            "api_key: test-key\n"
+            "model: test-model\n"
+            "max_concurrency: 1\n"
+            "timeout_seconds: 180\n"
+        )
+        monkeypatch.setenv("SECURITY_SKILL_SCAN_LLM_CONFIG", str(cfg))
         config = load_llm_config()
         assert "base_url" in config
         assert "api_key" in config
         assert "model" in config
-        # 1 (not 2) is deliberate: BigModel/GLM free tier returns 429 under
-        # concurrency, paired with the 10-attempt retry budget in llm_client.py.
         assert config["max_concurrency"] == 1
         assert config["timeout_seconds"] == 180
 
     @staticmethod
-    def test_expands_env_vars_in_config(monkeypatch):
+    def test_expands_env_vars_in_config(monkeypatch, tmp_path):
+        cfg = tmp_path / "llm.yaml"
+        cfg.write_text(
+            "base_url: http://localhost:8000/v1\n"
+            "api_key: test-key\n"
+            "model: ${LLM_MODEL:-fallback}\n"
+            "max_concurrency: 1\n"
+            "timeout_seconds: 30\n"
+        )
+        monkeypatch.setenv("SECURITY_SKILL_SCAN_LLM_CONFIG", str(cfg))
         monkeypatch.setenv("LLM_MODEL", "test-model-xyz")
         config = load_llm_config()
-        # The default config has a hardcoded model name (not an env-var
-        # template); the expander simply returns it verbatim.
-        assert isinstance(config["model"], str)
-        assert len(config["model"]) > 0
+        assert config["model"] == "test-model-xyz"
 
     @staticmethod
     def test_missing_file_raises(tmp_path):

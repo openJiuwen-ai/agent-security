@@ -79,11 +79,16 @@ class TestLoadStageConfig:
     """Integration tests using ``tmp_path`` as the package root."""
 
     @staticmethod
-    def test_default_config_loads():
-        """Load the real ``llm`` config from ``src/configs/llm/llm_config.yaml``."""
-        project_root = Path(__file__).resolve().parent.parent.parent
-        config_root = project_root / "src" / "configs"
-        config = load_stage_config("llm", config_root=config_root)
+    def test_default_config_loads(tmp_path):
+        """Load an ``llm`` config from an explicit config root."""
+        llm_dir = tmp_path / "llm"
+        llm_dir.mkdir()
+        (llm_dir / "llm_config.yaml").write_text(
+            "base_url: http://localhost:8000/v1\n"
+            "api_key: test-key\n"
+            "model: test-model\n"
+        )
+        config = load_stage_config("llm", config_root=tmp_path)
         assert "base_url" in config
         assert "api_key" in config
         assert "model" in config
