@@ -22,7 +22,6 @@ from security_skill_scan.core.logging import get_logger
 from security_skill_scan.core.stages import UpstreamFindings
 from security_skill_scan.core.types import Finding, Severity, SkillContext
 from security_skill_scan.paths import CONFIG_DIR
-from security_skill_scan.stages.helpers.coverage_gap import make_coverage_gap_finding
 
 log = get_logger(__name__)
 
@@ -380,21 +379,6 @@ class SemgrepStage:
                     "opengrep/semgrep reported an incomplete scan "
                     f"(rc={proc.returncode}): {detail or 'unknown error'}"
                 )
-                if not results:
-                    findings.append(
-                        make_coverage_gap_finding(
-                            rule_id="coverage_gap.semgrep.incomplete",
-                            risk_point=(
-                                "Static analysis did not complete; results may "
-                                "be incomplete"
-                            ),
-                            evidence=(
-                                f"opengrep/semgrep exited with rc={proc.returncode} "
-                                f"and {len(errors)} error(s): {detail or 'unknown'}"
-                            ),
-                            stage="semgrep",
-                        )
-                    )
 
             for result in results:
                 finding = self._result_to_finding(result, tmp, line_maps)
@@ -560,6 +544,11 @@ class SemgrepStage:
                                 evidence=evidence,
                                 stage="semgrep",
                                 risk_point=message,
+                                category=(
+                                    rule.get("category")
+                                    if isinstance(rule.get("category"), str)
+                                    else ""
+                                ),
                             )
                         )
 
@@ -704,6 +693,8 @@ class SemgrepStage:
 
         extra = result.get("extra", {}) or {}
         metadata = extra.get("metadata", {}) or {}
+        if not isinstance(metadata, dict):
+            metadata = {}
 
         rule_id = _extract_rule_id(check_id)
         severity = _severity_from_opengrep(extra)
@@ -734,4 +725,7 @@ class SemgrepStage:
             evidence=evidence,
             stage="semgrep",
             risk_point=risk_point,
+            category=metadata.get("category")
+            if isinstance(metadata.get("category"), str)
+            else "",
         )

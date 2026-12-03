@@ -67,10 +67,7 @@ from security_skill_scan.core.logging import get_logger
 from security_skill_scan.core.stages import UpstreamFindings
 from security_skill_scan.core.types import FileChunk, Finding, Severity, SkillContext
 from security_skill_scan.stages.helpers.batch import split_chunk_for_budget
-from security_skill_scan.stages.helpers.coverage_gap import (
-    fit_parts_to_budget,
-    make_coverage_gap_finding,
-)
+from security_skill_scan.stages.helpers.coverage_gap import fit_parts_to_budget
 from security_skill_scan.stages.helpers.map_reduce import map_reduce_chunks
 from security_skill_scan.stages.llm_client import LLMClient
 
@@ -440,22 +437,12 @@ class LLMTP4Stage:
         # confidence) so downstream still sees the documented single finding.
         fixed = len(prompt_system) + len(prompt_user_template)
         decl_budget = max(0, max_chars - fixed - 512)
-        decl_gap: list[Finding] = []
         if len(declaration_doc) > decl_budget:
-            declaration_doc = declaration_doc[:decl_budget]
-            decl_gap.append(
-                make_coverage_gap_finding(
-                    rule_id="coverage_gap.llm_tp4.declaration_truncated",
-                    risk_point=(
-                        "Declared-vs-actual cross-check used a truncated "
-                        "declaration document"
-                    ),
-                    evidence=(
-                        f"declaration document was truncated to {decl_budget} "
-                        f"characters because the prompt budget is {max_chars}"
-                    ),
-                )
+            ctx.warnings.append(
+                "llm_tp4: declaration document truncated to fit the prompt "
+                f"budget ({len(declaration_doc)} -> {decl_budget} chars)"
             )
+            declaration_doc = declaration_doc[:decl_budget]
 
         body_budget = max(
             1_000,
@@ -503,7 +490,7 @@ class LLMTP4Stage:
             per_chunk_overhead=256,
             reduce_fn=self._reduce_mismatches,
         )
-        return [*decl_gap, *mapped]
+        return mapped
 
     async def _scan_batch(
         self,
@@ -557,21 +544,6 @@ class LLMTP4Stage:
                 budget=max_chars,
                 omitted=len(omitted_files),
             )
-            findings.append(
-                make_coverage_gap_finding(
-                    rule_id="coverage_gap.llm_tp4.prompt_truncated",
-                    risk_point=(
-                        "Declared-vs-actual cross-check ran on a truncated "
-                        "code batch"
-                    ),
-                    evidence=(
-                        f"batch prompt size {total} exceeds budget {max_chars}; "
-                        f"{len(omitted_files)} of {len(chunk_parts)} file "
-                        f"block(s) omitted: "
-                        f"{', '.join(omitted_files) or 'none'}"
-                    ),
-                )
-            )
 
         user = prompt_user_template
         for placeholder in _DECLARATION_PLACEHOLDERS:
@@ -620,23 +592,19 @@ class LLMTP4Stage:
 
     @classmethod
     def _reduce_mismatches(cls, findings: list[Finding]) -> list[Finding]:
-        """Keep all coverage gaps plus the highest-confidence mismatch.
+        """Keep the highest-confidence mismatch.
 
         A batch can only see part of the code, so several batches may report
         a mismatch.  The stage contract is one mismatch finding per scan;
         keeping the highest-confidence one preserves that contract without
         double-counting the same declared-vs-actual gap.
         """
-        gaps = [
-            f for f in findings if f.rule_id.startswith("coverage_gap.")
-        ]
         mismatches = [
             f for f in findings if f.rule_id == cls._RULE_ID_MISMATCH
         ]
-        if mismatches:
-            best = max(mismatches, key=lambda f: f.confidence)
-            return [*gaps, best]
-        return gaps
+        if not mismatches:
+            return []
+        return [max(mismatches, key=lambda f: f.confidence)]
 
     # ─── Helpers ─────────────────────────────────────────────────────────────
 
