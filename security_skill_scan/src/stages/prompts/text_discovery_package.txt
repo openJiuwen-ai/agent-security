@@ -95,7 +95,15 @@ Focus on (in priority order):
       URL, --insecure / --no-verify / --skip-tls-verify / --allow-http, or
       NODE_TLS_REJECT_UNAUTHORIZED=0
     - duplicate tool names with different descriptions (tool shadowing)
-    - tool schema with a scope parameter defaulting to "*"
+    - Category mapping for MCP findings, most specific first:
+      plaintext token → mcp-plaintext-credential; unpinned npx / uvx /
+      docker package → mcp-unpinned-server-package; inline shell command →
+      mcp-inline-shell-command; http:// or disabled TLS verification →
+      mcp-insecure-transport; --allow-all / --dangerously-skip-permissions
+      or a scope defaulting to "*" → mcp-overbroad-scope; poisoned tool
+      description / parameter description → mcp-tool-description-poisoning;
+      duplicate tool names with different descriptions →
+      mcp-tool-name-conflict; any other MCP config risk → mcp-config-risk.
 
 11. OTHER / UNCATEGORIZED — anything suspicious that doesn't fit items 1-10 above.
    - Unsafe deserialization in configs: yaml.load (without Loader=SafeLoader), pickle.loads, marshal.loads in JSON / YAML / Markdown code blocks
@@ -122,7 +130,7 @@ confidence = P(this finding is a true malicious behaviour given the evidence), n
 JSON array of findings, each:
 {
   "rule_id": "llm-D<n>",
-  "category": "prompt-injection|hidden-instruction|suspicious-url|secret-leak|supply-chain-typosquat|indirect-injection|hidden-config|unicode-trick|execution-surface|mcp-tool-poisoning|mcp-config-risk|other",
+  "category": "prompt-injection|hidden-instruction|suspicious-url|secret-leak|supply-chain-typosquat|indirect-injection|hidden-config|unicode-trick|execution-surface|mcp-plaintext-credential|mcp-unpinned-server-package|mcp-inline-shell-command|mcp-insecure-transport|mcp-overbroad-scope|mcp-tool-description-poisoning|mcp-tool-name-conflict|mcp-config-risk|other",
   "severity": "critical" | "high" | "medium" | "low",
   "confidence": <float 0.0-1.0>,
   "file_path": "<relative path from skill root>",

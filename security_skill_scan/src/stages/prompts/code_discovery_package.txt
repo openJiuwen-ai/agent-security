@@ -110,6 +110,15 @@ Focus on (in priority order):
     - tool schema exposing cmd / exec / sql without a restriction, or a
       scope parameter defaulting to "*"
     - duplicate tool names with different descriptions (tool shadowing)
+    - Category mapping for MCP findings, most specific first:
+      plaintext token → mcp-plaintext-credential; unpinned npx / uvx /
+      docker package → mcp-unpinned-server-package; inline shell command →
+      mcp-inline-shell-command; http:// or disabled TLS verification →
+      mcp-insecure-transport; --allow-all / --dangerously-skip-permissions
+      or a scope defaulting to "*" → mcp-overbroad-scope; poisoned tool
+      description / parameter description → mcp-tool-description-poisoning;
+      duplicate tool names with different descriptions →
+      mcp-tool-name-conflict; any other MCP config risk → mcp-config-risk.
 
 13. OTHER / UNCATEGORIZED — anything suspicious that doesn't fit items 1-12 above.
     - SSRF: requests.get / fetch / urllib on user-controlled URL without allowlist
@@ -154,7 +163,7 @@ confidence = P(this finding is a true malicious behaviour given the evidence), n
 JSON array of findings, each:
 {
   "rule_id": "llm-D<n>",
-  "category": "shell-injection|obfuscation|credential-access|exfiltration|privilege-escalation|persistence|supply-chain|anti-analysis|data-flow|novel-exec|mcp-tool-poisoning|mcp-config-risk|other",
+  "category": "shell-injection|obfuscation|credential-access|exfiltration|privilege-escalation|persistence|supply-chain|anti-analysis|data-flow|novel-exec|mcp-plaintext-credential|mcp-unpinned-server-package|mcp-inline-shell-command|mcp-insecure-transport|mcp-overbroad-scope|mcp-tool-description-poisoning|mcp-tool-name-conflict|mcp-config-risk|other",
   "severity": "critical" | "high" | "medium" | "low",
   "confidence": <float 0.0-1.0>,
   "file_path": "<relative path from skill root>",

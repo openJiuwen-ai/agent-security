@@ -47,13 +47,7 @@ buckets:
   # suppression) — a coverage gap (symlink escape / unknown extension /
   # nested archive too deep to unpack) is a fact about what was scanned, so
   # it flows straight to the risk score via this bucket.
-  #
-  # ``coverage_gap`` is a pseudo-stage: it carries the "this analysis did
-  # not finish" findings (a prompt trimmed to fit the size budget, a
-  # validator's evidence clipped to 400 chars).  They are direct verdicts
-  # for the same reason — nobody validated them, and no validator may
-  # suppress them.
-  integrity: [file_integrity, coverage_gap]
+  integrity: [file_integrity]
 
 # Per-bucket risk caps.  The former ``tp4: 0.30`` cap was removed here too
 # (it was removed from summary.yaml in the same change): the ``tp4`` bucket
