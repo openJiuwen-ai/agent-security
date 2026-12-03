@@ -54,7 +54,6 @@ from security_skill_scan.core.types import (
 # Re-use the helpers' semaphore-bounded gather (§11: stages should NOT
 # reimplement concurrency control).  Imported at module top so the symbol is
 # available before the class body is evaluated.
-from security_skill_scan.stages.helpers.coverage_gap import make_coverage_gap_finding
 from security_skill_scan.stages.helpers.dedup import dedup_findings
 from security_skill_scan.stages.helpers.map_reduce import _run_with_concurrency
 from security_skill_scan.stages.llm_client import LLMClient
@@ -1088,30 +1087,6 @@ class CodeValidateStage:
                     f"was {original_length} chars; truncated to "
                     f"{_MAX_REASON_CHARS} (verdict preserved)"
                 )
-                if verdict != "disagree":
-                    # §coverage: the verdict survived, but the evidence the
-                    # operator reads is clipped.  Report the gap as a direct
-                    # finding so a clipped explanation can never silently
-                    # under-weight a confirmed finding.  A DISAGREE verdict
-                    # is left alone — a rejected finding is not resurrected.
-                    results.append(
-                        make_coverage_gap_finding(
-                            rule_id="coverage_gap.code_validate.reason_truncated",
-                            risk_point=(
-                                "Validator evidence was truncated; the finding "
-                                "was not fully explained"
-                            ),
-                            evidence=(
-                                f"validator reason for {original.rule_id!r} was "
-                                f"{original_length} characters and was clipped to "
-                                f"{_MAX_REASON_CHARS}; verdict={verdict}"
-                            ),
-                            severity=original.severity,
-                            confidence=confidence,
-                            file_path=original.file_path,
-                            line_number=original.line_number,
-                        )
-                    )
 
             results.append(
                 make_validator_finding(

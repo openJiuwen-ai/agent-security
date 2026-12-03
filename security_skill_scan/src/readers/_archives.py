@@ -14,7 +14,9 @@ package files and enough to make the archive obvious in every downstream
 Everything a zip can carry to hurt us is refused here rather than in the
 builder: traversal and absolute member names, symlink members, member-count
 bombs, decompression bombs, nesting, and corrupt or non-zip data.  Nothing in
-this module raises: a hostile archive degrades into warnings.
+this module raises: a hostile archive degrades into warnings.  The one
+exception is unreadable content (``UnpackResult.hard_failure``), which the
+caller turns into a failed scan.
 """
 
 from __future__ import annotations
@@ -124,6 +126,25 @@ class UnpackResult:
     depth_exceeded: list[tuple[str, int]] = field(default_factory=list)
     """``(archive_rel, size)`` of archives too deeply nested to unpack."""
 
+    hard_failure: str | None = None
+    """Set when members could not be read, so the scan must be reported failed."""
+
+
+_ZIP_MAGICS = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
+
+
+def _looks_like_zip(path: Path) -> bool | None:
+    """Return whether *path* starts with a ZIP signature.
+
+    ``None`` means the signature could not be read at all (permission or I/O
+    error), which is an unreadable archive rather than a non-ZIP file.
+    """
+    try:
+        with path.open("rb") as fh:
+            return fh.read(4) in _ZIP_MAGICS
+    except OSError:
+        return None
+
 
 def unpack_archive(
     archive_path: Path,
@@ -181,6 +202,8 @@ def unpack_archive(
                 result=result,
             )
     except _ZIP_ERRORS as exc:
+        if _looks_like_zip(archive_path) is not False:
+            result.hard_failure = "archive_unreadable"
         result.warnings.append(
             f"{archive_rel}: could not be unpacked ({exc.__class__.__name__}: {exc})"
         )
@@ -202,6 +225,8 @@ def _unpack_into(
     try:
         zf = zipfile.ZipFile(archive_path)
     except _ZIP_ERRORS as exc:
+        if _looks_like_zip(archive_path) is not False:
+            result.hard_failure = "archive_unreadable"
         result.warnings.append(
             f"{archive_rel}: not a readable archive ({exc.__class__.__name__})"
         )
@@ -253,6 +278,7 @@ def _unpack_into(
                 _write_member(zf, info, dest)
             except _ZIP_ERRORS as exc:
                 dest.unlink(missing_ok=True)
+                result.hard_failure = "archive_member_read_failed"
                 result.warnings.append(
                     f"{archive_rel}: member {info.filename!r} could not be read "
                     f"({exc.__class__.__name__})"
@@ -284,14 +310,17 @@ def _unpack_into(
                 )
                 result.warnings.extend(nested.warnings)
                 result.depth_exceeded.extend(nested.depth_exceeded)
+                if nested.hard_failure is not None:
+                    result.hard_failure = nested.hard_failure
             else:
-                _chunk_member(
+                if not _chunk_member(
                     dest,
                     nested_key,
                     extract_root=root,
                     out_chunks=out_chunks,
                     out_raw=out_raw,
-                )
+                ):
+                    result.hard_failure = "archive_member_read_failed"
 
 
 def _member_target(
@@ -412,7 +441,7 @@ def _chunk_member(
     extract_root: Path,
     out_chunks: dict[str, list[FileChunk]],
     out_raw: dict[str, str],
-) -> None:
+) -> bool:
     """Chunk one extracted member under *key*, reusing the normal dispatch."""
     member_rel = str(member_path.relative_to(extract_root))
     ext = _member_extension(member_rel)
@@ -420,7 +449,7 @@ def _chunk_member(
     cap_lines = DEFAULT_CODE_CAP_LINES if is_code else DEFAULT_TEXT_CAP_LINES
 
     member_chunks: list[FileChunk] = []
-    _add_chunks_for_file(
+    read_ok = _add_chunks_for_file(
         member_path,
         extract_root,
         member_chunks,
@@ -428,7 +457,7 @@ def _chunk_member(
         is_code=is_code,
     )
     if not member_chunks:
-        return
+        return read_ok
 
     # ``_add_chunks_for_file`` labels chunks with the path relative to
     # ``extract_root``; the namespace is what downstream stages must see.
@@ -437,3 +466,4 @@ def _chunk_member(
     out_chunks[key] = member_chunks
     if len(member_chunks) == 1 and not member_chunks[0].is_truncated:
         out_raw[key] = member_chunks[0].content
+    return True
