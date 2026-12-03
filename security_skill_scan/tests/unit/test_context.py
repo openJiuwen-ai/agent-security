@@ -405,7 +405,7 @@ class TestSizeLimits:
         assert len(excluded_rel) == 1
         assert all(ef.reason == "exceeds_total_scan_size" for ef in ctx.excluded_files)
 
-    async def test_oversized_declaration_is_skipped_before_read(
+    async def test_oversized_declaration_is_rejected_before_read(
         self, builder: SkillContextBuilder, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         monkeypatch.setattr(SkillContextBuilder, "MAX_TEXT_FILE_SIZE", 32)
