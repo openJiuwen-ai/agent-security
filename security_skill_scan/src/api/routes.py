@@ -53,6 +53,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, TypeVar
 
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile
+from sse_starlette.sse import EventSourceResponse
 from security_skill_scan.api.registry import ScanEntry
 from security_skill_scan.api.sse import audit_stream_generator
 from security_skill_scan.api.uploads import (
@@ -74,7 +75,6 @@ from security_skill_scan.core.types import (
     ScanResult,
 )
 from security_skill_scan.paths import CONFIG_DIR, PACKAGE_DIR
-from sse_starlette.sse import EventSourceResponse
 
 if TYPE_CHECKING:
     from security_skill_scan.api.registry import ScanRegistry
