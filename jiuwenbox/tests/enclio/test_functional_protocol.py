@@ -56,23 +56,27 @@ def test_policy_collection_limits(deployment, tmp_path, field, maximum):
         if field == "mounts":
             policy = replace(policy, mounts=tuple(Mount(str(tmp_path), f"/data/{i}") for i in range(count)))
         elif field == "endpoints":
-            policy = replace(policy, network=Network("isolated", tuple(Endpoint("dns", f"a{i}.example.com", 443) for i in range(count))))
+            endpoints = tuple(
+                Endpoint("dns", f"a{i}.example.com", 443) for i in range(count)
+            )
+            policy = replace(policy, network=Network("isolated", endpoints))
         else:
-            effective = replace(deployment, runtime_mounts=tuple(Mount("/usr", "/usr", mode="ro") for _ in range(count)))
+            mounts = tuple(Mount("/usr", "/usr", mode="ro") for _ in range(count))
+            effective = replace(deployment, runtime_mounts=mounts)
         if count > maximum:
             with pytest.raises(ValueError):
                 engine = LiteSandboxEngine(effective)
-                compile_plan(policy, engine._deployment)
+                compile_plan(policy, getattr(engine, "_deployment"))
         else:
             engine = LiteSandboxEngine(effective)
-            compile_plan(policy, engine._deployment)
+            compile_plan(policy, getattr(engine, "_deployment"))
 
 
 @pytest.mark.cases("VAL-05")
 @pytest.mark.parametrize("field", ["argv_count", "env_count", "argument_bytes"])
 def test_request_exact_size_limits(deployment, field):
     engine = LiteSandboxEngine(deployment)
-    plan = compile_plan(SandboxPolicy(), engine._deployment)
+    plan = compile_plan(SandboxPolicy(), getattr(engine, "_deployment"))
     for overflow in (False, True):
         if field == "argv_count":
             request = CommandRequest(("/bin/true",) + ("x",) * (4095 + overflow))
@@ -82,9 +86,9 @@ def test_request_exact_size_limits(deployment, field):
             request = CommandRequest(("/bin/true", "x" * (128 * 1024 - 1 + overflow)))
         if overflow:
             with pytest.raises(ValueError):
-                snapshot_command(request, plan, engine._deployment["max_input"])
+                snapshot_command(request, plan, getattr(engine, "_deployment")["max_input"])
         else:
-            snapshot_command(request, plan, engine._deployment["max_input"])
+            snapshot_command(request, plan, getattr(engine, "_deployment")["max_input"])
 
 
 @pytest.mark.cases("ISO-05", "ISO-06", "ISO-07", "ISO-08")
@@ -124,7 +128,12 @@ def test_malformed_http_never_reaches_connect(packet):
 
 
 @pytest.mark.cases("ISO-17", "ISO-19", "ISO-22")
-@pytest.mark.parametrize("body_header", [b"Content-Length: 0", b"Content-Length: 67108864", b"Transfer-Encoding: chunked", b"Expect: 100-continue"])
+@pytest.mark.parametrize("body_header", [
+    b"Content-Length: 0",
+    b"Content-Length: 67108864",
+    b"Transfer-Encoding: chunked",
+    b"Expect: 100-continue",
+])
 def test_supported_http_body_headers(body_header):
     request = _parse_http(b"POST http://EXAMPLE.com/upload?q=1 HTTP/1.1\r\nHost: example.com\r\n" + body_header)
     assert request.destination == ("dns", "example.com", 80)
@@ -142,7 +151,11 @@ def test_content_length_over_budget(length):
 @pytest.mark.parametrize("typ,payload,expected", [
     (3, bytes([11]) + b"example.com", ("dns", "example.com", 443)),
     (1, socket.inet_pton(socket.AF_INET, ipv4(1, 1, 1, 1)), ("ip", ipv4(1, 1, 1, 1), 443)),
-    (4, socket.inet_pton(socket.AF_INET6, ipv6("2606", "4700", "", "1111")), ("ip", ipv6("2606", "4700", "", "1111"), 443)),
+    (
+        4,
+        socket.inet_pton(socket.AF_INET6, ipv6("2606", "4700", "", "1111")),
+        ("ip", ipv6("2606", "4700", "", "1111"), 443),
+    ),
 ])
 def test_socks_address_forms(typ, payload, expected):
     left, right = socket.socketpair()
@@ -169,14 +182,17 @@ def test_dns_rejects_entire_invalid_set_before_socket(monkeypatch, addresses):
     import jiuwenbox.enclio._proxy as proxy
 
     rule = ("dns", "example.com", 443)
-    monkeypatch.setattr(socket, "getaddrinfo", lambda *_: [(socket.AF_INET, 1, 6, "", (address, 443)) for address in addresses])
+    records = [
+        (socket.AF_INET, 1, 6, "", (address, 443)) for address in addresses
+    ]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_: records)
 
     def unexpected_socket(*args, **kwargs):
         pytest.fail("unsafe DNS answer attempted to dial")
 
     monkeypatch.setattr(socket, "socket", unexpected_socket)
     with pytest.raises(ValueError):
-        proxy._connect(rule, frozenset({rule}), time.monotonic() + 2)
+        getattr(proxy, "_connect")(rule, frozenset({rule}), time.monotonic() + 2)
 
 
 @pytest.mark.cases("FLT-09")

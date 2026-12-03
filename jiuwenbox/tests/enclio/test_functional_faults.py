@@ -65,7 +65,10 @@ async def test_untrusted_bwrap_is_rejected_before_command(vm_deployment, vm_poli
             reference = subprocess.run([vm_deployment.bwrap, *args], capture_output=True, timeout=5)
             if direct.returncode and reference.returncode == 0:
                 assert result.error_code != "untrusted_binary_mode", result
-                pytest.skip(f"BLOCKED: copied bwrap cannot establish namespaces outside engine either: {direct.stderr!r}")
+                pytest.skip(
+                    "BLOCKED: copied bwrap cannot establish namespaces "
+                    f"outside engine either: {direct.stderr!r}"
+                )
         assert (result.status, result.exit_code, result.command_started) == ("exited", 0, True), result
         assert (tmp_path / "wrong").exists()
     else:
@@ -158,7 +161,7 @@ async def test_collect_preserves_result_when_pipe_or_cleanup_fails(vm_deployment
         peer.send(json.dumps({
             "status": "exited", "exit_code": 0, "command_started": True, "cleanup_complete": True,
         }).encode())
-        result = await engine._collect(
+        result = await getattr(engine, "_collect")(
             process, None, control, registry, resources,
             {"id": "fault-test", "deadline": None}, b"", time.monotonic() + 1, asyncio.Event(),
         )

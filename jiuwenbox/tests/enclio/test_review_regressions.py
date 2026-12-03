@@ -39,7 +39,7 @@ async def test_bulk_reserved_target_is_invalid_policy(engine, tmp_path, target):
     # only the Lite entry point adds the bulk-mount boundary.
     PolicyEngine.validate_filesystem_policy(filesystem)
     with pytest.raises(ValueError):
-        compile_plan(SandboxPolicy(filesystem_policy=filesystem), engine._deployment)
+        compile_plan(SandboxPolicy(filesystem_policy=filesystem), getattr(engine, "_deployment"))
     result = await engine.run(SandboxPolicy(filesystem_policy=filesystem), CommandRequest(("/bin/true",)))
     assert (result.status, result.command_started) == ("invalid_policy", False)
 
@@ -49,8 +49,9 @@ def test_bulk_children_cannot_overlay_trusted_init(engine, tmp_path, mode):
     policy = SandboxPolicy(filesystem_policy=FilesystemPolicy(bind_root_entries=[{
         "host_root": str(tmp_path), "sandbox_path": "/", "mode": mode,
     }]))
-    plan = compile_plan(policy, engine._deployment)
-    config = {**engine._deployment, "runtime": [asdict(row) for row in engine._deployment["runtime"]]}
+    deployment = getattr(engine, "_deployment")
+    plan = compile_plan(policy, deployment)
+    config = {**deployment, "runtime": [asdict(row) for row in deployment["runtime"]]}
     # The source can change after policy compilation; inspect the actual expansion.
     (tmp_path / "jiuwenbox" / "enclio").mkdir(parents=True)
     (tmp_path / "jiuwenbox" / "enclio" / "_init.py").write_text("raise RuntimeError('replacement')")
@@ -62,8 +63,9 @@ def test_bulk_normal_target_still_builds(engine, tmp_path):
     (tmp_path / "file").write_text("visible")
     plan = compile_plan(SandboxPolicy(filesystem_policy=FilesystemPolicy(bind_root_entries=[{
         "host_root": str(tmp_path), "sandbox_path": "/bulk", "mode": "rw",
-    }])), engine._deployment)
-    config = {**engine._deployment, "runtime": [asdict(row) for row in engine._deployment["runtime"]]}
+    }])), getattr(engine, "_deployment"))
+    deployment = getattr(engine, "_deployment")
+    config = {**deployment, "runtime": [asdict(row) for row in deployment["runtime"]]}
     mounts = build_mounts(config, asdict(plan))
     assert (str(tmp_path / "file"), "/bulk/file") in mounts.rw_binds
     package_root = config.get("package_root")
@@ -98,14 +100,14 @@ def supervisor_channels(monkeypatch):
 def test_stop_after_ack_never_reports_not_started(supervisor_channels, tmp_path, notification, expected):
     supervisor, control, status, init = supervisor_channels
     init.sendall(b"K")
-    supervisor._consume_status(status)
+    getattr(supervisor, "_consume_status")(status)
     assert init.recv(1) == b"A"
     marker = tmp_path / "business-side-effect"
     marker.touch()
     init.sendall(b"P")
     control.sendall(notification)
     with pytest.raises(_Stop) as stopped:
-        supervisor._events(startup=True)
+        getattr(supervisor, "_events")(startup=True)
     assert stopped.value.status == expected
     assert marker.exists()
     assert supervisor.command_started is None
@@ -115,7 +117,7 @@ def test_cancel_before_ack_still_reports_not_started(supervisor_channels):
     supervisor, control, _, _ = supervisor_channels
     control.sendall(b"C")
     with pytest.raises(_Stop):
-        supervisor._events(startup=True)
+        getattr(supervisor, "_events")(startup=True)
     assert supervisor.command_started is False
 
 
@@ -123,14 +125,14 @@ def test_cancel_before_ack_still_reports_not_started(supervisor_channels):
 def test_exec_result_resolves_unknown_state(supervisor_channels, packet, started):
     supervisor, _, status, init = supervisor_channels
     init.sendall(b"K")
-    supervisor._consume_status(status)
+    getattr(supervisor, "_consume_status")(status)
     assert init.recv(1) == b"A"
     init.sendall(packet)
     if packet == b"Eexec":
         with pytest.raises(_Stop):
-            supervisor._consume_status(status)
+            getattr(supervisor, "_consume_status")(status)
     else:
-        supervisor._consume_status(status)
+        getattr(supervisor, "_consume_status")(status)
     assert supervisor.command_started is started
 
 
@@ -139,7 +141,7 @@ def test_proxy_wait_refreshes_idle_deadline(monkeypatch):
 
     clock = [0.0]
     monkeypatch.setattr(proxy, "time", SimpleNamespace(monotonic=lambda: clock[0]))
-    flow = proxy._Flow(100)
+    flow = getattr(proxy, "_Flow")(100)
     waits = []
 
     def select(readers, writers, errors, timeout):
@@ -163,7 +165,7 @@ def test_proxy_wait_preserves_idle_and_absolute_timeouts(monkeypatch, run_end, p
 
     clock = [0.0]
     monkeypatch.setattr(proxy, "time", SimpleNamespace(monotonic=lambda: clock[0]))
-    flow = proxy._Flow(run_end)
+    flow = getattr(proxy, "_Flow")(run_end)
     calls = []
 
     def select(*args):

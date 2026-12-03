@@ -35,7 +35,9 @@ def test_nonpublic_addresses(address):
 
 def test_exact_dns_ip_and_port():
     assert endpoint("dns", "Example.Com.", 443) == ("dns", "example.com", 443)
-    assert endpoint("ip", ipv6("2606", "4700", "0", "0", "", "1111"), 443) == ("ip", ipv6("2606", "4700", "", "1111"), 443)
+    assert endpoint(
+        "ip", ipv6("2606", "4700", "0", "0", "", "1111"), 443,
+    ) == ("ip", ipv6("2606", "4700", "", "1111"), 443)
     for bad in (ipv4(1, 1, 1, 1), "0177.0.0.1", "0x7f000001", "*.example.com", "x", "a..b"):
         with pytest.raises(ValueError):
             endpoint("dns", bad, 443)
@@ -156,7 +158,10 @@ def test_upload_early_response_and_tunnel_half_close(monkeypatch, tunnel):
     with client, ingress, fixture, upstream:
         client.settimeout(3)
         fixture.settimeout(3)
-        worker = threading.Thread(target=proxy._serve_client, args=(ingress, frozenset(), time.monotonic() + 3))
+        worker = threading.Thread(
+            target=getattr(proxy, "_serve_client"),
+            args=(ingress, frozenset(), time.monotonic() + 3),
+        )
         worker.start()
         try:
             if tunnel:

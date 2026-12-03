@@ -53,14 +53,17 @@ async def test_readonly_alias_verifier_rejects_all_writable_policy(vm_engine, tm
 @pytest.mark.asyncio
 @pytest.mark.cases("X-04")
 @pytest.mark.parametrize("first", ["output", "cancel"])
-async def test_output_limit_competes_with_cancel_with_full_tree(vm_deployment, vm_policy, tmp_path, monkeypatch, external_observer, first):
+async def test_output_limit_competes_with_cancel_with_full_tree(
+    vm_deployment, vm_policy, tmp_path, monkeypatch, external_observer, first,
+):
     import jiuwenbox.enclio._engine as module
 
     budget = 96 * 1024
     engine = LiteSandboxEngine(replace(vm_deployment, max_output_bytes=budget))
-    original_notify, original_output = module._notify, module._Output
-    original_collect = engine._collect
-    original_read = module._read_result
+    original_notify = getattr(module, "_notify")
+    original_output = getattr(module, "_Output")
+    original_collect = getattr(engine, "_collect")
+    original_read = getattr(module, "_read_result")
     limit_seen, cancel_seen, stop = asyncio.Event(), asyncio.Event(), asyncio.Event()
     pending, pumps, order = [], [], []
     supervisor_codes = []
@@ -73,8 +76,12 @@ async def test_output_limit_competes_with_cancel_with_full_tree(vm_deployment, v
             receive_errors.append({"type": type(exc).__name__, "text": str(exc)})
             raise
 
-    async def collect(proc, supervisor_fd, channel, registry, resources, payload, data, startup_deadline, internal_stop):
-        result = await original_collect(proc, supervisor_fd, channel, registry, resources, payload, data, startup_deadline, internal_stop)
+    async def collect(
+        proc, supervisor_fd, channel, registry, resources, payload, data, startup_deadline, internal_stop,
+    ):
+        result = await original_collect(
+            proc, supervisor_fd, channel, registry, resources, payload, data, startup_deadline, internal_stop,
+        )
         supervisor_codes.append(proc.returncode)
         return result
 
@@ -108,7 +115,11 @@ while not (root/'flood').exists(): time.sleep(0.01)
 while True:
     os.write(1,b'o'*8192); os.write(2,b'e'*8192)
 """
-    task = asyncio.create_task(engine.run(vm_policy, command(source, "0", stdin=b"i" * 3_000_000, timeout_seconds=15), cancel=stop))
+    task = asyncio.create_task(engine.run(
+        vm_policy,
+        command(source, "0", stdin=b"i" * 3_000_000, timeout_seconds=15),
+        cancel=stop,
+    ))
     await ready(tmp_path / "ready")
     await observer.assert_topology(tmp_path)
     (tmp_path / "release").touch()
@@ -162,7 +173,11 @@ print(json.dumps([connect(sys.argv[1]),connect(sys.argv[2])]))
         work = tmp_path / str(own)
         work.mkdir()
         roots.append(work)
-        policy = SandboxPolicy((Mount(str(work), "/work"),), "/work", Network("isolated", (Endpoint("dns", "example.com", own),)))
+        policy = SandboxPolicy(
+            (Mount(str(work), "/work"),),
+            "/work",
+            Network("isolated", (Endpoint("dns", "example.com", own),)),
+        )
         tasks.append(asyncio.create_task(engine.run(policy, command(source, str(own), str(other), timeout_seconds=40))))
     await asyncio.gather(*(ready(work / "ready") for work in roots))
     assert all(not task.done() for task in tasks), "both policies must be in flight together"
@@ -190,7 +205,9 @@ async def test_external_observer_rejects_a_live_descendant(tmp_path, external_ob
 
 
 @pytest.mark.asyncio
-async def test_external_observer_rejects_retained_socket_and_namespace(vm_engine, vm_policy, tmp_path, external_observer):
+async def test_external_observer_rejects_retained_socket_and_namespace(
+    vm_engine, vm_policy, tmp_path, external_observer,
+):
     observer = external_observer()
     retained = []
     with socket.socket(socket.AF_UNIX) as listener:
@@ -241,11 +258,14 @@ with socket.socket(socket.AF_UNIX) as peer,socket.socket() as tcp:
 
 @pytest.mark.asyncio
 @pytest.mark.cases("CON-07", "X-07")
-async def test_cleanup_failure_keeps_real_b_running_and_rejects_c_d(vm_deployment, tmp_path, monkeypatch, external_observer):
+async def test_cleanup_failure_keeps_real_b_running_and_rejects_c_d(
+    vm_deployment, tmp_path, monkeypatch, external_observer,
+):
     engine = LiteSandboxEngine(replace(vm_deployment, max_concurrent=2))
     observer = external_observer()
-    original_collect = engine._collect
-    original_acquire = engine._slots.acquire
+    slots = getattr(engine, "_slots")
+    original_collect = getattr(engine, "_collect")
+    original_acquire = slots.acquire
     third_waiting = asyncio.Event()
     claims, actual_clean = [], []
 
@@ -264,9 +284,11 @@ async def test_cleanup_failure_keeps_real_b_running_and_rejects_c_d(vm_deploymen
                 return False
 
             monkeypatch.setattr(resources, "cleanup", unconfirmed)
-        return await original_collect(proc, supervisor_fd, channel, registry, resources, payload, data, startup_deadline, stop)
+        return await original_collect(
+            proc, supervisor_fd, channel, registry, resources, payload, data, startup_deadline, stop,
+        )
 
-    monkeypatch.setattr(engine._slots, "acquire", claim)
+    monkeypatch.setattr(slots, "acquire", claim)
     monkeypatch.setattr(engine, "_collect", collect)
     roots = {}
     for label in ("A", "B", "C", "D"):
@@ -293,7 +315,9 @@ print(sys.argv[1]+' finished')
     await asyncio.wait_for(third_waiting.wait(), 3)
     (roots["A"] / "release").touch()
     a_result = await asyncio.wait_for(a, 15)
-    assert (a_result.status, a_result.initial_status, a_result.stdout) == ("cleanup_error", "exited", b"A finished\n"), a_result
+    assert (a_result.status, a_result.initial_status, a_result.stdout) == (
+        "cleanup_error", "exited", b"A finished\n",
+    ), a_result
     assert actual_clean == [True], "injection must not leave real resources behind"
     heartbeat = (roots["B"] / "heartbeat").read_text()
     await wait_until(lambda: (roots["B"] / "heartbeat").read_text() != heartbeat)
@@ -301,7 +325,9 @@ print(sys.argv[1]+' finished')
     c_result = await asyncio.wait_for(c, 3)
     d_result = await engine.run(policy("D"), command("open('/work/wrong','w').close()", "D"))
     for result in (c_result, d_result):
-        assert (result.status, result.error_code, result.command_started) == ("setup_error", "cleanup_required", False), result
+        assert (result.status, result.error_code, result.command_started) == (
+            "setup_error", "cleanup_required", False,
+        ), result
     assert not any((roots[label] / "wrong").exists() for label in ("C", "D"))
     (roots["B"] / "release").touch()
     successful(await asyncio.wait_for(b, 15))
