@@ -2055,9 +2055,30 @@ class BubblewrapRuntime(RuntimeAdapter):
             runtime_name=self.runtime_name,
             instance_id=sandbox_id,
             pid=proc.pid,
-            ip_address=None,
+            ip_address=self._sandbox_ip_address(sandbox_id),
             metadata={"netns": netns_name},
         )
+
+    def _sandbox_ip_address(self, sandbox_id: str) -> str | None:
+        """Return the IPv4 address configured on the sandbox's veth, if any.
+
+        Only ``network.mode: isolated`` creates an uplink (see
+        :meth:`_ensure_named_netns`), so ``host`` mode and any sandbox whose
+        uplink was already torn down legitimately report ``None``. The value
+        comes straight from the :class:`UplinkHandle` kept in
+        ``_uplink_handles`` - it is the same address ``ip addr add`` put on
+        ``sandbox_if`` inside the namespace. ``stop`` tears the handle down,
+        so a stopped sandbox reports ``None`` instead of a stale address;
+        ``restart`` rebuilds the namespace and may be handed a new block.
+        """
+        uplink = self._uplink_handles.get(sandbox_id)
+        if uplink is None:
+            return None
+        return uplink.ip_address
+
+    async def get_sandbox_ip_address(self, sandbox_id: str) -> str | None:
+        """Expose the sandbox network identity through the runtime contract."""
+        return self._sandbox_ip_address(sandbox_id)
 
     async def _wait_daemon_ready(
         self,
@@ -2184,11 +2205,13 @@ class BubblewrapRuntime(RuntimeAdapter):
         proc = self._processes.get(sandbox_id)
         if proc is None:
             self._remove_sandbox_host_firewall_rules(sandbox_id)
+            self._teardown_sandbox_network(sandbox_id)
             self._teardown_cgroup(sandbox_id)
             return
         if proc.poll() is not None:
             self._processes.pop(sandbox_id, None)
             self._remove_sandbox_host_firewall_rules(sandbox_id)
+            self._teardown_sandbox_network(sandbox_id)
             self._teardown_cgroup(sandbox_id)
             return
 
@@ -2213,6 +2236,7 @@ class BubblewrapRuntime(RuntimeAdapter):
                 self._processes.pop(sandbox_id, None)
                 self._daemon_socket_ready.pop(sandbox_id, None)
                 self._remove_sandbox_host_firewall_rules(sandbox_id)
+                self._teardown_sandbox_network(sandbox_id)
                 self._teardown_cgroup(sandbox_id)
                 return
 
@@ -2226,6 +2250,7 @@ class BubblewrapRuntime(RuntimeAdapter):
                     self._processes.pop(sandbox_id, None)
                     self._daemon_socket_ready.pop(sandbox_id, None)
                     self._remove_sandbox_host_firewall_rules(sandbox_id)
+                    self._teardown_sandbox_network(sandbox_id)
                     self._teardown_cgroup(sandbox_id)
                     return
                 await loop.run_in_executor(None, proc.wait, 5.0)
@@ -2233,7 +2258,53 @@ class BubblewrapRuntime(RuntimeAdapter):
         self._processes.pop(sandbox_id, None)
         self._daemon_socket_ready.pop(sandbox_id, None)
         self._remove_sandbox_host_firewall_rules(sandbox_id)
+        self._teardown_sandbox_network(sandbox_id)
         self._teardown_cgroup(sandbox_id)
+
+    def _teardown_sandbox_network(self, sandbox_id: str) -> None:
+        """Release the uplink and network namespace owned by ``sandbox_id``.
+
+        ``stop`` used to leave both in place so that ``restart`` could reuse
+        them. Once the veth address became observable through
+        ``ip_address`` that was no longer defensible: a stopped sandbox kept
+        advertising a live-looking address, and a create/stop loop leaked one
+        host veth plus one ``/30`` block per iteration because nothing but
+        ``cleanup`` ever returned them to the pool. ``create`` rebuilds the
+        namespace on the next ``restart``, so tearing down here costs one
+        extra allocation and keeps ``get_sandbox_ip_address`` honest.
+
+        The uplink handle is popped only after ``teardown_network_uplink``
+        succeeds: if the teardown fails the handle is kept so that
+        ``cleanup`` - which owns the same ``pop`` - can retry instead of
+        leaking the veth pair for the lifetime of the server.
+        """
+        uplink_handle = self._uplink_handles.get(sandbox_id)
+        if uplink_handle is not None:
+            try:
+                network_module.teardown_network_uplink(uplink_handle)
+            except Exception:  # a failed teardown must not fail stop()
+                logger.warning(
+                    "Failed to tear down the uplink for sandbox %s; keeping "
+                    "the handle so cleanup() can retry",
+                    sandbox_id,
+                    exc_info=True,
+                )
+            else:
+                self._uplink_handles.pop(sandbox_id, None)
+        namespace = self._netns_names.pop(
+            sandbox_id,
+            network_module.netns_name_for_sandbox(sandbox_id),
+        )
+        try:
+            if network_module.namespace_exists(namespace):
+                network_module.delete_named_namespace(namespace)
+        except Exception:  # the namespace may already be gone
+            logger.warning(
+                "Failed to delete network namespace %s for sandbox %s",
+                namespace,
+                sandbox_id,
+                exc_info=True,
+            )
 
     def _teardown_cgroup(self, sandbox_id: str) -> None:
         """Drop the per-sandbox cgroup (if any) created during ``create``.
