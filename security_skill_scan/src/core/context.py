@@ -170,38 +170,68 @@ class SkillContextBuilder:
                 candidate_is_file = False
             if candidate_is_file and candidate.resolve().is_relative_to(resolved_root):
                 declaration_path = candidate
-                try:
-                    doc_content = declaration_path.read_text(errors="ignore")
-                    raw_files[declaration_doc] = doc_content
-                    doc_lines = doc_content.count("\n") + 1
-                    doc_stat = declaration_path.stat()
+
+                def _record_declaration(content: str | None, size: int) -> None:
                     files.append(
                         SkillFile(
                             relative_path=declaration_doc,
                             absolute_path=declaration_path.resolve(),
                             extension=extension_of(declaration_doc),
-                            size_bytes=doc_stat.st_size,
+                            size_bytes=size,
                             is_text=True,
-                            content=doc_content,
+                            content=content,
                             is_symlink=declaration_path.is_symlink(),
                             is_external=False,
                         )
                     )
-                    # Synthetic chunk so text-oriented stages pick it up.
-                    chunks.setdefault(declaration_doc, []).append(
-                        FileChunk(
-                            file_path=declaration_doc,
-                            start_line=1,
-                            end_line=doc_lines,
-                            is_code=False,
-                            content=doc_content,
-                            is_truncated=False,
-                        )
-                    )
+
+                try:
+                    doc_stat = declaration_path.stat()
                 except OSError:
                     excluded_files.append(
-                        ExcludedFile(declaration_doc, "read_failed", 0)
+                        ExcludedFile(declaration_doc, "stat_failed", 0)
                     )
+                else:
+                    if doc_stat.st_size > self.MAX_TEXT_FILE_SIZE:
+                        _record_declaration(None, doc_stat.st_size)
+                        excluded_files.append(
+                            ExcludedFile(
+                                declaration_doc,
+                                "exceeds_file_size",
+                                doc_stat.st_size,
+                            )
+                        )
+                    elif total_bytes + doc_stat.st_size > self.MAX_TOTAL_SCAN_SIZE:
+                        _record_declaration(None, doc_stat.st_size)
+                        excluded_files.append(
+                            ExcludedFile(
+                                declaration_doc,
+                                "exceeds_total_scan_size",
+                                doc_stat.st_size,
+                            )
+                        )
+                    else:
+                        try:
+                            doc_content = declaration_path.read_text(errors="ignore")
+                            raw_files[declaration_doc] = doc_content
+                            doc_lines = doc_content.count("\n") + 1
+                            _record_declaration(doc_content, doc_stat.st_size)
+                            # Synthetic chunk so text-oriented stages pick it up.
+                            chunks.setdefault(declaration_doc, []).append(
+                                FileChunk(
+                                    file_path=declaration_doc,
+                                    start_line=1,
+                                    end_line=doc_lines,
+                                    is_code=False,
+                                    content=doc_content,
+                                    is_truncated=False,
+                                )
+                            )
+                            total_bytes += doc_stat.st_size
+                        except OSError:
+                            excluded_files.append(
+                                ExcludedFile(declaration_doc, "read_failed", 0)
+                            )
 
         # ── 2. Walk remaining files ──
         # ``rglob`` silently swallows an unreadable directory, which would let
