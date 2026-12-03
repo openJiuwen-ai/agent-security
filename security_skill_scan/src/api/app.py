@@ -32,6 +32,7 @@ from security_skill_scan.api.routes import build_endpoint_specs, router
 from security_skill_scan.core.errors import FlowValidationError, SkillNotFoundError
 from security_skill_scan.core.flow import FlowLoader
 from security_skill_scan.core.orchestrator import _create_default_registry
+from security_skill_scan.core.stages import StageRegistry
 from security_skill_scan.paths import CONFIG_DIR
 
 logger = logging.getLogger(__name__)
@@ -41,11 +42,9 @@ logger = logging.getLogger(__name__)
 _DEFAULT_FLOW_PATH = CONFIG_DIR / "flow" / "default_flow.yaml"
 """Default flow YAML bundled with the project."""
 
-logger = logging.getLogger(__name__)
 
-
-def _create_default_stage_registry() -> object:
-    """Build and return a StageRegistry with all 7 default stages.
+def _create_default_stage_registry() -> StageRegistry:
+    """Build and return a StageRegistry with all default stages.
 
     Returns:
         A populated ``StageRegistry`` instance.
@@ -74,7 +73,7 @@ async def _ttl_sweeper(registry: ScanRegistry, ttl_seconds: float) -> None:
 
 def create_app(
     default_flow_path: Path | None = None,
-    stage_registry: object | None = None,
+    stage_registry: StageRegistry | None = None,
     max_concurrent_scans: int = 4,
     scan_registry_ttl_seconds: float | None = DEFAULT_TTL_SECONDS,
     stage_timeout_seconds: float | None = 900.0,
@@ -90,7 +89,7 @@ def create_app(
             and ``package_flow.yaml``; one path configures both endpoints.
             Defaults to the bundled flow directory.
         stage_registry: A ``StageRegistry`` instance.  Defaults to a
-            registry with all 7 default stages.
+            registry with all 10 default stages.
         max_concurrent_scans: Maximum scans running at once in this process.
         scan_registry_ttl_seconds: Retention window for finished scan
             results.  Defaults to one hour; ``None`` keeps them for the life

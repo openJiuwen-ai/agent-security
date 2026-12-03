@@ -40,19 +40,19 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import shutil
 import tempfile
 import time
 import uuid
 import zipfile
 from collections.abc import Awaitable, Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, TypeVar
 
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile
-from sse_starlette.sse import EventSourceResponse
 from security_skill_scan.api.registry import ScanEntry
 from security_skill_scan.api.sse import audit_stream_generator
 from security_skill_scan.api.uploads import (
@@ -70,11 +70,15 @@ from security_skill_scan.core.types import (
     TARGET_KIND_PACKAGE,
     TARGET_KIND_SKILL,
     AuditEvent,
+    Finding,
     ScanResult,
 )
+from security_skill_scan.paths import CONFIG_DIR, PACKAGE_DIR
+from sse_starlette.sse import EventSourceResponse
 
 if TYPE_CHECKING:
     from security_skill_scan.api.registry import ScanRegistry
+    from security_skill_scan.core.stages import StageRegistry
 
 router = APIRouter()
 
@@ -279,7 +283,6 @@ async def _launch_scan(
                 spec=spec,
                 upload_semaphore=request.app.state.upload_semaphore,
                 scan_semaphore=request.app.state.scan_semaphore,
-                pending_semaphore=pending_semaphore,
                 stage_registry=request.app.state.stage_registry,
                 stage_timeout_seconds=request.app.state.stage_timeout_seconds,
                 cleanup_state=cleanup_state,
@@ -292,6 +295,7 @@ async def _launch_scan(
                 registry=registry,
                 scan_id=scan_id,
                 cleanup_state=cleanup_state,
+                pending_semaphore=pending_semaphore,
             )
         )
     except Exception:
@@ -389,7 +393,12 @@ def _release_work_dir(
     registry: ScanRegistry,
     scan_id: str,
     cleanup_state: list[bool],
+    pending_semaphore: asyncio.Semaphore,
 ) -> None:
+    # Release admission here, in the task's single done-callback: a task that
+    # is cancelled before its coroutine body ever runs never reaches the
+    # body's ``finally``, so a release there would leak the permit forever.
+    pending_semaphore.release()
     try:
         error = task.exception()
     except asyncio.CancelledError:
@@ -413,8 +422,7 @@ async def _run_scan_task(
     spec: _EndpointSpec,
     upload_semaphore: asyncio.Semaphore,
     scan_semaphore: asyncio.Semaphore,
-    pending_semaphore: asyncio.Semaphore,
-    stage_registry: object,
+    stage_registry: StageRegistry,
     stage_timeout_seconds: float | None,
     cleanup_state: list[bool],
 ) -> None:
@@ -496,6 +504,7 @@ async def _run_scan_task(
                     pass
                 raise
         result.flow_used = spec.flow_used
+        _redact_result_paths(result, target_dir, work_dir, spec)
         await registry.set_result(scan_id, result)
     except asyncio.CancelledError:
         # DELETE /scans/{scan_id} cancels this task.  Do not turn a client
@@ -515,15 +524,14 @@ async def _run_scan_task(
             message = f"{type(exc).__name__}: {exc}"
         # Exception text can name the temporary tree or the bundled flow; keep
         # the server layout out of responses.
-        for path, label in (
-            (str(target_dir), "<target_dir>"),
-            (str(work_dir), "<work_dir>"),
-            (str(spec.default_flow), spec.flow_used),
-        ):
-            message = message.replace(path, label)
-        await registry.set_result(
-            scan_id, _failed_result(spec, entry, message)
+        message = _redact_paths(
+            message, _scan_path_replacements(target_dir, work_dir, spec)
         )
+        failed = _failed_result(spec, entry, message)
+        # Failed results carry the same audit payloads as successful ones, and
+        # their error text is the most likely to name the server-side tree.
+        _redact_result_paths(failed, target_dir, work_dir, spec)
+        await registry.set_result(scan_id, failed)
         # Re-raise so it's visible in server logs
         raise
     finally:
@@ -531,7 +539,6 @@ async def _run_scan_task(
         # as finished, otherwise the entry is immune to the TTL sweeper.
         if entry is not None and entry.finished_at is None:
             entry.finished_at = time.monotonic()
-        pending_semaphore.release()
         # Deletion can touch ~100 MB of extracted files; keep it off the loop.
         if not cleanup_state[0]:
             _schedule_rmtree(work_dir)
@@ -703,6 +710,126 @@ async def stream_scan_audit(
 # ─── Serialisation helpers ─────────────────────────────────────────────────
 
 
+_EXPOSE_INTERNAL_FINDING_FIELDS = os.getenv(
+    "SECURITY_SCAN_EXPOSE_INTERNAL",
+    "",
+).lower() in {"1", "true", "yes"}
+
+_PUBLIC_FINDING_FIELDS = (
+    "rule_id",
+    "severity",
+    "confidence",
+    "file_path",
+    "line_number",
+    "evidence",
+    "risk_point",
+    "category",
+)
+
+
+def _scan_path_replacements(
+    target_dir: Path, work_dir: Path, spec: "_EndpointSpec"
+) -> tuple[tuple[str, str], ...]:
+    """Server-side paths that must never appear in a public response."""
+    # ``target_dir`` may itself contain a symlink while the scan reports the
+    # resolved root, so both spellings must be scrubbed.
+    def forms(path: Path) -> list[str]:
+        values = [str(path)]
+        try:
+            resolved = str(path.resolve())
+        except OSError:
+            return values
+        if resolved not in values:
+            values.append(resolved)
+        return values
+
+    return (
+        *((path, "<target_dir>") for path in forms(target_dir)),
+        *((path, "<work_dir>") for path in forms(work_dir)),
+        (str(spec.default_flow), spec.flow_used),
+        (str(CONFIG_DIR), "<config_dir>"),
+        (str(PACKAGE_DIR), "<package_dir>"),
+    )
+
+
+def _redact_paths(
+    message: str | None, replacements: tuple[tuple[str, str], ...]
+) -> str | None:
+    if message is None:
+        return None
+    for path, label in replacements:
+        message = message.replace(path, label)
+    return message
+
+
+def _redact_payload_paths(
+    value: object, replacements: tuple[tuple[str, str], ...]
+) -> None:
+    """Recursively scrub server paths from a mutable audit-event payload."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if isinstance(item, str):
+                value[key] = _redact_paths(item, replacements)
+            elif isinstance(item, Finding):
+                value[key] = replace(
+                    item,
+                    evidence=_redact_paths(item.evidence, replacements),
+                    risk_point=_redact_paths(item.risk_point, replacements),
+                )
+            else:
+                _redact_payload_paths(item, replacements)
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            if isinstance(item, str):
+                value[index] = _redact_paths(item, replacements)
+            elif isinstance(item, Finding):
+                value[index] = replace(
+                    item,
+                    evidence=_redact_paths(item.evidence, replacements),
+                    risk_point=_redact_paths(item.risk_point, replacements),
+                )
+            else:
+                _redact_payload_paths(item, replacements)
+
+
+def _redact_result_paths(
+    result: ScanResult, target_dir: Path, work_dir: Path, spec: "_EndpointSpec"
+) -> None:
+    """Scrub server paths from fields a completed scan exposes publicly."""
+    replacements = _scan_path_replacements(target_dir, work_dir, spec)
+    result.skill_dir = _redact_paths(result.skill_dir, replacements)
+    if result.error:
+        result.error = _redact_paths(result.error, replacements)
+    result.risks = [
+        replace(
+            finding,
+            evidence=_redact_paths(finding.evidence, replacements),
+            risk_point=_redact_paths(finding.risk_point, replacements),
+        )
+        for finding in result.risks
+    ]
+    for event in result.audit_log:
+        _redact_payload_paths(event.payload, replacements)
+
+
+def _serialize_finding(finding: Finding) -> dict:
+    """Serialize the human-facing part of a finding.
+
+    ``stage`` / ``refers_to`` / ``verdict`` are flow metadata.  They are
+    exposed only in an opt-in ``internal`` layer for debugging; the public
+    ``risks`` payload never carries them.  The audit log and SSE channel
+    still forward whole findings as a diagnostic surface.
+    """
+    payload = {name: getattr(finding, name) for name in _PUBLIC_FINDING_FIELDS}
+    if _EXPOSE_INTERNAL_FINDING_FIELDS:
+        payload["internal"] = {
+            "stage": finding.stage,
+            "refers_to": list(finding.refers_to),
+            "verdict": finding.verdict,
+        }
+    return payload
+
+
 def _serialize_result(result: object) -> dict:
     """Convert a ``ScanResult`` dataclass to a JSON-serialisable dict.
 
@@ -722,7 +849,7 @@ def _serialize_result(result: object) -> dict:
         "skill_dir": result.skill_dir,
         "dir_hash": result.dir_hash,
         "target_kind": result.target_kind,
-        "risks": [asdict(f) for f in result.risks],
+        "risks": [_serialize_finding(f) for f in result.risks],
         "overall_risk_level": result.overall_risk_level,
         "overall_confidence": result.overall_confidence,
         "audit_log": [asdict(e) for e in result.audit_log],
