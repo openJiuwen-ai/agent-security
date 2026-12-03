@@ -22,7 +22,7 @@ def _add_chunks_for_file(
     out_chunks: list[FileChunk],
     cap_lines: int,
     is_code: bool,
-) -> None:
+) -> bool:
     """Read *fpath*, split into line-based chunks, append to *out_chunks*.
 
     Strategy A: when the file's line count exceeds ``cap_lines``, run
@@ -36,12 +36,15 @@ def _add_chunks_for_file(
         out_chunks: List to which produced ``FileChunk`` objects are appended.
         cap_lines: Maximum lines per chunk. Files exceeding this are split.
         is_code: Whether this file is a code file (triggers AST extraction).
+
+    Returns:
+        ``True`` when the file was read, ``False`` when it could not be read.
     """
     try:
         source = fpath.read_text(errors="ignore")
         rel = str(fpath.relative_to(skill_dir))
     except (OSError, ValueError):
-        return
+        return False
     full_ast = _extract_file_ast(fpath, source) if is_code else None
 
     lines = source.split("\n")
@@ -106,3 +109,4 @@ def _add_chunks_for_file(
                 line_map=chunk_line_map,
             )
         )
+    return True

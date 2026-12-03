@@ -54,6 +54,16 @@ def _find_python_comments(source: str) -> list[tuple[int, int, int, int]]:
     return comments
 
 
+def _ts_byte_col_to_char(line: str, byte_col: int) -> int:
+    """Convert a tree-sitter UTF-8 byte column to a Python char index."""
+    if byte_col <= 0:
+        return 0
+    encoded = line.encode("utf-8")
+    if byte_col >= len(encoded):
+        return len(line)
+    return len(encoded[:byte_col].decode("utf-8", errors="ignore"))
+
+
 def _find_ts_comments(ext: str, source: str) -> list[tuple[int, int, int, int]]:
     """Locate comments via tree-sitter for JS/TS/TSX/Bash.
 
@@ -90,6 +100,18 @@ def _find_ts_comments(ext: str, source: str) -> list[tuple[int, int, int, int]]:
         visit(tree.root_node)
     except Exception:
         return []
+    # Tree-sitter columns are UTF-8 byte offsets; the stripping code slices
+    # Python strings, so convert to character indices for non-ASCII lines.
+    lines = source.split("\n")
+    comments = [
+        (
+            sl,
+            _ts_byte_col_to_char(lines[sl - 1] if 1 <= sl <= len(lines) else "", sc),
+            el,
+            _ts_byte_col_to_char(lines[el - 1] if 1 <= el <= len(lines) else "", ec),
+        )
+        for sl, sc, el, ec in comments
+    ]
     comments.sort()
     return comments
 
