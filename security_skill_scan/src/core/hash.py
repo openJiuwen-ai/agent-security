@@ -26,13 +26,14 @@ def compute_dir_hash(skill_path: Path) -> str:
     determinism (the filesystem walk order is irrelevant).
 
     §coverage: symlink-escape files (resolved path outside *skill_path*) are
-    NOT special-cased here — their symlink path string contributes to the
-    hash, and the target's bytes are read through the link (following it is
-    deliberate: ``FileIntegrityStage`` emits a critical finding for symlink
-    escapes, so the hash layer does not need to defend).  Files are read in
-    blocks rather than with a single ``read_bytes`` call so a large tree does
-    not have to fit in memory; a file whose read fails part-way is skipped
-    entirely instead of hashing a truncated prefix.
+    NOT special-cased here — their link target string (from ``readlink``)
+    contributes to the hash; the target's bytes are deliberately *not* read,
+    so the hash covers exactly the files a scan can reach.  ``FileIntegrityStage``
+    emits a critical finding for symlink escapes, so the hash layer does not
+    need to defend.  Files are read in blocks rather than with a single
+    ``read_bytes`` call so a large tree does not have to fit in memory; a file
+    whose read fails part-way is skipped entirely instead of hashing a
+    truncated prefix.
     """
     hasher = hashlib.sha256()
 

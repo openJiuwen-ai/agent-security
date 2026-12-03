@@ -96,6 +96,13 @@ class Finding:
     stage: str = ""
     """Name of the stage that produced this finding."""
 
+    category: str = ""
+    """Detector category carried through from discovery.
+
+    SkillHub maps this value to its user-facing check catalog, so it must
+    survive validators and deduplication unchanged.
+    """
+
 
 # ─── §3.2 CompressionStatus + FileChunk + SkillFile + SkillContext ───────
 
@@ -231,6 +238,7 @@ def make_validator_finding(
         verdict=verdict,
         risk_point=risk_point,
         stage=stage,
+        category=original.category,
     )
 
 
@@ -267,16 +275,18 @@ class SkillFile:
 class ExcludedFile:
     """A file that was excluded from content scanning (metadata only).
 
-    This is populated by ``SkillContextBuilder`` when a file exceeds the
-    total scan size limit.  The orchestrator emits ``file_excluded`` audit
-    events for each entry.
+    Populated when a file cannot be scanned: it exceeds the total size
+    limit, could not be read/stat'ed, sits in an unreadable directory, or
+    lives inside an archive that could not be opened.  The orchestrator
+    emits ``file_excluded`` audit events; unreadable input also fails the
+    scan.
     """
 
     relative_path: str
     """Relative path within the skill directory."""
 
     reason: str
-    """Reason for exclusion, e.g. ``"exceeds_total_scan_size"``."""
+    """Reason, e.g. ``"exceeds_total_scan_size"`` or ``"read_failed"``."""
 
     size_bytes: int
     """File size in bytes."""
@@ -477,7 +487,12 @@ class ScanResult:
     status: str = "completed"
     """Terminal status: ``"completed"`` or ``"failed"``.
 
-    ``"completed"`` means every stage ran within its time budget.
+    ``"failed"`` covers a stage that raised or timed out, and input (file,
+    directory or archive) that could not be read.
+
+    ``"completed"`` means no stage raised or timed out and every input was
+    readable; coverage gaps inside a stage (backend fallback, truncation) are
+    reported as warnings.
     ``"failed"`` also covers a scan whose stage timed out: a partial run must
     not present itself as complete.
 

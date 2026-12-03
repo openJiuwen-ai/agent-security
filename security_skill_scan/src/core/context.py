@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -144,6 +145,8 @@ class SkillContextBuilder:
         excluded_files: list[ExcludedFile] = []
         total_bytes = 0
         warnings: list[str] = []
+        if not os.access(resolved_root, os.R_OK | os.X_OK):
+            excluded_files.append(ExcludedFile(".", "root_unreadable", 0))
 
         # ── 1. Handle the declaration document (raw + synthetic text chunk) ──
         # The declaration document is stored as raw content AND added as a
@@ -159,7 +162,13 @@ class SkillContextBuilder:
             # A declaration that is itself an escaping symlink is left to the
             # walk below, which records it as an external file.
             candidate = resolved_root / declaration_doc
-            if candidate.is_file() and candidate.resolve().is_relative_to(resolved_root):
+            try:
+                candidate_is_file = candidate.is_file()
+            except OSError:
+                # An unreadable root makes ``is_file`` raise; the root is
+                # already recorded as ``root_unreadable``.
+                candidate_is_file = False
+            if candidate_is_file and candidate.resolve().is_relative_to(resolved_root):
                 declaration_path = candidate
                 try:
                     doc_content = declaration_path.read_text(errors="ignore")
@@ -190,11 +199,42 @@ class SkillContextBuilder:
                         )
                     )
                 except OSError:
-                    pass
+                    excluded_files.append(
+                        ExcludedFile(declaration_doc, "read_failed", 0)
+                    )
 
         # ── 2. Walk remaining files ──
+        # ``rglob`` silently swallows an unreadable directory, which would let
+        # a whole subtree disappear from the scan.  A cheap pre-pass records
+        # those directories so the scan is reported as failed.
+        unreadable_dirs: list[str] = []
+        for dirpath, dirnames, _filenames in os.walk(resolved_root):
+            for dirname in list(dirnames):
+                child = Path(dirpath) / dirname
+                if child.is_symlink():
+                    # ``rglob`` never descends into directory symlinks; a
+                    # dangling one must not be reported as an unreadable dir.
+                    dirnames.remove(dirname)
+                    continue
+                if os.access(child, os.R_OK | os.X_OK):
+                    continue
+                try:
+                    rel = str(child.relative_to(resolved_root))
+                except ValueError:
+                    continue
+                unreadable_dirs.append(rel)
+                dirnames.remove(dirname)
+        for dir_rel in unreadable_dirs:
+            excluded_files.append(ExcludedFile(dir_rel, "dir_unreadable", 0))
+
         for fpath in sorted(resolved_root.rglob("*"), key=lambda p: str(p.relative_to(resolved_root))):
             if not fpath.is_file():
+                # A dangling symlink has no content to scan; record it rather
+                # than letting it disappear from the result.
+                if fpath.is_symlink() and not fpath.exists():
+                    rel = str(fpath.relative_to(resolved_root))
+                    excluded_files.append(ExcludedFile(rel, "stat_failed", 0))
+                    continue
                 # rglob never descends into a directory symlink; one that
                 # escapes is recorded instead of vanishing from the scan.
                 if fpath.is_symlink() and not fpath.resolve().is_relative_to(resolved_root):
@@ -227,6 +267,8 @@ class SkillContextBuilder:
                 try:
                     escaped_stat = resolved.stat()
                 except OSError:
+                    rel = str(fpath.relative_to(resolved_root))
+                    excluded_files.append(ExcludedFile(rel, "stat_failed", 0))
                     continue
                 ext = _suffix(fpath)
                 rel = str(fpath.relative_to(resolved_root))
@@ -249,15 +291,16 @@ class SkillContextBuilder:
 
             # File size check
             try:
-                size = resolved.stat().st_size
-            except OSError:
-                continue
-
-            ext = _suffix(fpath)
-            try:
                 rel = str(fpath.relative_to(resolved_root))
             except ValueError:
                 continue
+            try:
+                size = resolved.stat().st_size
+            except OSError:
+                excluded_files.append(ExcludedFile(rel, "stat_failed", 0))
+                continue
+
+            ext = _suffix(fpath)
 
             # Add to file metadata
             files.append(
@@ -278,13 +321,14 @@ class SkillContextBuilder:
                 if total_bytes + size > self.MAX_TOTAL_SCAN_SIZE:
                     excluded_files.append(ExcludedFile(rel, "exceeds_total_scan_size", size))
                     continue
-                _add_chunks_for_file(
+                if not _add_chunks_for_file(
                     resolved,
                     resolved_root,
                     chunks.setdefault(rel, []),
                     cap_lines=DEFAULT_CODE_CAP_LINES,
                     is_code=True,
-                )
+                ):
+                    excluded_files.append(ExcludedFile(rel, "read_failed", size))
                 # Small file (1 chunk, not truncated) → also keep as raw
                 if len(chunks[rel]) == 1 and not chunks[rel][0].is_truncated:
                     raw_files[rel] = chunks[rel][0].content
@@ -294,13 +338,14 @@ class SkillContextBuilder:
                 if total_bytes + size > self.MAX_TOTAL_SCAN_SIZE:
                     excluded_files.append(ExcludedFile(rel, "exceeds_total_scan_size", size))
                     continue
-                _add_chunks_for_file(
+                if not _add_chunks_for_file(
                     resolved,
                     resolved_root,
                     chunks.setdefault(rel, []),
                     cap_lines=DEFAULT_TEXT_CAP_LINES,
                     is_code=False,
-                )
+                ):
+                    excluded_files.append(ExcludedFile(rel, "read_failed", size))
                 if len(chunks[rel]) == 1 and not chunks[rel][0].is_truncated:
                     raw_files[rel] = chunks[rel][0].content
                 total_bytes += size
@@ -320,6 +365,10 @@ class SkillContextBuilder:
                     out_raw=raw_files,
                     budget=budget,
                 )
+                if unpacked.hard_failure is not None:
+                    excluded_files.append(
+                        ExcludedFile(rel, unpacked.hard_failure, 0)
+                    )
                 warnings.extend(unpacked.warnings)
                 for deep_rel, deep_size in unpacked.depth_exceeded:
                     excluded_files.append(
