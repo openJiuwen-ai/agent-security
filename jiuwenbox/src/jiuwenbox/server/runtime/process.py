@@ -95,6 +95,7 @@ from jiuwenbox.supervisor.daemon_ipc import (
 )
 from jiuwenbox.supervisor.landlock import encode_landlock_payload
 from jiuwenbox.supervisor.seccomp import build_seccomp_filter
+from jiuwenbox.supervisor.filesystem import materialize_directories, materialize_files
 
 configure_logging()
 logger = logging.getLogger(__name__)
@@ -1267,101 +1268,6 @@ class BubblewrapRuntime(RuntimeAdapter):
             self._remove_host_firewall_rule(uid, port)
 
     @staticmethod
-    def _apply_path_ownership(path: Path, uid: int, gid: int) -> bool:
-        try:
-            os.chown(path, uid, gid)
-            return True
-        except PermissionError:
-            logger.warning(
-                "Failed to chown policy path %s to %d:%d; keeping current owner",
-                path,
-                uid,
-                gid,
-            )
-            return False
-
-    @staticmethod
-    def _apply_path_permissions(path: Path, permissions: str | None) -> None:
-        if permissions is None:
-            return
-        os.chmod(path, int(permissions, 8))
-
-    @staticmethod
-    def _needs_userns_write_fallback(
-        policy: SecurityPolicy,
-        uid: int,
-        permissions: str | None,
-    ) -> bool:
-        if os.geteuid() != 0 or not policy.namespace.user or uid == 0:
-            return False
-        if permissions is None:
-            return True
-        mode = int(permissions, 8)
-        return (
-            bool(mode & 0o200)
-            and (mode & 0o005) == 0o005
-            and not bool(mode & 0o002)
-        )
-
-    @staticmethod
-    def _needs_userns_owner_access_fallback(
-        policy: SecurityPolicy,
-        uid: int,
-    ) -> bool:
-        return os.geteuid() == 0 and policy.namespace.user and uid != 0
-
-    @staticmethod
-    def _apply_userns_write_fallback(path: Path) -> None:
-        mode = path.stat().st_mode & 0o777
-        fallback_mode = mode | 0o003
-        if fallback_mode == mode:
-            return
-        logger.warning(
-            "Relaxing policy path %s permissions from %s to %s because "
-            "root-run user namespaces cannot map the sandbox uid onto the "
-            "bind-mounted backing path owner",
-            path,
-            oct(mode),
-            oct(fallback_mode),
-        )
-        os.chmod(path, fallback_mode)
-
-    @staticmethod
-    def _apply_userns_file_access_fallback(path: Path) -> None:
-        mode = path.stat().st_mode & 0o777
-        owner_bits = (mode & 0o700) >> 6
-        fallback_mode = mode | owner_bits
-        if fallback_mode == mode:
-            return
-        logger.warning(
-            "Relaxing policy file %s permissions from %s to %s because "
-            "root-run user namespaces cannot preserve owner-only file access",
-            path,
-            oct(mode),
-            oct(fallback_mode),
-        )
-        os.chmod(path, fallback_mode)
-
-    @staticmethod
-    def _ensure_writable_when_chown_unavailable(path: Path, owner_applied: bool) -> None:
-        if owner_applied:
-            return
-
-        if path.stat().st_uid == os.getuid():
-            return
-
-        mode = path.stat().st_mode & 0o777
-        if mode & 0o005 and not mode & 0o002:
-            fallback_mode = mode | 0o002
-            logger.warning(
-                "Relaxing policy path %s permissions from %s to %s because chown failed",
-                path,
-                oct(mode),
-                oct(fallback_mode),
-            )
-            os.chmod(path, fallback_mode)
-
-    @staticmethod
     def _needs_privdrop_for_process_identity(
         uid: int | None,
         *,
@@ -1424,21 +1330,7 @@ class BubblewrapRuntime(RuntimeAdapter):
             directory_root.mkdir(parents=True, exist_ok=True)
 
         uid, gid = self._resolve_backing_identity(policy)
-        binds: list[dict[str, str]] = []
-        for directory in directories:
-            sandbox_path, permissions = self._directory_spec(directory)
-            host_path = directory_root / self._host_entry_name(sandbox_path)
-            host_path.mkdir(parents=True, exist_ok=True)
-            owner_applied = self._apply_path_ownership(host_path, uid, gid)
-            self._apply_path_permissions(host_path, permissions)
-            if self._needs_userns_write_fallback(policy, uid, permissions):
-                self._apply_userns_write_fallback(host_path)
-            self._ensure_writable_when_chown_unavailable(host_path, owner_applied)
-            binds.append({
-                "host_path": str(host_path),
-                "sandbox_path": sandbox_path,
-            })
-        return binds
+        return materialize_directories(directories, directory_root, policy, uid, gid)
 
     def _ensure_policy_files(
         self,
@@ -1462,24 +1354,7 @@ class BubblewrapRuntime(RuntimeAdapter):
             file_root.mkdir(parents=True, exist_ok=True)
 
         uid, gid = self._resolve_backing_identity(policy)
-        binds: list[dict[str, str]] = []
-        for file in files:
-            sandbox_path, permissions = self._file_spec(file)
-            host_path = file_root / self._host_entry_name(sandbox_path)
-            host_path.parent.mkdir(parents=True, exist_ok=True)
-            host_path.touch(exist_ok=True)
-            owner_applied = self._apply_path_ownership(host_path, uid, gid)
-            self._apply_path_permissions(host_path, permissions)
-            if self._needs_userns_owner_access_fallback(policy, uid):
-                self._apply_userns_file_access_fallback(host_path)
-            if self._needs_userns_write_fallback(policy, uid, permissions):
-                self._apply_userns_write_fallback(host_path)
-            self._ensure_writable_when_chown_unavailable(host_path, owner_applied)
-            binds.append({
-                "host_path": str(host_path),
-                "sandbox_path": sandbox_path,
-            })
-        return binds
+        return materialize_files(files, file_root, policy, uid, gid)
 
     @staticmethod
     def _wrap_command_in_namespace(command: list[str], namespace: str | None) -> list[str]:
