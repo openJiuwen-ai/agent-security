@@ -139,6 +139,36 @@ class TestRealRuleFires:
         assert matching[0].file_path == "template.js"
 
 
+class TestSetuidRule:
+    """The SUID/SGID rule covers symbolic and octal forms without ReDoS."""
+
+    @staticmethod
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "chmod 4755 /tmp/x",
+            "chmod -R 04755 .",
+            "chmod 02755 .",
+            "chmod u=rwx,s x",
+        ],
+    )
+    def test_positive_forms_are_detected(command: str) -> None:
+        stage = RegexStage()
+        chunks = {"run.sh": [_make_chunk("run.sh", command + "\n")]}
+        findings = _run(stage, chunks)
+        assert any("setuid" in f.rule_id for f in findings)
+
+    @staticmethod
+    @pytest.mark.parametrize(
+        "command", ["chmod -s x", "chmod 755 x", "chmod 0777 x"]
+    )
+    def test_removal_and_plain_modes_are_ignored(command: str) -> None:
+        stage = RegexStage()
+        chunks = {"run.sh": [_make_chunk("run.sh", command + "\n")]}
+        findings = _run(stage, chunks)
+        assert not any("setuid" in f.rule_id for f in findings)
+
+
 class TestLanguageFiltering:
     """Rules only apply to their configured languages."""
 

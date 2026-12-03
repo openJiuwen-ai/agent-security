@@ -71,6 +71,32 @@ def client(app: FastAPI) -> httpx.AsyncClient:  # type: ignore[misc]
     return client
 
 
+class TestPathRedaction:
+    """Public payloads must not leak server-side paths."""
+
+    @staticmethod
+    def test_resolved_target_and_none_are_redacted(tmp_path: Path) -> None:
+        from types import SimpleNamespace
+
+        from security_skill_scan.api.routes import (
+            _redact_paths,
+            _scan_path_replacements,
+        )
+
+        real = tmp_path / "real"
+        real.mkdir()
+        link = tmp_path / "link"
+        link.symlink_to(real, target_is_directory=True)
+        work = tmp_path / "work"
+        work.mkdir()
+        spec = SimpleNamespace(
+            default_flow=tmp_path / "flow.yaml", flow_used="default_flow"
+        )
+        replacements = _scan_path_replacements(link, work, spec)
+        assert _redact_paths(str(real.resolve()), replacements) == "<target_dir>"
+        assert _redact_paths(None, replacements) is None
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 #  GET /health
 # ═══════════════════════════════════════════════════════════════════════════
@@ -241,7 +267,8 @@ class TestGetScan:
                 break
 
         assert result is not None, "Scan did not complete within timeout"
-        assert result["skill_dir"]
+        assert result["skill_dir"].startswith("<target_dir>")
+        assert "/tmp/" not in str(result)
         assert "dir_hash" in result
         assert len(result["dir_hash"]) == 64  # sha256 hex
         assert isinstance(result["risks"], list)
@@ -415,3 +442,74 @@ class TestFailedScanResult:
         data = resp.json()
         assert data["status"] == "failed"
         assert data["error"] == "RuntimeError: boom"
+
+
+class TestFindingSerialization:
+    """Public JSON carries only human-facing finding fields."""
+
+    @staticmethod
+    def _result() -> ScanResult:
+        from security_skill_scan.core.types import Finding
+
+        return ScanResult(
+            skill_dir="/tmp/skill",
+            dir_hash="hash",
+            risks=[
+                Finding(
+                    rule_id="llm-D1",
+                    severity="high",
+                    confidence=0.9,
+                    file_path="mcp.json",
+                    line_number=3,
+                    evidence="token=secret",
+                    risk_point="plaintext token",
+                    stage="llm_discovery_code",
+                    category="mcp-plaintext-credential",
+                    refers_to=("regex.secret",),
+                    verdict="agree",
+                )
+            ],
+            overall_risk_level="high",
+            overall_confidence=0.9,
+            audit_log=[],
+            stage_durations={},
+            flow_used="default_flow",
+            target_kind="package",
+        )
+
+    @staticmethod
+    def test_internal_fields_are_hidden_by_default(monkeypatch) -> None:
+        from security_skill_scan.api import routes
+
+        monkeypatch.setattr(routes, "_EXPOSE_INTERNAL_FINDING_FIELDS", False)
+
+        risk = routes._serialize_result(TestFindingSerialization._result())["risks"][0]
+
+        assert set(risk) == {
+            "rule_id",
+            "severity",
+            "confidence",
+            "file_path",
+            "line_number",
+            "evidence",
+            "risk_point",
+            "category",
+        }
+        assert "stage" not in risk
+        assert "refers_to" not in risk
+        assert "verdict" not in risk
+        assert "internal" not in risk
+
+    @staticmethod
+    def test_internal_layer_is_opt_in(monkeypatch) -> None:
+        from security_skill_scan.api import routes
+
+        monkeypatch.setattr(routes, "_EXPOSE_INTERNAL_FINDING_FIELDS", True)
+
+        risk = routes._serialize_result(TestFindingSerialization._result())["risks"][0]
+
+        assert risk["internal"] == {
+            "stage": "llm_discovery_code",
+            "refers_to": ["regex.secret"],
+            "verdict": "agree",
+        }

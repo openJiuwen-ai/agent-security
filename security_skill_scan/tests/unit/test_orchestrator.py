@@ -17,7 +17,9 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import os
 import time
+import zipfile
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, ClassVar
@@ -1801,3 +1803,136 @@ class TestPackageInit:
             "scan_skill",
         }
         assert set(getattr(pkg, "__all__")) == expected
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  Hard failures
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+class TestHardFailures:
+    """A scan that could not read or run everything must not look clean."""
+
+    async def test_a_crashing_stage_fails_the_scan(self, tmp_path: Path) -> None:
+        class BrokenSemgrep:
+            name = "semgrep"
+
+            @staticmethod
+            def run(ctx: Any, upstream: Any, **kw: Any) -> list[Finding]:
+                raise RuntimeError("regex engine exploded")
+
+        (tmp_path / "SKILL.md").write_text("# demo\n", encoding="utf-8")
+        registry = _create_default_registry()
+        registry.register(BrokenSemgrep)
+        result = await scan_skill(tmp_path, stage_registry=registry)
+        assert result.status == "failed"
+        assert result.error is not None
+        assert "stage_error: semgrep" in result.error
+        assert "scan_failed" in [e.event_type for e in result.audit_log]
+        assert any(
+            e.event_type == "scan_failed" and e.payload.get("error_type") == "ScanIncomplete"
+            for e in result.audit_log
+        )
+
+    async def test_an_unreadable_file_fails_the_scan(self, tmp_path: Path) -> None:
+        if os.geteuid() == 0:
+            pytest.skip("root ignores file permissions")
+        (tmp_path / "SKILL.md").write_text("# demo\n", encoding="utf-8")
+        target = tmp_path / "secret.py"
+        target.write_text("x = 1\n", encoding="utf-8")
+        target.chmod(0)
+        try:
+            result = await scan_skill(tmp_path)
+        finally:
+            target.chmod(0o644)
+        assert result.status == "failed"
+        assert result.error is not None
+        assert "unreadable: secret.py (read_failed)" in result.error
+
+    async def test_an_unreadable_archive_fails_the_scan(self, tmp_path: Path) -> None:
+        (tmp_path / "SKILL.md").write_text("# demo\n", encoding="utf-8")
+        (tmp_path / "broken.zip").write_bytes(b"PK\x03\x04not a zip")
+        result = await scan_skill(tmp_path)
+        assert result.status == "failed"
+        assert result.error is not None
+        assert "archive_unreadable" in result.error
+        assert any(
+            e.event_type == "scan_failed" and e.payload.get("error_type") == "ScanIncomplete"
+            for e in result.audit_log
+        )
+
+    async def test_an_unreadable_directory_fails_the_scan(self, tmp_path: Path) -> None:
+        if os.geteuid() == 0:
+            pytest.skip("root ignores directory permissions")
+        (tmp_path / "SKILL.md").write_text("# demo\n", encoding="utf-8")
+        hidden = tmp_path / "hidden"
+        hidden.mkdir()
+        (hidden / "x.py").write_text("x = 1\n", encoding="utf-8")
+        hidden.chmod(0)
+        try:
+            result = await scan_skill(tmp_path)
+        finally:
+            hidden.chmod(0o755)
+        assert result.status == "failed"
+        assert result.error is not None
+        assert "dir_unreadable" in result.error
+
+    async def test_a_non_zip_file_with_archive_extension_is_only_a_warning(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / "SKILL.md").write_text("# demo\n", encoding="utf-8")
+        (tmp_path / "placeholder.zip").write_bytes(b"not a zip")
+        result = await scan_skill(tmp_path)
+        assert result.status == "completed"
+        assert result.error is None
+
+    async def test_an_unreadable_zip_fails_the_scan(self, tmp_path: Path) -> None:
+        if os.geteuid() == 0:
+            pytest.skip("root ignores file permissions")
+        (tmp_path / "SKILL.md").write_text("# demo\n", encoding="utf-8")
+        archive = tmp_path / "bundle.zip"
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr("a.py", "x = 1\n")
+        archive.chmod(0)
+        try:
+            result = await scan_skill(tmp_path)
+        finally:
+            archive.chmod(0o644)
+        assert result.status == "failed"
+        assert result.error is not None
+        assert "archive_unreadable" in result.error
+
+    async def test_an_unreadable_root_fails_the_scan(self, tmp_path: Path) -> None:
+        if os.geteuid() == 0:
+            pytest.skip("root ignores directory permissions")
+        (tmp_path / "SKILL.md").write_text("# demo\n", encoding="utf-8")
+        tmp_path.chmod(0)
+        try:
+            result = await scan_skill(tmp_path)
+        finally:
+            tmp_path.chmod(0o755)
+        assert result.status == "failed"
+        assert result.error is not None
+        assert "root_unreadable" in result.error
+
+    async def test_a_dangling_symlink_fails_the_scan(self, tmp_path: Path) -> None:
+        (tmp_path / "SKILL.md").write_text("# demo\n", encoding="utf-8")
+        (tmp_path / "link.py").symlink_to(tmp_path / "missing.py")
+        result = await scan_skill(tmp_path)
+        assert result.status == "failed"
+        assert result.error is not None
+        assert "stat_failed" in result.error
+
+    async def test_an_unreadable_archive_member_fails_the_scan(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import security_skill_scan.readers._archives as archives
+
+        (tmp_path / "SKILL.md").write_text("# demo\n", encoding="utf-8")
+        with zipfile.ZipFile(tmp_path / "bundle.zip", "w") as zf:
+            zf.writestr("a.py", "x = 1\n")
+        monkeypatch.setattr(archives, "_add_chunks_for_file", lambda *a, **k: False)
+        result = await scan_skill(tmp_path)
+        assert result.status == "failed"
+        assert result.error is not None
+        assert "archive_member_read_failed" in result.error

@@ -179,6 +179,22 @@ class TestThePluginPromptsCarryTheMcpSurface:
     def test_the_tool_shadowing_is_named(prompt_path: Path) -> None:
         assert "shadowing" in _prompt(prompt_path)
 
+    @staticmethod
+    @pytest.mark.parametrize("prompt_path", PACKAGE_PROMPTS)
+    def test_the_mcp_categories_are_declared(prompt_path: Path) -> None:
+        text = _prompt(prompt_path)
+        for category in (
+            "mcp-plaintext-credential",
+            "mcp-unpinned-server-package",
+            "mcp-inline-shell-command",
+            "mcp-insecure-transport",
+            "mcp-overbroad-scope",
+            "mcp-tool-description-poisoning",
+            "mcp-tool-name-conflict",
+            "mcp-config-risk",
+        ):
+            assert category in text
+
 
 class TestTheSkillPromptsStayMcpFree:
     """A skill scan must carry no MCP finding — the skill prompts never name it."""

@@ -402,18 +402,17 @@ class TestDiscoveryShardingBranches:
         assert any("LLM call failed" in w for w in ctx.warnings)
 
     @pytest.mark.asyncio
-    async def test_batch_fallback_emits_prompt_truncated_gap(self) -> None:
+    async def test_batch_fallback_warns_without_a_coverage_gap(self) -> None:
         stage = LLMDiscoveryCodeStage()
         setattr(stage, "_llm", _llm("[]"))
         ctx = _discovery_ctx({"big.py": [_chunk("x" * 3000, "big.py")]})
 
         findings = await stage.run(ctx, upstream={}, max_chars_per_batch=1200)
 
-        gaps = [
-            f for f in findings
-            if f.rule_id == "coverage_gap.llm_discovery_code.prompt_truncated"
+        assert not [
+            f for f in findings if f.rule_id.startswith("coverage_gap.")
         ]
-        assert gaps
+        assert any("omitted" in w for w in ctx.warnings)
         assert all(len(c.kwargs["user"]) <= 1200 for c in cast(AsyncMock, getattr(stage, "_llm").chat).await_args_list)
 
 
@@ -422,7 +421,7 @@ class TestDiscoveryShardingBranches:
 
 class TestTP4ShardingBranches:
     @pytest.mark.asyncio
-    async def test_declaration_truncation_emits_gap_and_still_scans(self) -> None:
+    async def test_declaration_truncation_warns_and_still_scans(self) -> None:
         system, template = _load_prompt("tp4.txt")
         fixed = len(system) + len(template)
         max_chars = fixed + 1000
@@ -434,8 +433,8 @@ class TestTP4ShardingBranches:
 
         findings = await stage.run(ctx, upstream={}, max_chars_per_batch=max_chars)
 
-        assert any(
-            f.rule_id == "coverage_gap.llm_tp4.declaration_truncated"
+        assert not any(
+            f.rule_id.startswith("coverage_gap.")
             for f in findings
         )
         users = [c.kwargs["user"] for c in cast(AsyncMock, getattr(stage, "_llm").chat).await_args_list]
@@ -458,7 +457,7 @@ class TestTP4ShardingBranches:
         assert not [f for f in findings if f.rule_id.startswith("coverage_gap.")]
 
     @pytest.mark.asyncio
-    async def test_batch_fallback_emits_prompt_truncated_gap(self) -> None:
+    async def test_batch_fallback_warns_without_a_coverage_gap(self) -> None:
         system, template = _load_prompt("tp4.txt")
         fixed = len(system) + len(template)
         max_chars = fixed + 1000
@@ -470,41 +469,28 @@ class TestTP4ShardingBranches:
 
         findings = await stage.run(ctx, upstream={}, max_chars_per_batch=max_chars)
 
-        assert any(
-            f.rule_id == "coverage_gap.llm_tp4.prompt_truncated"
+        assert not any(
+            f.rule_id.startswith("coverage_gap.")
             for f in findings
         )
 
     @staticmethod
-    def test_reduce_keeps_highest_confidence_mismatch_and_gaps() -> None:
-        gap = Finding(
-            rule_id="coverage_gap.llm_tp4.prompt_truncated",
-            severity="low",
-            confidence=0.5,
-            stage="llm_tp4",
-        )
+    def test_reduce_keeps_highest_confidence_mismatch() -> None:
         low = _finding("llm_tp4.declared_mismatch", evidence="low", confidence=0.4)
         high = _finding("llm_tp4.declared_mismatch", evidence="high", confidence=0.9)
         mid = _finding("llm_tp4.declared_mismatch", evidence="mid", confidence=0.7)
 
-        result = getattr(cast(Any, LLMTP4Stage), "_reduce_mismatches")([gap, low, high, mid])
+        result = getattr(cast(Any, LLMTP4Stage), "_reduce_mismatches")([low, high, mid])
 
         mismatches = [
             f for f in result if f.rule_id == "llm_tp4.declared_mismatch"
         ]
         assert len(mismatches) == 1
         assert mismatches[0].confidence == 0.9
-        assert gap in result
 
     @staticmethod
-    def test_reduce_without_mismatch_keeps_only_gaps() -> None:
-        gap = Finding(
-            rule_id="coverage_gap.llm_tp4.prompt_truncated",
-            severity="low",
-            confidence=0.5,
-            stage="llm_tp4",
-        )
-        assert getattr(cast(Any, LLMTP4Stage), "_reduce_mismatches")([gap]) == [gap]
+    def test_reduce_without_mismatch_returns_empty() -> None:
+        assert getattr(cast(Any, LLMTP4Stage), "_reduce_mismatches")([]) == []
 
 
 # ─── LLM validate context / batching ───────────────────────────────────────
@@ -604,7 +590,7 @@ class TestValidateBatchingBranches:
         assert result[0].verdict == "agree"
 
     @pytest.mark.asyncio
-    async def test_skill_md_truncation_emits_gap(self) -> None:
+    async def test_skill_md_truncation_warns_without_a_coverage_gap(self) -> None:
         finding = _finding("r1", file_path=None, line_number=None)
         skill = "HEAD" + "x" * 5000 + "TAIL"
         stage = LLMValidateStage()
@@ -632,8 +618,8 @@ class TestValidateBatchingBranches:
             max_chars_per_batch=max_chars,
         )
 
-        assert any(
-            f.rule_id == "coverage_gap.llm_validate.context_truncated"
+        assert not any(
+            f.rule_id.startswith("coverage_gap.")
             for f in result
         )
         user = _last_user(getattr(stage, "_llm"))
@@ -654,13 +640,17 @@ class TestValidateBatchingBranches:
         )
 
         assert cast(AsyncMock, getattr(stage, "_llm").chat).await_count == 0
-        assert any(
-            f.rule_id == "coverage_gap.llm_validate.context_truncated"
+        assert not any(
+            f.rule_id.startswith("coverage_gap.")
             for f in result
         )
         degraded = [f for f in result if f.rule_id == "llm_validate.uncertain"]
         assert len(degraded) == 3
         assert all(f.verdict == "uncertain" for f in degraded)
+        assert all(
+            "pinned context exceeds max_chars_per_batch" in (f.evidence or "")
+            for f in degraded
+        )
 
     @pytest.mark.asyncio
     async def test_oversized_single_finding_is_degraded_alone(self) -> None:

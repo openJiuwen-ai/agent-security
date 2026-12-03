@@ -193,6 +193,7 @@ class TestGracefulDegradation:
         assert len(result) == 1
         assert result[0].rule_id == "llm_validate.uncertain"
         assert result[0].severity == "critical"
+        assert "no LLM client configured" in (result[0].evidence or "")
         assert any("no LLM client" in w for w in ctx.warnings)
 
 
@@ -425,7 +426,8 @@ class TestSchemaValidation:
         """An over-long reason used to drop the whole finding.
 
         It is now clipped to the stage limit — the verdict (and therefore the
-        finding) survives, and a coverage-gap finding records the clipping.
+        finding) survives.  The clipping is reported as a warning, not as a
+        separate finding.
         """
         finding = make_finding(rule_id="llm_tp4.rce")
         chunk = make_chunk()
@@ -448,8 +450,7 @@ class TestSchemaValidation:
         agree = [f for f in result if f.rule_id == "llm_validate.agree"]
         assert len(agree) == 1
         assert len(agree[0].evidence) <= _MAX_REASON_CHARS
-        gaps = [f for f in result if f.rule_id.startswith("coverage_gap.")]
-        assert len(gaps) == 1
+        assert not [f for f in result if f.rule_id.startswith("coverage_gap.")]
         assert any("truncated" in w for w in ctx.warnings)
 
     @pytest.mark.asyncio
@@ -788,10 +789,10 @@ class TestSizeLimit:
             max_chars_per_batch=100,  # tiny budget
         )
 
-        # The pinned context is truncated (gap) and the finding is degraded:
-        # the analysis is visibly incomplete instead of silently empty.
-        assert any(
-            f.rule_id == "coverage_gap.llm_validate.context_truncated"
+        # The pinned context is truncated and the finding is degraded: the
+        # analysis is visibly incomplete instead of silently empty.
+        assert not any(
+            f.rule_id.startswith("coverage_gap.")
             for f in result
         )
         uncertain = [
@@ -1180,7 +1181,7 @@ class TestReasonTruncation:
         assert len(verdicts[0].evidence) <= _MAX_REASON_CHARS
 
     @pytest.mark.asyncio
-    async def test_long_reason_emits_a_coverage_gap_finding(
+    async def test_long_reason_is_truncated_without_a_coverage_gap(
         self, make_finding: Any, make_chunk: Any
     ) -> None:
         finding = make_finding(rule_id="llm_tp4.rce", severity="critical")
@@ -1198,12 +1199,11 @@ class TestReasonTruncation:
             ctx=ctx, upstream={"llm_tp4": [finding], "regex_txt": []}
         )
 
-        gaps = [f for f in result if f.rule_id.startswith("coverage_gap.")]
-        assert len(gaps) == 1
-        gap = gaps[0]
-        assert gap.stage == "coverage_gap"
-        assert gap.verdict is None
-        assert gap.confidence * 0.5 >= 0.30 - 1e-9
+        assert not [f for f in result if f.rule_id.startswith("coverage_gap.")]
+        agree = [f for f in result if f.rule_id == "llm_validate.agree"]
+        assert len(agree) == 1
+        assert len(agree[0].evidence or "") <= _MAX_REASON_CHARS
+        assert any("truncated" in w for w in ctx.warnings)
 
     @pytest.mark.asyncio
     async def test_disagree_with_long_reason_is_not_resurrected(

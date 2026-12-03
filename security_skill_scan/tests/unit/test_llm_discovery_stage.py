@@ -8,7 +8,7 @@ Coverage:
 - Happy path: mocked LLM → findings emitted with schema-validated fields
   and the producing stage's ``stage`` field.
 - Size guard: oversized prompt → trimmed to fit, the stage still scans, and a
-  coverage-gap finding reports the truncation.
+  truncation warning reports the clipping.
 - LLM failure / non-JSON response → empty findings + warning.
 - Schema validation: malformed entries dropped with warning.
 - Markdown-fenced and prose-wrapped JSON is parsed.
@@ -255,8 +255,10 @@ class TestHappyPath:
         assert findings[0].line_number == 2
         assert findings[0].evidence == "Direct shell exec of untrusted rm command"
         assert findings[0].stage == "llm_discovery_code"
+        assert findings[0].category == "data-flow"
         assert findings[1].rule_id == "llm-D2"
         assert findings[1].stage == "llm_discovery_code"
+        assert findings[1].category == "evasion"
         # No warnings on clean success.
         assert ctx.warnings == []
 
@@ -291,6 +293,7 @@ class TestHappyPath:
         assert len(findings) == 1
         assert findings[0].stage == "llm_discovery_text"
         assert findings[0].file_path == "docs.md"
+        assert findings[0].category == "social-engineering"
 
     @pytest.mark.asyncio
     async def test_empty_array_is_clean(self, make_chunk: Any) -> None:
@@ -653,14 +656,9 @@ class TestSchemaValidation:
 
         findings = await stage.run(ctx, upstream={})
 
-        # The over-long message is clipped, not rejected: its finding survives
-        # (plus a coverage-gap finding recording the clipping).
-        assert len(findings) == 3
-        assert {f.rule_id for f in findings} == {
-            "llm-D-ok",
-            "llm-D-long-msg",
-            "coverage_gap.llm_discovery_code.message_truncated",
-        }
+        # The over-long message is clipped, not rejected: its finding survives.
+        assert len(findings) == 2
+        assert {f.rule_id for f in findings} == {"llm-D-ok", "llm-D-long-msg"}
         # Each *invalid* entry produces a warning (the long message is not one).
         assert sum("invalid LLM entry dropped" in w for w in ctx.warnings) == 4
 
@@ -1042,7 +1040,7 @@ class TestMessageTruncation:
         assert len(kept[0].evidence) <= _MAX_MESSAGE_CHARS
 
     @pytest.mark.asyncio
-    async def test_long_message_emits_a_coverage_gap_finding(
+    async def test_long_message_is_truncated_without_a_coverage_gap(
         self, make_chunk: Any
     ) -> None:
         chunk = make_chunk(file_path="x.py", content="x\n", is_code=True)
@@ -1057,14 +1055,10 @@ class TestMessageTruncation:
 
         findings = await stage.run(ctx, upstream={})
 
-        gaps = [f for f in findings if f.rule_id.startswith("coverage_gap.")]
-        assert len(gaps) == 1
-        gap = gaps[0]
-        assert gap.stage == "coverage_gap"
-        assert gap.verdict is None  # direct — no validator may suppress it
-        assert gap.severity in ("medium", "high", "critical")
-        assert gap.confidence * 0.5 >= 0.30 - 1e-9  # ≥ medium risk floor
-        assert str(_MAX_MESSAGE_CHARS + 1) in (gap.evidence or "")
+        assert not [f for f in findings if f.rule_id.startswith("coverage_gap.")]
+        kept = [f for f in findings if f.rule_id == "llm-D1"]
+        assert len(kept) == 1
+        assert len(kept[0].evidence or "") <= _MAX_MESSAGE_CHARS
         assert any("truncated" in w for w in ctx.warnings)
 
     @pytest.mark.asyncio

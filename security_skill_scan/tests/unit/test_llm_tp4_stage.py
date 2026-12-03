@@ -5,8 +5,7 @@ Coverage:
 - Graceful degradation: ctx=None, no LLM client, no chunks.
 - Happy path: ``mismatch=True`` → Finding with rule_id
   ``llm_tp4.declared_mismatch``; ``mismatch=False`` → no Finding.
-- Size guard: oversized prompt → trimmed to fit, the stage still scans, and a
-  coverage-gap finding reports the truncation.
+- Size guard: oversized prompt → trimmed to fit, the stage still scans.
 - LLM failure / non-JSON response → empty findings + warning.
 - Schema validation: invalid dict dropped with warning.
 - Markdown-fenced and prose-wrapped JSON parsed.

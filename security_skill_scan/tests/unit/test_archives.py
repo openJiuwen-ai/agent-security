@@ -490,18 +490,24 @@ class TestHostileArchives:
         archives = import_module(ARCHIVES_MODULE)
         assert archives.MAX_NESTED_ARCHIVE_DEPTH == 5
 
-    async def test_corrupt_bytes_with_whl_extension_warn_only(self, tmp_path: Path):
+    async def test_corrupt_bytes_with_whl_extension_is_a_hard_failure(
+        self, tmp_path: Path
+    ):
         builder = SkillContextBuilder()
         skill = _make_skill(tmp_path)
         dist = skill / "dist"
         dist.mkdir()
-        (dist / "broken-1.0-py3-none-any.whl").write_bytes(b"this is definitely not a zip file")
+        (dist / "broken-1.0-py3-none-any.whl").write_bytes(b"PK\x03\x04not really a zip")
         (skill / "ok.py").write_text("x = 1\n")
 
         ctx = await builder.build(skill)
 
         assert ctx.chunks["ok.py"]
         assert any("broken-1.0-py3-none-any.whl" in w for w in ctx.warnings)
+        assert any(
+            e.reason == "archive_unreadable" and "broken-1.0" in e.relative_path
+            for e in ctx.excluded_files
+        )
 
     async def test_truncated_zip_does_not_raise(self, tmp_path: Path):
         builder = SkillContextBuilder()

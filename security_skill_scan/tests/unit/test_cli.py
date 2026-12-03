@@ -314,6 +314,15 @@ class TestFormatText:
         assert "Findings:" not in text
 
     @staticmethod
+    def test_failed_scan_prints_status_and_error():
+        result = _result(overall_risk_level="none")
+        result.status = "failed"
+        result.error = "stage_error: semgrep"
+        text = _format_text(result)
+        assert "status           : failed" in text
+        assert "error            : stage_error: semgrep" in text
+
+    @staticmethod
     def test_severity_counts_sorted_most_severe_first():
         risks = [
             _finding(severity="low"),

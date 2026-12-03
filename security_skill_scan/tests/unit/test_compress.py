@@ -123,3 +123,10 @@ class TestCompressionResult:
             compressed_size=100,
         )
         assert r2.compression_ratio == 0.5
+
+
+def test_non_ascii_comment_does_not_swallow_following_code() -> None:
+    """Tree-sitter columns are UTF-8 bytes; slicing by chars must stay aligned."""
+    result = serialize_code('const s = "é"; /* keep code */ let x = 1;\n', ".js")
+    assert "let x = 1;" in result.compressed_text
+    assert "/let x" not in result.compressed_text

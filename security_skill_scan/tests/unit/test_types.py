@@ -69,6 +69,7 @@ class TestFinding:
         assert f.verdict is None
         assert f.risk_point == ""
         assert f.stage == ""
+        assert f.category == ""
 
     @staticmethod
     def test_constructor_with_all_fields():
@@ -83,6 +84,7 @@ class TestFinding:
             verdict="agree",
             risk_point="Shell command injection risk",
             stage="regex",
+            category="shell-injection",
         )
         assert f.rule_id == "regex.cmd_injection"
         assert f.severity == "critical"
@@ -94,6 +96,7 @@ class TestFinding:
         assert f.verdict == "agree"
         assert f.risk_point == "Shell command injection risk"
         assert f.stage == "regex"
+        assert f.category == "shell-injection"
 
     @staticmethod
     def test_json_roundtrip():
@@ -127,6 +130,7 @@ class TestFinding:
         assert restored["verdict"] == "agree"
         assert restored["risk_point"] == "Command injection risk"
         assert restored["stage"] == "regex"
+        assert restored["category"] == ""
 
     @staticmethod
     def test_json_default_fields():
@@ -842,6 +846,7 @@ class TestMakeValidatorFinding:
             evidence="subprocess.run(cmd, shell=True)",
             stage="regex",
             risk_point="RCE risk",
+            category="shell-injection",
         )
 
     def test_agree_inherits_severity(self):
@@ -858,6 +863,7 @@ class TestMakeValidatorFinding:
         assert result.refers_to == ("regex.rce",)
         assert result.confidence == 0.95
         assert result.stage == "code_validate"
+        assert result.category == "shell-injection"
 
     def test_disagree_sets_severity_none(self):
         from security_skill_scan.core.types import make_validator_finding

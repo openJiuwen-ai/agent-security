@@ -382,3 +382,15 @@ class TestDefaultStageNames:
             # Each default stage name must be a valid Python identifier
             assert name.isidentifier(), f"{name} is not a valid Python identifier"
             assert len(name) > 0, f"{name} must not be empty"
+
+
+class TestRegistryClone:
+    def test_clone_has_independent_llm_slot(self) -> None:
+        registry = StageRegistry()
+        client_a = object()
+        registry.attach_llm(client_a)  # type: ignore[arg-type]
+        clone = registry.clone()
+        client_b = object()
+        clone.attach_llm(client_b)  # type: ignore[arg-type]
+        assert registry._shared_llm is client_a
+        assert clone._shared_llm is client_b

@@ -700,8 +700,8 @@ class TestSchemaValidation:
         """An over-long reason used to drop the whole finding.
 
         It is now clipped to the stage limit — the verdict (and therefore the
-        finding) survives, and a coverage-gap finding records the clipping.
-        See ``TestReasonTruncation`` for the full contract.
+        finding) survives.  The clipping is reported as a warning, not as a
+        separate finding.
         """
         finding = make_finding(rule_id="regex.rce")
         chunk = make_chunk()
@@ -721,8 +721,7 @@ class TestSchemaValidation:
         agree = [f for f in result if f.rule_id == "code_validate.agree"]
         assert len(agree) == 1
         assert len(agree[0].evidence) <= _MAX_REASON_CHARS
-        gaps = [f for f in result if f.rule_id.startswith("coverage_gap.")]
-        assert len(gaps) == 1
+        assert not [f for f in result if f.rule_id.startswith("coverage_gap.")]
         assert any("truncated" in w for w in ctx.warnings)
 
     @pytest.mark.asyncio
@@ -1219,7 +1218,7 @@ class TestReasonTruncation:
         assert len(v.evidence) <= _MAX_REASON_CHARS
 
     @pytest.mark.asyncio
-    async def test_long_reason_emits_a_coverage_gap_finding(
+    async def test_long_reason_is_truncated_without_a_coverage_gap(
         self, make_finding: Any, make_chunk: Any
     ) -> None:
         finding = make_finding(rule_id="regex.rce", severity="critical")
@@ -1237,14 +1236,11 @@ class TestReasonTruncation:
             ctx=ctx, upstream={"regex_code": [finding], "semgrep": []}
         )
 
-        gaps = [f for f in result if f.rule_id.startswith("coverage_gap.")]
-        assert len(gaps) == 1
-        gap = gaps[0]
-        assert gap.stage == "coverage_gap"
-        assert gap.verdict is None  # direct — no validator may suppress it
-        assert gap.severity in ("medium", "high", "critical")
-        assert gap.confidence * 0.5 >= 0.30 - 1e-9  # ≥ medium risk floor
-        assert str(_MAX_REASON_CHARS + 200) in (gap.evidence or "")
+        assert not [f for f in result if f.rule_id.startswith("coverage_gap.")]
+        agree = [f for f in result if f.rule_id == "code_validate.agree"]
+        assert len(agree) == 1
+        assert len(agree[0].evidence or "") <= _MAX_REASON_CHARS
+        assert any("truncated" in w for w in ctx.warnings)
 
     @pytest.mark.asyncio
     async def test_disagree_with_long_reason_is_not_resurrected(

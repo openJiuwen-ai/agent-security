@@ -506,31 +506,6 @@ class TestTP4HelperBranches:
         assert getattr(LLMTP4Stage, "_derive_severity")(0.6, cast(Any, {"high": "bad"})) == "medium"
 
 
-# ─── coverage-gap confidence floor with zero weight ────────────────────────
-
-
-class TestCoverageGapZeroWeightBranch:
-    @staticmethod
-    def test_zero_weight_uses_plain_confidence_floor(
-        monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        def zero_weight(_severity: str) -> float:
-            return 0.0
-
-        monkeypatch.setattr(coverage_gap_mod, "severity_weight", zero_weight)
-
-        finding = coverage_gap_mod.make_coverage_gap_finding(
-            rule_id="coverage_gap.test.zero",
-            risk_point="gap",
-            evidence="gap",
-            severity="medium",
-            confidence=0.1,
-            min_risk=0.3,
-        )
-
-        assert finding.confidence == 0.3
-
-
 # ─── remaining defensive/parser branches ───────────────────────────────────
 
 
