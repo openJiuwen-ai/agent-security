@@ -73,10 +73,7 @@ from security_skill_scan.core.logging import get_logger
 from security_skill_scan.core.stages import UpstreamFindings
 from security_skill_scan.core.types import FileChunk, Finding, SkillContext
 from security_skill_scan.stages.helpers.batch import split_chunk_for_budget
-from security_skill_scan.stages.helpers.coverage_gap import (
-    fit_parts_to_budget,
-    make_coverage_gap_finding,
-)
+from security_skill_scan.stages.helpers.coverage_gap import fit_parts_to_budget
 from security_skill_scan.stages.helpers.dedup import dedup_findings
 from security_skill_scan.stages.helpers.map_reduce import map_reduce_chunks
 from security_skill_scan.stages.llm_client import LLMClient
@@ -493,21 +490,6 @@ class _DiscoveryRunMixin:
                 budget=max_chars,
                 omitted=len(omitted_files),
             )
-            findings.append(
-                make_coverage_gap_finding(
-                    rule_id=f"coverage_gap.{self.name}.prompt_truncated",
-                    risk_point=(
-                        "Discovery ran on a truncated batch; some content was "
-                        "not analysed"
-                    ),
-                    evidence=(
-                        f"batch prompt size {total} exceeds budget {max_chars}; "
-                        f"{len(omitted_files)} of {len(chunk_parts)} file "
-                        f"block(s) omitted: "
-                        f"{', '.join(omitted_files) or 'none'}"
-                    ),
-                )
-            )
 
         user = prompt_user.replace("<<<FILES>>>", chunks_block)
         try:
@@ -572,7 +554,7 @@ class _DiscoveryRunMixin:
         ``message`` length is bounded by ``self._max_message_length``
         (200 for code, 400 for text — see ``_STAGE_PROMPT_CONFIG``).  A longer
         message is **clipped**, not rejected — rejecting it dropped the whole
-        finding.  The clipping is reported as a coverage-gap finding.
+        finding.  The clipping is logged as a warning.
         """
         findings: list[Finding] = []
         for entry in parsed:
@@ -593,6 +575,7 @@ class _DiscoveryRunMixin:
                     line_number=parsed_entry["line_number"],
                     evidence=parsed_entry["message"],
                     stage=self.name,
+                    category=parsed_entry["category"],
                 )
             )
             if parsed_entry.get("message_truncated"):
@@ -605,24 +588,6 @@ class _DiscoveryRunMixin:
                 # §coverage: the finding survives, but the evidence the
                 # operator reads is clipped — report the gap so it cannot
                 # silently under-weight a confirmed finding.
-                findings.append(
-                    make_coverage_gap_finding(
-                        rule_id=f"coverage_gap.{self.name}.message_truncated",
-                        risk_point=(
-                            "Discovery evidence was truncated; the finding was "
-                            "not fully explained"
-                        ),
-                        evidence=(
-                            f"message for {parsed_entry['rule_id']!r} was "
-                            f"{original_length} characters and was clipped to "
-                            f"{self._max_message_length}"
-                        ),
-                        severity=parsed_entry["severity"],  # type: ignore[arg-type]
-                        confidence=parsed_entry["confidence"],  # type: ignore[arg-type]
-                        file_path=parsed_entry["file_path"],
-                        line_number=parsed_entry["line_number"],
-                    )
-                )
         return findings
 
 

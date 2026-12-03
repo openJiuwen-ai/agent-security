@@ -147,6 +147,11 @@ itself as a clean, complete run: ``_scan`` turns any entry here into
 ``status="failed"`` with a ``stage_timeout`` error.
 """
 
+_stage_failures: ContextVar[list[str] | None] = ContextVar(
+    "_stage_failures", default=None
+)
+"""Per-scan record of stages that raised, so the scan is reported failed."""
+
 
 # ─── Default registry factory ─────────────────────────────────────────────
 
@@ -182,7 +187,7 @@ async def scan_skill(
     scan_id: str | None = None,
     declaration_doc: str | None = None,
     flow_path: str | Path | None = None,
-    stage_registry: object | None = None,
+    stage_registry: StageRegistry | None = None,
     stage_timeout_seconds: float | None = DEFAULT_STAGE_TIMEOUT_SECONDS,
 ) -> ScanResult:
     """Scan a *skill* directory and return a ``ScanResult``.
@@ -236,7 +241,7 @@ async def scan_package(
     scan_id: str | None = None,
     declaration_doc: str | None = None,
     flow_path: str | Path | None = None,
-    stage_registry: object | None = None,
+    stage_registry: StageRegistry | None = None,
     stage_timeout_seconds: float | None = DEFAULT_STAGE_TIMEOUT_SECONDS,
 ) -> ScanResult:
     """Scan a *package* directory and return a ``ScanResult``.
@@ -300,7 +305,7 @@ async def _scan(
     user_flow: str | Path | None = None,
     subscribers: list[Any] | None = None,
     scan_id: str | None = None,
-    stage_registry: object | None = None,
+    stage_registry: StageRegistry | None = None,
     stage_timeout_seconds: float | None = DEFAULT_STAGE_TIMEOUT_SECONDS,
 ) -> ScanResult:
     """Run the DAG over *target_dir* and return a ``ScanResult``.
@@ -349,8 +354,15 @@ async def _scan(
     if not root.is_dir():
         raise NotADirectoryError(f"Target directory not found: {target_dir}")
 
-    # Build registry and load flow
-    registry = stage_registry if stage_registry is not None else _create_default_registry()
+    # Build registry and load flow.  Copy a caller-provided registry so a
+    # shared instance (the REST app keeps one) is not mutated: each scan
+    # attaches its own LLM client, and concurrent scans must not overwrite
+    # or close each other's client through the shared slot.
+    registry = (
+        stage_registry.clone()
+        if stage_registry is not None
+        else _create_default_registry()
+    )
     flow_loader = FlowLoader(flow_path, registry)
     user_flow_path = Path(user_flow) if user_flow else None
     flow = flow_loader.load(user_flow_path)
@@ -402,6 +414,7 @@ async def _scan(
     outputs: dict[str, list[Finding]] = {}
     token = _stage_outputs.set(outputs)
     timed_out_token = _timed_out_stages.set([])
+    stage_failures_token = _stage_failures.set([])
     durations: dict[str, float] = {}
     stage_backends: dict[str, str] = {}
     # Stages in one level run concurrently and all append to ``ctx.warnings``,
@@ -410,7 +423,7 @@ async def _scan(
     emitted_warnings: set[str] = set()
 
     try:
-        # Emit audit events for any files excluded during context building
+        # Emit audit events for any files excluded during context building.
         for ef in ctx.excluded_files:
             audit.emit(
                 "file_excluded",
@@ -455,19 +468,36 @@ async def _scan(
             target_kind=target_kind,
             flow_used=flow_path.stem,
         )
-        # A stage that ran out of budget still contributes nothing, so the
-        # result must not claim to be a clean, complete scan.
+        # A stage that ran out of budget or crashed still contributes nothing,
+        # and unreadable input was never analysed, so the result must not
+        # claim to be a clean, complete scan.
+        failures: list[str] = []
         timed_out = _timed_out_stages.get() or []
+        timeout_failures = 0
         if timed_out:
-            result.status = "failed"
-            result.error = "stage_timeout: " + ", ".join(
-                f"{name} ({budget:g}s)" for name, budget in timed_out
+            failures.append(
+                "stage_timeout: "
+                + ", ".join(f"{name} ({budget:g}s)" for name, budget in timed_out)
             )
-            # Consumers key on the event type, so a partial run must not
-            # arrive as ``scan_completed``.
+            timeout_failures = 1
+        for name in _stage_failures.get() or []:
+            failures.append(f"stage_error: {name}")
+        for ef in ctx.excluded_files:
+            if ef.reason in _HARD_FAILURE_REASONS:
+                failures.append(f"unreadable: {ef.relative_path} ({ef.reason})")
+        # A declaration doc can be recorded twice (declaration read + walk);
+        # keep the public error text free of duplicates.
+        failures = list(dict.fromkeys(failures))
+        if failures:
+            result.status = "failed"
+            result.error = "; ".join(failures)
             audit.emit(
                 "scan_failed",
-                error_type="StageTimeout",
+                error_type=(
+                    "StageTimeout"
+                    if len(failures) == timeout_failures
+                    else "ScanIncomplete"
+                ),
                 error=result.error,
             )
         else:
@@ -490,6 +520,7 @@ async def _scan(
     finally:
         _stage_outputs.reset(token)
         _timed_out_stages.reset(timed_out_token)
+        _stage_failures.reset(stage_failures_token)
         reset_scan_context(ctx_tokens)
         if llm_client is not None:
             try:
@@ -652,6 +683,9 @@ async def _run_level(
                 level_idx,
                 result,
             )
+            recorded_failures = _stage_failures.get()
+            if recorded_failures is not None:
+                recorded_failures.append(entry.name)
             audit.emit(
                 "stage_failed",
                 stage=entry.name,
@@ -912,6 +946,19 @@ def _collect_upstream(entry: FlowStageEntry) -> UpstreamFindings:
 
 
 # ─── ScanResult assembly ──────────────────────────────────────────────────
+
+
+_HARD_FAILURE_REASONS = frozenset(
+    {
+        "root_unreadable",
+        "dir_unreadable",
+        "stat_failed",
+        "read_failed",
+        "archive_unreadable",
+        "archive_member_read_failed",
+    }
+)
+"""Reasons that mean input could not be read; the scan is reported failed."""
 
 
 def _build_scan_result(
