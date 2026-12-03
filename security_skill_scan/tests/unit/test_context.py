@@ -405,6 +405,39 @@ class TestSizeLimits:
         assert len(excluded_rel) == 1
         assert all(ef.reason == "exceeds_total_scan_size" for ef in ctx.excluded_files)
 
+    async def test_oversized_declaration_is_skipped_before_read(
+        self, builder: SkillContextBuilder, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(SkillContextBuilder, "MAX_TEXT_FILE_SIZE", 32)
+        skill = tmp_path / "skill"
+        skill.mkdir()
+        (skill / "SKILL.md").write_text("x" * 100)
+
+        ctx = await builder.build(skill)
+
+        assert "SKILL.md" not in ctx.raw_files
+        assert "SKILL.md" not in ctx.chunks
+        assert "SKILL.md" in {f.relative_path for f in ctx.files}
+        excluded = next(ef for ef in ctx.excluded_files if ef.relative_path == "SKILL.md")
+        assert excluded.reason == "exceeds_file_size"
+        assert excluded.size_bytes == 100
+
+    async def test_declaration_bytes_count_toward_total_budget(
+        self, builder: SkillContextBuilder, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(SkillContextBuilder, "MAX_TOTAL_SCAN_SIZE", 50)
+        skill = tmp_path / "skill"
+        skill.mkdir()
+        (skill / "SKILL.md").write_text("x" * 40)
+        (skill / "a.txt").write_text("y" * 20)
+
+        ctx = await builder.build(skill)
+
+        assert "SKILL.md" in ctx.raw_files
+        assert "a.txt" not in ctx.chunks
+        excluded = next(ef for ef in ctx.excluded_files if ef.relative_path == "a.txt")
+        assert excluded.reason == "exceeds_total_scan_size"
+
     @staticmethod
     def test_builder_constants():
         assert SkillContextBuilder.MAX_TEXT_FILE_SIZE == 10_000_000
