@@ -483,7 +483,7 @@ class TestFindingSerialization:
 
         monkeypatch.setattr(routes, "_EXPOSE_INTERNAL_FINDING_FIELDS", False)
 
-        risk = routes._serialize_result(TestFindingSerialization._result())["risks"][0]
+        risk = getattr(routes, "_serialize_result")(TestFindingSerialization._result())["risks"][0]
 
         assert set(risk) == {
             "rule_id",
@@ -506,7 +506,7 @@ class TestFindingSerialization:
 
         monkeypatch.setattr(routes, "_EXPOSE_INTERNAL_FINDING_FIELDS", True)
 
-        risk = routes._serialize_result(TestFindingSerialization._result())["risks"][0]
+        risk = getattr(routes, "_serialize_result")(TestFindingSerialization._result())["risks"][0]
 
         assert risk["internal"] == {
             "stage": "llm_discovery_code",

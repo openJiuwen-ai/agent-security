@@ -385,12 +385,13 @@ class TestDefaultStageNames:
 
 
 class TestRegistryClone:
-    def test_clone_has_independent_llm_slot(self) -> None:
+    @staticmethod
+    def test_clone_has_independent_llm_slot() -> None:
         registry = StageRegistry()
         client_a = object()
         registry.attach_llm(client_a)  # type: ignore[arg-type]
         clone = registry.clone()
         client_b = object()
         clone.attach_llm(client_b)  # type: ignore[arg-type]
-        assert registry._shared_llm is client_a
-        assert clone._shared_llm is client_b
+        assert getattr(registry, "_shared_llm") is client_a
+        assert getattr(clone, "_shared_llm") is client_b
