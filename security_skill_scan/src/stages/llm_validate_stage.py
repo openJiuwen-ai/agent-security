@@ -51,7 +51,6 @@ from security_skill_scan.stages.code_validate_stage import (
     _strip_sentinel_section,
     _validate_entry,
 )
-from security_skill_scan.stages.helpers.coverage_gap import make_coverage_gap_finding
 from security_skill_scan.stages.helpers.dedup import dedup_findings
 from security_skill_scan.stages.helpers.map_reduce import _run_with_concurrency
 from security_skill_scan.stages.llm_client import LLMClient
@@ -184,7 +183,10 @@ def _source_slices(
         original_lines: dict[int, str] = {}
         if chunks:
             for chunk in chunks:
-                content_lines = chunk.effective_content.split("\n")
+                content = chunk.effective_content
+                if chunk.compressed_content is not None and not chunk.line_map:
+                    content = chunk.content
+                content_lines = content.split("\n")
                 for offset, line in enumerate(content_lines, start=1):
                     if chunk.line_map:
                         original_no = chunk.line_map.get(
@@ -424,12 +426,14 @@ class LLMValidateStage:
             **params: Optional configuration overrides from flow YAML.
                 Supported keys:
                 - ``max_chars_per_batch``: input-char budget for the LLM call
-                  (default 60_000).  Exceeded → stub (warning + empty list).
+                  (default 60_000).  Exceeded → findings are degraded to
+                  ``llm_validate.uncertain`` (with a warning).
 
         Returns:
-            List of verdict findings.  Empty when upstream has no findings,
-            when no LLM client is configured (with a warning), or when the
-            input exceeds ``max_chars_per_batch`` (with a warning).
+            List of verdict findings.  Empty when upstream has no findings;
+            without an LLM client, or when the pinned context exceeds
+            ``max_chars_per_batch``, upstream findings are returned as
+            ``llm_validate.uncertain`` (with a warning).
         """
         findings: list[Finding] = []
 
@@ -448,7 +452,13 @@ class LLMValidateStage:
                 "llm_validate: no LLM client configured; degrading upstream findings"
             )
             log.warning("llm_validate_no_llm")
-            findings.extend(self._degrade(upstream_findings, ctx, reason="no LLM client configured"))
+            findings.extend(
+                self._degrade(
+                    upstream_findings,
+                    ctx,
+                    reason="no LLM client configured",
+                )
+            )
             return findings
 
         max_chars = int(
@@ -479,19 +489,6 @@ class LLMValidateStage:
                         "llm_validate: SKILL.md truncated to fit the prompt "
                         f"budget ({len(skill_md)} -> {keep} chars)"
                     )
-                    findings.append(
-                        make_coverage_gap_finding(
-                            rule_id="coverage_gap.llm_validate.context_truncated",
-                            risk_point=(
-                                "LLM validation used a truncated declaration "
-                                "document"
-                            ),
-                            evidence=(
-                                f"SKILL.md was truncated to {keep} characters "
-                                f"because the prompt budget is {max_chars}"
-                            ),
-                        )
-                    )
                     skill_md = skill_md[:keep]
 
         if fixed + len(ast_summary) + (len(skill_md) if skill_md else 0) > max_chars:
@@ -499,7 +496,13 @@ class LLMValidateStage:
                 "llm_validate: pinned context alone exceeds "
                 f"max_chars_per_batch {max_chars}; degrading to uncertain"
             )
-            findings.extend(self._degrade(upstream_findings, ctx, reason="no LLM client configured"))
+            findings.extend(
+                self._degrade(
+                    upstream_findings,
+                    ctx,
+                    reason="pinned context exceeds max_chars_per_batch",
+                )
+            )
             return findings
 
         # 6. Fast path: all findings + evidence fit one call.  Only split when
@@ -881,30 +884,6 @@ class LLMValidateStage:
                     f"was {original_length} chars; truncated to "
                     f"{_MAX_REASON_CHARS} (verdict preserved)"
                 )
-                if verdict != "disagree":
-                    # §coverage: the verdict survived, but the evidence the
-                    # operator reads is clipped.  Report the gap as a direct
-                    # finding so a clipped explanation can never silently
-                    # under-weight a confirmed finding.  A DISAGREE verdict
-                    # is left alone — a rejected finding is not resurrected.
-                    results.append(
-                        make_coverage_gap_finding(
-                            rule_id="coverage_gap.llm_validate.reason_truncated",
-                            risk_point=(
-                                "Validator evidence was truncated; the finding "
-                                "was not fully explained"
-                            ),
-                            evidence=(
-                                f"validator reason for {original.rule_id!r} was "
-                                f"{original_length} characters and was clipped to "
-                                f"{_MAX_REASON_CHARS}; verdict={verdict}"
-                            ),
-                            severity=original.severity,
-                            confidence=confidence,
-                            file_path=original.file_path,
-                            line_number=original.line_number,
-                        )
-                    )
 
             built = make_validator_finding(
                 original,
