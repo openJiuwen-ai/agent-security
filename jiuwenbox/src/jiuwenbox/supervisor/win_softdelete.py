@@ -58,14 +58,28 @@ def enabled_from_environ() -> bool:
     return os.environ.get(ENV_ENABLED) == "1"
 
 
-def dll_path(architecture: str = "x64") -> Path:
+def dll_path(architecture: str = "x64", *, dns_guard: bool = False) -> Path:
     """Resolve the same architecture-specific library as Agent Shield."""
-    from agent_security_dll import validated_library
-
     try:
+        from agent_security_dll import validated_library
+
+        if dns_guard:
+            return validated_library(architecture, required_protocol=6, standalone_dns_guard=True)
         return validated_library(architecture, required_protocol=6, standalone_recovery=True)
-    except (TypeError, ValueError) as exc:
-        raise RuntimeError("JiuwenBox requires agent-security-dll protocol 6") from exc
+    except (ImportError, OSError, TypeError, ValueError) as exc:
+        if dns_guard:
+            raise RuntimeError(
+                f"JiuwenBox requires the matching {architecture} DNS Guard DLL bundle with standalone_dns_guard. "
+                "Install the agent-security-dll package built for this JiuwenBox release."
+            ) from exc
+        if isinstance(exc, (TypeError, ValueError)):
+            raise RuntimeError("JiuwenBox requires agent-security-dll protocol 6") from exc
+        raise
+
+
+def validated_dns_guard_libraries() -> tuple[Path, Path]:
+    """Validate both architectures without changing permissions or loading the DLLs."""
+    return dll_path(dns_guard=True), dll_path("x86", dns_guard=True)
 
 
 def merge_host_log_layout_env(env: dict[str, str]) -> None:
@@ -168,14 +182,13 @@ def sandbox_can_load_dll(dll: Path, sid: str) -> bool:
     return (allowed & needed) == needed
 
 
-def prepare_dll_for_sandbox_user() -> Path:
+def prepare_dll_for_sandbox_user(*, dns_guard: bool = False) -> Path:
     """让 jbx-sandbox 能 LoadLibrary 这支 DLL. 失败直接抛出."""
     if sys.platform != "win32":
         raise RuntimeError("soft-delete DLL injection is Windows-only")
     from jiuwenbox.supervisor import win_setup
 
-    dll = dll_path()
-    x86 = dll_path("x86")
+    dll, x86 = validated_dns_guard_libraries() if dns_guard else (dll_path(), dll_path("x86"))
     sid = win_setup.get_sandbox_user_sid()
     if not sid:
         raise RuntimeError("jbx-sandbox SID is missing; cannot grant DLL access")
@@ -214,7 +227,7 @@ def _grant_sandbox_dll_access(dll: Path, sid: str) -> None:
         )
 
 
-def inject_suspended(process_handle: int) -> None:
+def inject_suspended(process_handle: int, *, dns_pipe: str | None = None, recovery: bool = True) -> None:
     """往仍处于挂起状态的进程改导入表，让加载器映射软删除 DLL.
 
     调用方仅在导入表配置成功后恢复主线程。
@@ -222,7 +235,7 @@ def inject_suspended(process_handle: int) -> None:
     if sys.platform != "win32":
         logger.error("软删除注入被跳过: 非 Windows")
         return
-    dll = dll_path()
+    dll = dll_path(dns_guard=True) if dns_pipe else dll_path()
     if not dll.is_file():
         raise FileNotFoundError(f"soft-delete DLL not found: {dll}")
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -255,20 +268,24 @@ def inject_suspended(process_handle: int) -> None:
             raise ctypes.WinError(err)
     module = already or loaded_here
     try:
-        addr = kernel.GetProcAddress(module, b"guard_prepare_process")
+        entry = b"guard_prepare_sandbox_dns" if dns_pipe else b"guard_prepare_process"
+        addr = kernel.GetProcAddress(module, entry)
         if not addr:
-            logger.error("软删除 DLL 缺少 guard_prepare_process, dll=%s", dll)
-            raise RuntimeError("guard_prepare_process is missing")
-        patch_type = ctypes.WINFUNCTYPE(ctypes.c_int, wintypes.HANDLE, use_last_error=True)
-        patch = patch_type(addr)
-        if not patch(process):
+            raise RuntimeError(f"Guard DLL is missing {entry.decode('ascii')}: {dll}")
+        arguments = [wintypes.HANDLE]
+        values = [process]
+        if dns_pipe:
+            arguments.extend([wintypes.LPCWSTR, wintypes.BOOL])
+            values.extend([dns_pipe, recovery])
+        patch = ctypes.WINFUNCTYPE(ctypes.c_int, *arguments, use_last_error=True)(addr)
+        if not patch(*values):
             err = ctypes.get_last_error()
             logger.error(
-                "软删除导入表注入失败, 终止受保护启动 winerror=%s dll=%s",
+                "Guard 导入表准备失败, 终止受保护启动 winerror=%s dll=%s",
                 err, dll,
             )
             raise RuntimeError(
-                f"soft-delete import patch failed (winerror={err}, dll={dll})"
+                f"Guard import preparation failed (winerror={err}, dll={dll})"
             )
     finally:
         if loaded_here:

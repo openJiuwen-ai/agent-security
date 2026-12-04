@@ -1,5 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Soft-delete credentials belong to the current runner and live broker."""
+import ctypes
 import socket
 import struct
 import sys
@@ -11,6 +12,7 @@ import pytest
 
 from jiuwenbox.supervisor import win_recycle_broker as recycle
 from jiuwenbox.supervisor import win_softdelete as soft
+from jiuwenbox.supervisor.win_recycle_broker import _native_recycler
 
 
 @pytest.fixture(autouse=True)
@@ -58,6 +60,16 @@ def test_dead_accept_thread_is_not_running(monkeypatch):
     monkeypatch.setattr(broker, "_sock", Mock())
     monkeypatch.setattr(broker, "_thread", SimpleNamespace(is_alive=lambda: False))
     assert not broker.running
+
+
+def test_old_native_bundle_cannot_service_scoped_recovery(monkeypatch):
+    old_recycler = Mock()
+    monkeypatch.setattr(ctypes, "CDLL", lambda _path: SimpleNamespace(guard_recover_local=old_recycler))
+    monkeypatch.setattr(soft, "dll_path", lambda: "old-agent-security-guard.dll")
+    _native_recycler.cache_clear()
+
+    assert recycle.recycle_with_shell("unused.txt") is False
+    old_recycler.assert_not_called()
 
 
 def test_disabled_soft_delete_discards_supplied_credentials(monkeypatch):
@@ -147,6 +159,7 @@ def test_windows_broker_uses_exclusive_binding(monkeypatch):
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows recycle path checks")
 def test_live_broker_serves_a_frame_and_rejects_unknown_credentials(tmp_path):
+    pytest.importorskip("win32file")
     target = tmp_path / "victim"
     target.write_text("preserved", encoding="utf-8")
     recycler = Mock(return_value=True)
@@ -169,3 +182,29 @@ def test_live_broker_serves_a_frame_and_rejects_unknown_credentials(tmp_path):
         assert target.read_text(encoding="utf-8") == "preserved"
     finally:
         broker.stop()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows recycle path checks")
+def test_recycler_only_receives_items_inside_registered_writable_scope(tmp_path):
+    pytest.importorskip("win32file")
+    root = tmp_path / "workspace"
+    denied = root / "denied"
+    shared = root / "shared"
+    writable_tool = shared / "cache"
+    for folder in (denied, writable_tool):
+        folder.mkdir(parents=True)
+    files = [tmp_path / "outside.txt", denied / "denied.txt", shared / "read-only.txt", writable_tool / "ok.txt"]
+    for path in files:
+        path.touch()
+    recycler = Mock(return_value=True)
+    broker = recycle.RecycleBroker(recycler=recycler)
+    token = broker.register([str(root), str(writable_tool)], denied=[str(denied)], read_only=[str(shared)])
+
+    for operation, path in enumerate([*files, root]):
+        token_data, path_data = token.encode(), str(path).encode()
+        payload = (b"\x01" + operation.to_bytes(16)
+                   + struct.pack(">I", len(token_data)) + token_data
+                   + struct.pack(">I", len(path_data)) + path_data)
+        assert broker.handle_payload(payload) == (b"ok" if path == writable_tool / "ok.txt" else b"no")
+
+    recycler.assert_called_once_with(str(files[-1].resolve()))

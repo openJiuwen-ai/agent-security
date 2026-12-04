@@ -19,6 +19,7 @@ from jiuwenbox.models.sandbox import (
     KillBackgroundJobResult,
 )
 from jiuwenbox.server.runtime.capabilities import RuntimeCapabilities
+from jiuwenbox.server.runtime.errors import BackgroundJobNotFoundError
 
 configure_logging()
 logger = logging.getLogger(__name__)
@@ -80,23 +81,13 @@ class RuntimeInstance:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
-class BackgroundJobNotFoundError(Exception):
-    """Raised when a background job id is unknown for a sandbox.
-
-    Lives in the runtime contract layer (rather than a platform-specific
-    adapter module) so the manager and route layer can reference it without
-    importing the Linux-only bubblewrap adapter.
-    """
-
-
 class RuntimeAdapter(abc.ABC):
     """Interface for sandbox runtime backends (process, docker, etc.)."""
 
     @property
-    @abc.abstractmethod
     def runtime_name(self) -> str:
-        """Stable name of this runtime (e.g. ``"bubblewrap"``)."""
-        ...
+        """Stable name of this runtime. Subclasses override it."""
+        return getattr(type(self), "_runtime_name", type(self).__name__)
 
     def capabilities(self) -> RuntimeCapabilities:
         """Declare what this runtime backend can enforce.
@@ -211,11 +202,20 @@ class RuntimeAdapter(abc.ABC):
         self,
         sandbox_id: str,
         sandbox_path: str,
-        pattern: str,
+        patterns: list[str],
         exclude_patterns: list[str] | None = None,
-    ) -> list[dict[str, Any]]:
-        """Search files under a sandbox path (default: unsupported)."""
-        return []
+    ) -> RuntimeFileOpResult:
+        """Search files under a sandbox path (default: unsupported).
+
+        Callers fall back to an in-sandbox ``exec`` when ``error`` is
+        ``"unsupported"``. Returning a bare list makes that check fail.
+        """
+        del sandbox_id, sandbox_path, patterns, exclude_patterns
+        return RuntimeFileOpResult(
+            ok=False,
+            error="unsupported",
+            detail="runtime adapter does not implement search_files fast path",
+        )
 
     async def write_file(
         self,

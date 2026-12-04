@@ -5,41 +5,20 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePosixPath
 
 import yaml
+from jiuwenbox.server.runtime.errors import PolicyValidationError
+from jiuwenbox.server.conch_policy import ConchRunAsError, resolve_conch_run_as
 
 from jiuwenbox.logging_config import configure_logging
-from jiuwenbox.models.policy import NetworkRulePolicy, SecurityPolicy
+from jiuwenbox.models.policy import FilesystemPolicy, NetworkRulePolicy, SecurityPolicy
 from jiuwenbox.server.workspace import SANDBOX_WORKSPACE, JIUWENBOX_HOME
 
 configure_logging()
 logger = logging.getLogger(__name__)
 
 
-def read_policy_text(path: str | Path) -> str:
-    """Read a policy YAML file as text with cross-platform encoding handling.
-
-    Prefers UTF-8 (the canonical encoding for jiuwenbox policy files).
-    On Windows the default locale encoding is often GBK, so a policy file
-    written elsewhere may ``UnicodeDecodeError`` under a plain ``open``.
-    Fall back to UTF-8-sig / GB18030 / the ANSI code page before giving up.
-    """
-    raw = Path(path).read_bytes()
-    for enc in ("utf-8", "utf-8-sig", "gb18030", "mbcs"):
-        try:
-            return raw.decode(enc)
-        except (UnicodeDecodeError, LookupError):
-            continue
-    return raw.decode("utf-8", errors="replace")
-
-
-class PolicyValidationError(Exception):
-    """Raised when a policy fails validation."""
-
-    def __init__(self, *args: object) -> None:
-        super().__init__(*args)
-        logger.error("%s: %s", self.__class__.__name__, str(self))
 
 
 class PolicyEngine:
@@ -65,38 +44,16 @@ class PolicyEngine:
         self.policies_dir.mkdir(parents=True, exist_ok=True)
 
     @staticmethod
-    def _pure_path(path: str) -> PurePosixPath | PureWindowsPath:
-        """Return ``path`` in the flavour that preserves its absolute form.
+    def _is_sandbox_internal_path(path: str, workspace_root: str) -> bool:
+        normalized = PurePosixPath(path)
+        workspace = PurePosixPath(workspace_root)
+        return normalized == workspace or normalized.is_relative_to(workspace)
 
-        POSIX ``/…`` stays POSIX even when this process is Windows. Drive
-        letters (``C:\\…`` / ``C:/…``) and UNC (``\\\\server\\share`` or
-        ``//server/share``) use the Windows flavour.
-        """
-        windows = PureWindowsPath(path)
-        if windows.drive:
-            return windows
-        normalized = path.replace("\\", "/")
-        if normalized.startswith("//") and not normalized.startswith("///"):
-            host = normalized.split("/", 3)[2]
-            if host:
-                return windows
-        return PurePosixPath(path)
-
-    @classmethod
-    def _is_under(cls, path: str, root: str) -> bool:
-        normalized = cls._pure_path(path)
-        base = cls._pure_path(root)
-        if type(normalized) is not type(base):
-            return False
-        return normalized == base or normalized.is_relative_to(base)
-
-    @classmethod
-    def _is_sandbox_internal_path(cls, path: str, workspace_root: str) -> bool:
-        return cls._is_under(path, workspace_root)
-
-    @classmethod
-    def _is_jiuwenbox_path(cls, path: str) -> bool:
-        return cls._is_under(path, str(JIUWENBOX_HOME))
+    @staticmethod
+    def _is_jiuwenbox_path(path: str) -> bool:
+        normalized = PurePosixPath(path)
+        jiuwenbox_root = PurePosixPath(str(JIUWENBOX_HOME))
+        return normalized == jiuwenbox_root or normalized.is_relative_to(jiuwenbox_root)
 
     @classmethod
     def _is_reserved_workspace_path(cls, path: str, workspace_root: str) -> bool:
@@ -141,14 +98,10 @@ class PolicyEngine:
 
     @staticmethod
     def _is_absolute_sandbox_path(path: str) -> bool:
-        """True for a POSIX absolute path or a Windows absolute path.
-
-        Linux sandbox paths are ``/…``. Windows host and sandbox paths are
-        ``C:\\…``, ``C:/…``, or UNC. The same check accepts both so a policy
-        built on either runtime can pass validation.
-        """
+        """Accept POSIX absolute paths and Windows drive or UNC paths."""
         if not path:
             return False
+        from pathlib import PureWindowsPath
         return PurePosixPath(path).is_absolute() or PureWindowsPath(path).is_absolute()
 
     @staticmethod
@@ -178,91 +131,7 @@ class PolicyEngine:
         if not policy.name:
             raise PolicyValidationError("Policy name is required")
 
-        workspace_root = str(SANDBOX_WORKSPACE)
-        directory_paths = [
-            self._directory_path(directory)
-            for directory in policy.filesystem_policy.directories
-        ]
-        file_paths = [
-            self._file_path(file)
-            for file in policy.filesystem_policy.files
-        ]
-        for path in [
-            *directory_paths,
-            *file_paths,
-            *policy.filesystem_policy.read_only,
-            *policy.filesystem_policy.read_write,
-        ]:
-            if not self._is_absolute_sandbox_path(path):
-                raise PolicyValidationError(
-                    "Filesystem policy paths must be absolute sandbox paths"
-                )
-            if self._is_reserved_workspace_path(path, workspace_root):
-                raise self._reserved_workspace_error(path)
-            if self._is_reserved_sandbox_path(path):
-                raise self._reserved_sandbox_error(path)
-
-        for path in file_paths:
-            if path in directory_paths:
-                raise PolicyValidationError(
-                    f"Filesystem file path '{path}' conflicts with a declared directory path"
-                )
-
-        for mount in policy.filesystem_policy.bind_mounts:
-            if (
-                not self._is_absolute_sandbox_path(mount.host_path)
-                or not self._is_absolute_sandbox_path(mount.sandbox_path)
-            ):
-                raise PolicyValidationError(
-                    "Filesystem bind mount paths must be absolute paths"
-                )
-            if (
-                self._is_reserved_workspace_path(mount.host_path, workspace_root)
-                or self._is_reserved_workspace_path(
-                    mount.sandbox_path,
-                    workspace_root,
-                )
-            ):
-                reserved_path = (
-                    mount.host_path
-                    if self._is_reserved_workspace_path(mount.host_path, workspace_root)
-                    else mount.sandbox_path
-                )
-                raise self._reserved_workspace_error(reserved_path)
-            if self._is_reserved_sandbox_path(mount.sandbox_path):
-                raise self._reserved_sandbox_error(mount.sandbox_path)
-            if mount.sandbox_path in file_paths:
-                raise PolicyValidationError(
-                    f"Filesystem file path '{mount.sandbox_path}' conflicts with a bind mount"
-                )
-
-        for device in policy.filesystem_policy.device:
-            if (
-                not self._is_absolute_sandbox_path(device.host_path)
-                or not self._is_absolute_sandbox_path(device.sandbox_path)
-            ):
-                raise PolicyValidationError(
-                    "Filesystem device mount paths must be absolute paths"
-                )
-            if (
-                self._is_reserved_workspace_path(device.host_path, workspace_root)
-                or self._is_reserved_workspace_path(
-                    device.sandbox_path,
-                    workspace_root,
-                )
-            ):
-                reserved_path = (
-                    device.host_path
-                    if self._is_reserved_workspace_path(device.host_path, workspace_root)
-                    else device.sandbox_path
-                )
-                raise self._reserved_workspace_error(reserved_path)
-            if self._is_reserved_sandbox_path(device.sandbox_path):
-                raise self._reserved_sandbox_error(device.sandbox_path)
-            if device.sandbox_path in file_paths:
-                raise PolicyValidationError(
-                    f"Filesystem file path '{device.sandbox_path}' conflicts with a device mount"
-                )
+        self.validate_filesystem_policy(policy.filesystem_policy)
 
         if policy.network.mode.value == "isolated":
             if self._denies_without_allow_rules(policy.network.egress):
@@ -279,6 +148,95 @@ class PolicyEngine:
 
         return warnings
 
+    @classmethod
+    def validate_filesystem_policy(cls, filesystem: FilesystemPolicy) -> None:
+        """Validate the shared filesystem contract without allocating runtime state."""
+        workspace_root = str(SANDBOX_WORKSPACE)
+        directory_paths = [
+            cls._directory_path(directory)
+            for directory in filesystem.directories
+        ]
+        file_paths = [
+            cls._file_path(file)
+            for file in filesystem.files
+        ]
+        for path in [
+            *directory_paths,
+            *file_paths,
+            *filesystem.read_only,
+            *filesystem.read_write,
+        ]:
+            if not cls._is_absolute_sandbox_path(path):
+                raise PolicyValidationError(
+                    "Filesystem policy paths must be absolute sandbox paths"
+                )
+            if cls._is_reserved_workspace_path(path, workspace_root):
+                raise cls._reserved_workspace_error(path)
+            if cls._is_reserved_sandbox_path(path):
+                raise cls._reserved_sandbox_error(path)
+
+        for path in file_paths:
+            if path in directory_paths:
+                raise PolicyValidationError(
+                    f"Filesystem file path '{path}' conflicts with a declared directory path"
+                )
+
+        for mount in filesystem.bind_mounts:
+            if (
+                not cls._is_absolute_sandbox_path(mount.host_path)
+                or not cls._is_absolute_sandbox_path(mount.sandbox_path)
+            ):
+                raise PolicyValidationError(
+                    "Filesystem bind mount paths must be absolute paths"
+                )
+            if (
+                cls._is_reserved_workspace_path(mount.host_path, workspace_root)
+                or cls._is_reserved_workspace_path(
+                    mount.sandbox_path,
+                    workspace_root,
+                )
+            ):
+                reserved_path = (
+                    mount.host_path
+                    if cls._is_reserved_workspace_path(mount.host_path, workspace_root)
+                    else mount.sandbox_path
+                )
+                raise cls._reserved_workspace_error(reserved_path)
+            if cls._is_reserved_sandbox_path(mount.sandbox_path):
+                raise cls._reserved_sandbox_error(mount.sandbox_path)
+            if mount.sandbox_path in file_paths:
+                raise PolicyValidationError(
+                    f"Filesystem file path '{mount.sandbox_path}' conflicts with a bind mount"
+                )
+
+        for device in filesystem.device:
+            if (
+                not cls._is_absolute_sandbox_path(device.host_path)
+                or not cls._is_absolute_sandbox_path(device.sandbox_path)
+            ):
+                raise PolicyValidationError(
+                    "Filesystem device mount paths must be absolute paths"
+                )
+            if (
+                cls._is_reserved_workspace_path(device.host_path, workspace_root)
+                or cls._is_reserved_workspace_path(
+                    device.sandbox_path,
+                    workspace_root,
+                )
+            ):
+                reserved_path = (
+                    device.host_path
+                    if cls._is_reserved_workspace_path(device.host_path, workspace_root)
+                    else device.sandbox_path
+                )
+                raise cls._reserved_workspace_error(reserved_path)
+            if cls._is_reserved_sandbox_path(device.sandbox_path):
+                raise cls._reserved_sandbox_error(device.sandbox_path)
+            if device.sandbox_path in file_paths:
+                raise PolicyValidationError(
+                    f"Filesystem file path '{device.sandbox_path}' conflicts with a device mount"
+                )
+
     @staticmethod
     def resolve_policy(policy: SecurityPolicy) -> dict:
         """Resolve a policy into a plain dict ready for YAML serialization."""
@@ -288,16 +246,31 @@ class PolicyEngine:
         self,
         base_policy: SecurityPolicy,
         extra_policy: SecurityPolicy | Mapping[str, object],
+        *,
+        mode: str = "append",
     ) -> SecurityPolicy:
-        """Append a policy fragment onto a base policy."""
+        """Merge a fragment; existing callers keep deduplicating append."""
+        if mode not in {"append", "override"}:
+            raise PolicyValidationError(f"Unsupported policy merge mode {mode!r}")
         if isinstance(extra_policy, SecurityPolicy):
             extra_data = extra_policy.model_dump(mode="json")
         else:
             extra_data = dict(extra_policy)
 
         base_data = base_policy.model_dump(mode="json")
-        merged = self._merge_value(base_data, extra_data)
+        merged = (self._merge_value_override(base_data, extra_data) if mode == "override"
+                  else self._merge_value(base_data, extra_data))
         return SecurityPolicy.model_validate(merged)
+
+    def _merge_value_override(self, base: object, extra: object) -> object:
+        if extra is None:
+            return base
+        if isinstance(base, dict) and isinstance(extra, Mapping):
+            merged = dict(base)
+            for key, value in extra.items():
+                merged[key] = self._merge_value_override(merged.get(key), value)
+            return merged
+        return list(extra) if isinstance(extra, list) else extra
 
     def _merge_value(self, base: object, extra: object) -> object:
         if extra is None:
@@ -332,6 +305,10 @@ class PolicyEngine:
             logger.warning("Policy '%s': %s", policy.name, warning)
 
         resolved = self.resolve_policy(policy)
+        # Same defensive mkdir as SandboxManager._save_state: policies_dir is
+        # created in ``__init__`` only, so a vanished parent must not turn
+        # create_sandbox into FileNotFoundError.
+        self.policies_dir.mkdir(parents=True, exist_ok=True)
         policy_path = self.policies_dir / f"{sandbox_id}_sandbox_policy.yaml"
 
         with open(policy_path, "w") as f:
@@ -343,7 +320,8 @@ class PolicyEngine:
     @staticmethod
     def load_policy_from_file(path: str | Path) -> SecurityPolicy:
         """Load a SecurityPolicy from a YAML file."""
-        data = yaml.safe_load(read_policy_text(path))
+        with open(path) as f:
+            data = yaml.safe_load(f)
         return SecurityPolicy.model_validate(data)
 
     def get_sandbox_policy_path(self, sandbox_id: str) -> Path | None:
@@ -355,3 +333,36 @@ class PolicyEngine:
         """Remove the resolved policy file for a sandbox."""
         path = self.policies_dir / f"{sandbox_id}_sandbox_policy.yaml"
         path.unlink(missing_ok=True)
+
+    def validate_conch_policy(self, policy: SecurityPolicy) -> list[str]:
+        """Validate Conch-specific policy fields used when sandbox_runtime=conch."""
+        warnings: list[str] = []
+        seen_guest_paths: set[str] = set()
+        for mount in policy.conch.filesystem_policy.bind_mounts:
+            if (
+                not self._is_absolute_sandbox_path(mount.host_path)
+                or not self._is_absolute_sandbox_path(mount.sandbox_path)
+            ):
+                raise PolicyValidationError(
+                    "conch.filesystem_policy.bind_mounts paths must be absolute"
+                )
+            host = Path(mount.host_path)
+            if not host.exists():
+                raise PolicyValidationError(
+                    f"conch bind mount host_path does not exist: {mount.host_path}"
+                )
+            if not host.is_dir():
+                raise PolicyValidationError(
+                    f"conch bind mount host_path must be a directory: {mount.host_path}"
+                )
+            if mount.sandbox_path in seen_guest_paths:
+                raise PolicyValidationError(
+                    f"conch bind mount sandbox_path is duplicated: {mount.sandbox_path}"
+                )
+            seen_guest_paths.add(mount.sandbox_path)
+        try:
+            resolve_conch_run_as(policy)
+        except ConchRunAsError as exc:
+            raise PolicyValidationError(str(exc)) from exc
+        # Network fields are validated by ConchNetworkPolicy pydantic validators.
+        return warnings

@@ -14,6 +14,7 @@ re-packaging, but the default is the fail-safe documented maximum.
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 
@@ -181,3 +182,41 @@ def resolve_limits(environ: dict[str, str] | None = None) -> Limits:
 
 
 DEFAULT_LIMITS = resolve_limits(environ={})
+
+
+def clamp_exec_timeout(
+    requested: float | None,
+    limits: Limits | None = None,
+) -> float:
+    """Clamp a client-supplied exec timeout into the supported range.
+
+    ``timeout_seconds`` arrives straight from the request body and was
+    previously forwarded to the sandbox daemon untouched. A negative or zero
+    value made ``subprocess.communicate`` raise ``TimeoutExpired``
+    immediately, so the command was reported as timed out without ever
+    running; an arbitrarily large value tripped Python's ``OverflowError:
+    timeout is too large`` and surfaced as ``daemon internal error``.
+    Absent means "use the default", not "run forever".
+
+    Returns the timeout in seconds, always within
+    ``(0, max_exec_timeout_seconds]``.
+    """
+    # ``DEFAULT_LIMITS`` is frozen at import time with ``environ={}``, so it
+    # always reports the built-in 3600s cap and silently ignores
+    # ``JIUWENBOX_EXEC_TIMEOUT_SECONDS``. Callers on the serving path pass no
+    # limits, so resolving from the live environment here is what makes the
+    # override actually effective; passing ``limits`` explicitly still wins.
+    resolved = limits or resolve_limits()
+    maximum = resolved.max_exec_timeout_seconds
+    if requested is None:
+        return min(DEFAULT_EXEC_TIMEOUT_SECONDS, maximum)
+    try:
+        value = float(requested)
+    except (TypeError, ValueError):
+        return min(DEFAULT_EXEC_TIMEOUT_SECONDS, maximum)
+    # NaN is unordered, so reject it explicitly before clamping.
+    if math.isnan(value):
+        return min(DEFAULT_EXEC_TIMEOUT_SECONDS, maximum)
+    if value <= 0:
+        return min(DEFAULT_EXEC_TIMEOUT_SECONDS, maximum)
+    return min(value, maximum)

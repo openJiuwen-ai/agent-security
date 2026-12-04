@@ -91,6 +91,15 @@ static int read_exact(HANDLE pipe, uint8_t* dest, size_t size, HANDLE cancel, DW
     return 1;
 }
 
+int pipe_transact_binary(void *pipe, const void *header, size_t header_size,
+                         const void *body, size_t body_size, void *reply, size_t reply_size,
+                         uint32_t timeout_ms) {
+    DWORD start = GetTickCount();
+    return write_all(pipe, header, header_size, NULL, start, timeout_ms)
+        && write_all(pipe, body, body_size, NULL, start, timeout_ms)
+        && read_exact(pipe, reply, reply_size, NULL, start, timeout_ms);
+}
+
 int pipe_write_message(void* pipe, const char* json, void* cancel, uint32_t timeout_ms) {
     uint8_t header[4];
     uint32_t length;

@@ -21,6 +21,11 @@ int pipe_transact(
     void* cancel,
     uint32_t timeout_ms);
 
+/* Overlapped exchange for the fixed binary Guard decision frames. */
+int pipe_transact_binary(void *pipe, const void *header, size_t header_size,
+                         const void *body, size_t body_size, void *reply, size_t reply_size,
+                         uint32_t timeout_ms);
+
 #ifdef __cplusplus
 }
 #endif

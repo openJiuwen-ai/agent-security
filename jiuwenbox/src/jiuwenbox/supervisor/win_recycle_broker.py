@@ -10,8 +10,11 @@ import socket
 import struct
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from contextlib import ExitStack
+from dataclasses import dataclass, field
 from functools import lru_cache
+from pathlib import Path
 
 from jiuwenbox.supervisor.win_softdelete import (
     ENV_ARCHIVE,
@@ -53,11 +56,10 @@ def _is_volume_recycle_bin(path: str) -> bool:
 
 
 def _under_archive(path: str) -> bool:
-    archive = _norm_key((os.environ.get(ENV_ARCHIVE) or "").strip())
-    if not archive:
+    configured = (os.environ.get(ENV_ARCHIVE) or "").strip()
+    if not configured:
         return False
-    key = _norm_key(path)
-    return key == archive or key.startswith(archive + os.sep)
+    return Path(_norm_key(path)).is_relative_to(Path(_norm_key(configured)))
 
 
 _REPARSE_POINT = 0x400
@@ -100,7 +102,7 @@ def _path_has_reparse(path: str) -> bool:
     while current not in seen:
         seen.add(current)
         attrs = _file_attrs(current)
-        if attrs is not None and attrs & _REPARSE_POINT:
+        if attrs is None or attrs & _REPARSE_POINT:
             return True
         parent = os.path.dirname(current)
         if parent == current:
@@ -109,17 +111,41 @@ def _path_has_reparse(path: str) -> bool:
     return False
 
 
-def _root_variants(path: str) -> list[str]:
-    if not path or "\x00" in path:
-        return []
-    raw = os.path.normpath(os.path.abspath(path))
-    if not os.path.isabs(raw) or not os.path.isdir(raw):
-        return []
-    found = [raw]
-    real = os.path.normpath(os.path.realpath(raw))
-    if _norm_key(real) != _norm_key(raw) and os.path.isdir(real):
-        found.append(real)
-    return found
+@dataclass(frozen=True)
+class _RecycleGrant:
+    roots: tuple[str, ...]
+    denied: frozenset[Path]
+    read_only: frozenset[Path]
+    receipts: dict[bytes, tuple[str, bytes]] = field(default_factory=dict)
+
+    def permits(self, path: str) -> bool:
+        target = Path(path)
+        if any(target.is_relative_to(rule) or rule.is_relative_to(target) for rule in self.denied):
+            return False
+        if any(rule.is_relative_to(target) for rule in self.read_only):
+            return False
+        if any(Path(root).is_relative_to(target) for root in self.roots):
+            return False
+        enclosing = [rule for rule in self.read_only if target.is_relative_to(rule)]
+        # Compare canonical allow-path spelling even on case-sensitive NTFS directories.
+        return any(
+            path.startswith(root.rstrip(os.sep) + os.sep)
+            and all(rule in Path(root).parents for rule in enclosing)
+            for root in self.roots
+        )
+
+
+def _policy_paths(paths: Iterable[str]) -> frozenset[Path]:
+    expanded = [os.path.abspath(os.path.expandvars(os.path.expanduser(path))) for path in paths if path]
+    return frozenset(Path(_norm_key(candidate)) for path in expanded
+                     for candidate in (path, os.path.realpath(path)))
+
+
+def _reserved_component(part: str) -> bool:
+    if hasattr(os.path, "isreserved"):
+        return os.path.isreserved(part)
+    return (part.endswith((" ", ".")) or Path(part).is_reserved()
+            or any(ord(char) < 32 or char in '<>:"|?*' for char in part))
 
 
 def path_allowed(path: str) -> str | None:
@@ -129,7 +155,13 @@ def path_allowed(path: str) -> str | None:
     因为本服务的当前目录不是那条命令的目录. 系统回收站、归档目录、不存在的
     路径、符号链接和目录连接点仍然拒绝.
     """
-    if not path or "\x00" in path or not os.path.isabs(path):
+    path = path.replace("/", "\\").removeprefix("\\\\?\\")
+    drive, tail = os.path.splitdrive(path)
+    if not drive.isascii() or len(drive) != 2 or drive[1] != ":":
+        return None
+    if not drive[0].isalpha():
+        return None
+    if not tail.startswith("\\") or any(_reserved_component(part) for part in tail.split("\\") if part):
         return None
     normalized = os.path.normpath(os.path.abspath(path))
     if _is_volume_recycle_bin(normalized) or _under_archive(normalized):
@@ -139,7 +171,33 @@ def path_allowed(path: str) -> str | None:
         return None
     if _path_has_reparse(normalized) or not os.path.exists(api_path):
         return None
-    return normalized
+    real = os.path.realpath(api_path, strict=True).removeprefix("\\\\?\\")
+    return real if _norm_key(real) == _norm_key(normalized) else None
+
+
+def _pin_parents(path: str, held: ExitStack) -> None:
+    """Prevent parent changes while the Shell resolves the checked path."""
+    import ntsecuritycon
+    import pywintypes
+    import win32con
+    import win32file
+
+    for parent in reversed(Path(path).parents):
+        if parent == parent.parent:
+            continue
+        try:
+            handle = win32file.CreateFile(
+                _filesystem_path(str(parent)), ntsecuritycon.FILE_READ_ATTRIBUTES, win32con.FILE_SHARE_READ,
+                None, win32con.OPEN_EXISTING,
+                win32con.FILE_FLAG_BACKUP_SEMANTICS | win32file.FILE_FLAG_OPEN_REPARSE_POINT, None,
+            )
+            held.callback(handle.Close)
+            attrs = win32file.GetFileInformationByHandle(handle)[0]
+            actual = win32file.GetFinalPathNameByHandle(handle, 0).removeprefix("\\\\?\\")
+        except pywintypes.error as exc:
+            raise OSError(f"could not verify recycle parent {parent}") from exc
+        if attrs & _REPARSE_POINT or actual != str(parent):
+            raise ValueError("recycle parent changed during authorization")
 
 
 def _recv_exact(conn: socket.socket, size: int) -> bytes:
@@ -198,30 +256,36 @@ def _parse_request(payload: bytes) -> tuple[int, bytes, str, str] | None:
 
 def recycle_with_shell(path: str) -> bool | None:
     """Execute recovery as the desktop user using the shared native library."""
-    result = _native_recycler()(path)
+    try:
+        recover = _native_recycler()
+    except (OSError, AttributeError, ImportError, RuntimeError):
+        logger.exception("scoped recovery requires the matching agent-security-dll build")
+        return False
+    result = recover(path)
     return None if result < 0 else bool(result)
 
 
 @lru_cache(maxsize=1)
 def _native_recycler():
     import ctypes
+
     from .win_softdelete import dll_path
 
     dll = ctypes.CDLL(str(dll_path()))
-    recover = dll.guard_recover_local
+    recover = dll.guard_recover_single_item
     recover.argtypes = [ctypes.c_wchar_p]
     recover.restype = ctypes.c_int
     return recover
 
 
 class RecycleBroker:
-    """本机回环上的回收请求. 一个沙箱一把令牌, 令牌有效就回收它报来的文件."""
+    """Authorize loopback recovery requests against each runner's writable scope."""
 
     def __init__(self, recycler: Recycler | None = None) -> None:
         self._recycler = recycler or recycle_with_shell
         self._lock = threading.Lock()
         self._shell_lock = threading.Lock()
-        self._receipts: dict[str, dict[bytes, tuple[str, bytes]]] = {}
+        self._grants: dict[str, _RecycleGrant] = {}
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self._stopped = threading.Event()
@@ -275,6 +339,7 @@ class RecycleBroker:
         with self._lock:
             sock = self._sock
             self._sock = None
+            self._grants.clear()
             thread = self._thread
             self._thread = None
         if sock is not None:
@@ -285,21 +350,36 @@ class RecycleBroker:
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=2.0)
 
-    def register(self, roots: list[str]) -> str:
-        """确认沙箱至少有一个真实目录, 然后发令牌.
+    def register(
+        self, roots: list[str], *, denied: Iterable[str] = (), read_only: Iterable[str] = (),
+    ) -> str:
+        from jiuwenbox.supervisor.win_acl import _is_acl_forbidden_path
 
-        令牌只用来认出是哪一个沙箱. 之后这个沙箱报来的删除不再按目录收口.
-        """
-        if not any(_root_variants(root or "") for root in roots):
+        allowed = set()
+        for root in roots:
+            expanded = os.path.expandvars(os.path.expanduser(root))
+            try:
+                path = path_allowed(expanded)
+            except OSError:
+                continue
+            if path and os.path.isdir(_filesystem_path(path)) and not _is_acl_forbidden_path(path):
+                allowed.add(path)
+        if not allowed:
             raise RuntimeError("回收站转发没有可写根目录, 无法登记沙箱")
         token = secrets.token_urlsafe(32)
+        grant = _RecycleGrant(
+            tuple(sorted(allowed)), _policy_paths([*denied, os.environ.get(ENV_ARCHIVE, "")]),
+            _policy_paths(read_only),
+        )
         with self._lock:
-            self._receipts[token] = {}
+            if self._stopped.is_set():
+                raise RuntimeError("回收站转发已停止")
+            self._grants[token] = grant
         return token
 
     def unregister(self, token: str) -> None:
         with self._lock:
-            self._receipts.pop(token, None)
+            self._grants.pop(token, None)
 
     def handle_payload(self, payload: bytes) -> bytes:
         """处理一帧请求. 只有回收被确认后才返回 ``ok``."""
@@ -308,30 +388,44 @@ class RecycleBroker:
             return _NO
         action, operation, token, path = parsed
         with self._lock:
-            receipts = self._receipts.get(token)
-            if receipts is None:
+            grant = self._grants.get(token)
+            if grant is None:
                 return _NO
+            receipts = grant.receipts
             existing = receipts.get(operation)
             if existing is not None:
                 return existing[1] if existing[0] == path else _NO
             if action == 2:
                 return b"??"
             receipts[operation] = (path, b"??")
-        result = b"??"
-        try:
-            with self._shell_lock:
-                real = path_allowed(path)
-                if real is None:
-                    result = _NO
-                else:
-                    outcome = self._recycler(real)
-                    if outcome is not None:
-                        result = _OK if outcome else _NO
-        except Exception:
-            logger.exception("recovery outcome could not be confirmed")
+        result = self._recycle(token, grant, path)
         with self._lock:
             receipts[operation] = (path, result)
         return result
+
+    def _recycle(self, token: str, grant: _RecycleGrant, path: str) -> bytes:
+        with self._shell_lock, ExitStack() as held:
+            try:
+                real = path_allowed(path)
+                if real is None or not grant.permits(real):
+                    return _NO
+                _pin_parents(real, held)
+                if path_allowed(real) != real:
+                    return _NO
+            except (OSError, ValueError, ImportError):
+                logger.debug("recycle path validation failed", exc_info=True)
+                return _NO
+            with self._lock:
+                if self._stopped.is_set() or self._grants.get(token) is not grant:
+                    return _NO
+            try:
+                outcome = self._recycler(real)
+            except Exception:
+                logger.exception("recovery outcome could not be confirmed")
+                return b"??"
+            if outcome is None:
+                return b"??"
+            return _OK if outcome else _NO
 
     def _serve(self) -> None:
         sock = self._sock
@@ -421,7 +515,9 @@ def _recover_broker() -> RecycleBroker | None:
         return broker
 
 
-def prepare_runner_recycle(env: dict[str, str], roots: list[str]) -> str | None:
+def prepare_runner_recycle(
+    env: dict[str, str], roots: list[str], *, denied: Iterable[str] = (), read_only: Iterable[str] = (),
+) -> str | None:
     """软删除开启时登记根目录, 并把端口和令牌写进 runner 环境.
 
     转发服务没起来, 或没有可登记的目录时, 不阻止沙箱启动.
@@ -446,8 +542,8 @@ def prepare_runner_recycle(env: dict[str, str], roots: list[str]) -> str | None:
         env.pop(ENV_RECYCLE_TOKEN, None)
         return None
     try:
-        token = broker.register(roots)
-    except RuntimeError:
+        token = broker.register(roots, denied=(*denied, env.get(ENV_ARCHIVE, "")), read_only=read_only)
+    except (OSError, ValueError, RuntimeError):
         logger.exception("软删除回收站转发登记失败, 沙箱仍会启动, 受保护删除将返回失败")
         env[ENV_RECYCLE_PORT] = "0"
         env.pop(ENV_RECYCLE_TOKEN, None)

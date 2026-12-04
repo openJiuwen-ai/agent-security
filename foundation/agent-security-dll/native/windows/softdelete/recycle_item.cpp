@@ -40,7 +40,7 @@ public:
     HRESULT STDMETHODCALLTYPE ResumeTimer() override { return S_OK; }
 };
 
-extern "C" RecoveryStatus recycle_item(const wchar_t *path) {
+extern "C" RecoveryStatus recycle_item(const wchar_t *path, int single_item) {
     HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(init) && init != RPC_E_CHANGED_MODE) return RECOVERY_UNTOUCHED;
     RecoveryStatus status = RECOVERY_UNTOUCHED;
@@ -48,9 +48,11 @@ extern "C" RecoveryStatus recycle_item(const wchar_t *path) {
         ComPtr<IShellItem> item;
         ComPtr<IFileOperation> operation;
         auto receipt = Make<RecycleReceipt>();
+        DWORD flags = FOFX_RECYCLEONDELETE | FOF_NO_UI | FOFX_EARLYFAILURE;
+        if (single_item) flags |= FOF_NORECURSION | FOF_NO_CONNECTED_ELEMENTS;
         if (receipt && SUCCEEDED(SHCreateItemFromParsingName(path, nullptr, IID_PPV_ARGS(&item)))
             && SUCCEEDED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&operation)))
-            && SUCCEEDED(operation->SetOperationFlags(FOFX_RECYCLEONDELETE | FOF_NO_UI | FOFX_EARLYFAILURE))
+            && SUCCEEDED(operation->SetOperationFlags(flags))
             && SUCCEEDED(operation->DeleteItem(item.Get(), receipt.Get()))) {
             operation->PerformOperations();
             status = receipt->status;

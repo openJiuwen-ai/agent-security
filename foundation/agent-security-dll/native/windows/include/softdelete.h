@@ -22,6 +22,7 @@ void softdelete_set_policy(GuardAuthorizeDelete authorize, GuardReportDelete rep
 void softdelete_set_mode(BOOL recover);
 void softdelete_release(void);
 int configure_recovery_config(LPCWSTR archive, LPCWSTR port, LPCWSTR token, LPCWSTR results);
+void configure_sandbox_dns(LPCWSTR pipe, BOOL recovery);
 int prepare_result_stream(void);
 typedef struct GuardDeleteScope GuardDeleteScope;
 GuardDeleteScope *guard_begin_replace(LPCWSTR source, LPCWSTR target, LPCWSTR backup, DWORD stage);

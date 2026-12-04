@@ -415,9 +415,8 @@ static BOOL WINAPI hook_httpclose(HINTERNET h) {
     HttpEntry item;if(http_lookup(h,&item)&&item.cancelled){http_forget(h);return TRUE;}
     return original_httpclose(h);
 }
-static int install_network_hooks(void) {
+static int install_dns_hooks(void) {
     if(!dns_dependency)return 1;
-    http_application_tls=TlsAlloc();if(http_application_tls==TLS_OUT_OF_INDEXES)return 1;
     int status=0;
 #define NETWORK_HOOK(api,hook,original) if(!status) status=guard_attach(api,hook,(void**)&original)
     NETWORK_HOOK(getaddrinfo,hook_addrinfo,original_addrinfo);
@@ -435,6 +434,11 @@ static int install_network_hooks(void) {
     NETWORK_HOOK(GetProcAddress(GetModuleHandleW(L"dnsapi.dll"),"DnsQuery_W"),hook_dnsw,original_dnsw);
     NETWORK_HOOK(GetProcAddress(GetModuleHandleW(L"dnsapi.dll"),"DnsQuery_UTF8"),hook_dnsutf8,original_dnsutf8);
     NETWORK_HOOK(GetProcAddress(GetModuleHandleW(L"dnsapi.dll"),"DnsQueryEx"),hook_dnsex,original_dnsex);
+    return status;
+}
+static int install_network_hooks(void) {
+    http_application_tls=TlsAlloc();if(http_application_tls==TLS_OUT_OF_INDEXES)return 1;
+    int status=install_dns_hooks();
     NETWORK_HOOK(connect,hook_connect,original_connect);
     NETWORK_HOOK(WSAConnect,hook_wsaconnect,original_wsaconnect);
     NETWORK_HOOK(WSAIoctl,hook_ioctl,original_ioctl);

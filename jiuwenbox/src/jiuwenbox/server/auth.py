@@ -1,10 +1,11 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Opt-in Bearer token authentication for the jiuwenbox HTTP API."""
+"""Bearer token authentication for the jiuwenbox HTTP API."""
 
 from __future__ import annotations
 
 import hmac
 import os
+import sys
 
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
@@ -14,12 +15,22 @@ _ENV_API_TOKEN_NAME = "JIUWENBOX_API_TOKEN"
 
 
 def get_configured_token() -> str | None:
-    """Return the configured API token, or ``None`` when auth is disabled."""
-    raw = os.environ.get(_ENV_API_TOKEN_NAME)
-    if raw is None:
-        return None
-    token = raw.strip()
-    return token or None
+    """Read the service credential from the deployment environment."""
+    return (os.environ.get(_ENV_API_TOKEN_NAME) or "").strip() or None
+
+
+def require_service_token(token: str | None) -> None:
+    if sys.platform == "win32" and not token:
+        raise ValueError(f"Windows JiuwenBox HTTP requires {_ENV_API_TOKEN_NAME} or --api-token")
+
+
+def consume_service_token() -> str | None:
+    """Keep the Windows service credential out of descendant environments."""
+    token = get_configured_token()
+    require_service_token(token)
+    if sys.platform == "win32":
+        os.environ.pop(_ENV_API_TOKEN_NAME, None)
+    return token
 
 
 def extract_bearer_token(authorization: str | None) -> str | None:
@@ -42,11 +53,13 @@ def token_is_valid(provided: str | None, expected: str) -> bool:
 
 
 class BearerTokenAuthMiddleware(BaseHTTPMiddleware):
-    """Require ``Authorization: Bearer <token>`` when the API token env is set."""
+    """Require a Bearer token on Windows and on configured POSIX services."""
 
     async def dispatch(self, request: Request, call_next) -> Response:
-        expected = get_configured_token()
+        expected = getattr(request.app.state, "api_token", None) or get_configured_token()
         if expected is None:
+            if sys.platform == "win32":
+                return JSONResponse(status_code=503, content={"error": "authentication_not_configured"})
             return await call_next(request)
 
         provided = extract_bearer_token(request.headers.get("Authorization"))

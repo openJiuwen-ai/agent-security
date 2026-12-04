@@ -789,6 +789,20 @@ static struct {
     wchar_t results[PATH_CAP];
 } recovery_config;
 
+static GuardSandboxDnsBootstrap sandbox_dns;
+
+void configure_sandbox_dns(LPCWSTR pipe, BOOL recovery) {
+    ZeroMemory(&sandbox_dns,sizeof(sandbox_dns));
+    if (pipe && !wcscpy_s(sandbox_dns.pipe,ARRAYSIZE(sandbox_dns.pipe),pipe)) {
+        sandbox_dns.magic=GUARD_SANDBOX_DNS_BOOTSTRAP;
+        sandbox_dns.recovery=recovery;
+    }
+}
+
+static BOOL dns_only(void) {
+    return sandbox_dns.magic && !sandbox_dns.recovery;
+}
+
 int bind_recovery_config(void) {
     if (recovery_config.bound) return 1;
     if (read_env_w(ENV_ENABLED, recovery_config.enabled, 2) >= 2
@@ -1425,7 +1439,7 @@ BOOL guard_finish_replace(GuardDeleteScope *scope, LPCWSTR backup, LONG status, 
     return status>=0;
 }
 
-static int recover_path(const wchar_t *dos_path, int delegate, const GUID *operation) {
+static int recover_path(const wchar_t *dos_path, int delegate, const GUID *operation, BOOL single_item) {
     DWORD attr;
     if (dos_path == NULL || dos_path[0] == L'\0') {
         return 0;
@@ -1488,7 +1502,7 @@ static int recover_path(const wchar_t *dos_path, int delegate, const GUID *opera
             return 0;
         }
         if ((attr & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
-            RecoveryStatus status = recycle_item(dos_path);
+            RecoveryStatus status = recycle_item(dos_path, single_item);
             if (status == RECOVERY_UNKNOWN) {
                 t_bypass = 0;
                 return -1;
@@ -1523,7 +1537,7 @@ static int recover_operation(const wchar_t *path, const GUID *id, BOOL recheck, 
         (current_scope->identified && same_file(path,&current_scope->identity));
     if (!original_target) error=ERROR_FILE_INVALID;
     if (identified && original_target && (!authorize_delete || same_file(path,&before))) {
-        if (recovery_mode) result=recover_path(path,1,id);
+        if (recovery_mode) result=recover_path(path,1,id,FALSE);
         else {
             DWORD attributes=path_attributes(path);
             t_bypass=1;
@@ -1552,7 +1566,13 @@ int guard_recover_path(const wchar_t *path) {
 
 SOFT_EXPORT int guard_recover_local(const wchar_t *path) {
     if (authorize_delete) return 0;
-    return recover_path(path, 0, NULL);
+    return recover_path(path, 0, NULL, FALSE);
+}
+
+/* The broker uses this export to require a build with single-item Shell flags. */
+SOFT_EXPORT int guard_recover_single_item(const wchar_t *path) {
+    if (authorize_delete) return 0;
+    return recover_path(path, 0, NULL, TRUE);
 }
 
 static int ensure_dir(const wchar_t *dir) {
@@ -2030,7 +2050,7 @@ static NTSTATUS recycle_delete_proxy(const DeleteProxy *proxy, LPCWSTR path, con
         return (NTSTATUS)0xC0000101L; /* STATUS_DIRECTORY_NOT_EMPTY */
 
     /* Bound broker configuration makes recover_path broker-only for this operation. */
-    int disposition = recover_path(path, 1, operation);
+    int disposition = recover_path(path, 1, operation, FALSE);
     if (disposition != 3) return STATUS_ACCESS_DENIED;
     EnterCriticalSection(&g_lock);
     DeleteProxy *slot = find_delete_proxy(proxy->handle);
@@ -2681,14 +2701,19 @@ int recovery_child_environment(LPVOID env, DWORD flags, wchar_t **merged) {
 }
 
 /* Use the same fixed-package architecture selection as Shield. */
-static BOOL prepare_recovery_child(HANDLE process) {
+static BOOL prepare_child_import(HANDLE process,const GuardSandboxDnsBootstrap *dns) {
     int previous = t_worker_creating;
     t_worker_creating = 1;
-    BOOL ok = prepare_packaged_guard(process);
+    BOOL ok = (!dns || DetourCopyPayloadToProcess(process,&guard_sandbox_dns_guid,(PVOID)dns,sizeof(*dns)))
+        && prepare_packaged_guard(process);
     DWORD error = GetLastError();
     t_worker_creating = previous;
     SetLastError(error);
     return ok;
+}
+
+static BOOL prepare_recovery_child(HANDLE process) {
+    return prepare_child_import(process,sandbox_dns.magic ? &sandbox_dns : NULL);
 }
 
 /* Any DLL mapped into Git Bash breaks its fork, so this process must not
@@ -2960,8 +2985,9 @@ static void on_debug_create(DebugTree *tree, DEBUG_EVENT *ev) {
     tree->live += 1;
     if (skip<0) { TerminateProcess(info->hProcess,125); close_create_handles(info); return; }
     if (!skip) {
-        GuardRecoveryBootstrap *bootstrap=HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,sizeof(*bootstrap));
-        BOOL prepared=FALSE;
+        GuardRecoveryBootstrap *bootstrap=dns_only() ? NULL :
+            HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,sizeof(*bootstrap));
+        BOOL prepared=dns_only() && prepare_recovery_child(info->hProcess);
         if (bootstrap) {
             bootstrap->magic=GUARD_RECOVERY_BOOTSTRAP;
             wcscpy_s(bootstrap->archive,32768,recovery_config.archive);
@@ -3185,12 +3211,15 @@ static BOOL WINAPI hook_CreateProcessInternalW(
     int added_suspend = 0;
     BOOL ok;
     wchar_t *owned_env = NULL;
-    if (!recovery_child_environment(env, flags, &owned_env)) {
-        SetLastError(ERROR_BAD_ENVIRONMENT);
-        return FALSE;
+    LPVOID use_env = env;
+    if (!dns_only()) {
+        if (!recovery_child_environment(env, flags, &owned_env)) {
+            SetLastError(ERROR_BAD_ENVIRONMENT);
+            return FALSE;
+        }
+        use_env = owned_env;
+        used |= CREATE_UNICODE_ENVIRONMENT;
     }
-    LPVOID use_env = owned_env;
-    used |= CREATE_UNICODE_ENVIRONMENT;
     if (t_worker_creating || parent_is_posix_runtime()) {
         ok = g_create_process(token, app, cmd, process_attr, thread_attr, inherit, used, use_env,
                               cwd, startup, pi, new_token);
@@ -3423,6 +3452,7 @@ void softdelete_release(void) {
     posix_attached=FALSE;
     recovery_mode=TRUE;
     ZeroMemory(&recovery_config,sizeof(recovery_config));
+    configure_sandbox_dns(NULL,FALSE);
 }
 
 static const GuardHookBinding file_bindings[GuardFileHookCount] = {
@@ -3440,8 +3470,8 @@ static BOOL remove_hooks(void) {
     LONG status=DetourTransactionBegin();
     if (status) { SetLastError(status); return FALSE; }
     status=DetourUpdateThread(GetCurrentThread());
-    if (!status) status=softdelete_posix_hooks(FALSE);
-    if (!status) status=configure_file_hooks(file_bindings,FALSE);
+    if (!status && !dns_only()) status=softdelete_posix_hooks(FALSE);
+    if (!status && !dns_only()) status=configure_file_hooks(file_bindings,FALSE);
     if (!status) status=DetourDetach((PVOID *)&g_create_process,(PVOID)hook_CreateProcessInternalW);
     if (!status) status=DetourTransactionCommit();
     else DetourTransactionAbort();
@@ -3469,8 +3499,9 @@ static int install_detours(void) {
         t_bypass = 0;
         return 0;
     }
-    if (configure_file_hooks(file_bindings, TRUE) != NO_ERROR ||
-        softdelete_posix_hooks(TRUE) != NO_ERROR || DetourAttach((PVOID *)&g_create_process, (PVOID)hook_CreateProcessInternalW) != NO_ERROR) {
+    if ((!dns_only() && (configure_file_hooks(file_bindings, TRUE) != NO_ERROR ||
+         softdelete_posix_hooks(TRUE) != NO_ERROR)) ||
+        DetourAttach((PVOID *)&g_create_process, (PVOID)hook_CreateProcessInternalW) != NO_ERROR) {
         DetourTransactionAbort();
         t_bypass = 0;
         return 0;
@@ -3499,7 +3530,21 @@ SOFT_EXPORT int guard_prepare_process(HANDLE process) {
                             (LPCWSTR)(void*)guard_prepare_process, &module)
         || !GetModuleFileNameW(module, g_self_path, PATH_CAP)) return 0;
     g_module = module;
-    return prepare_recovery_child(process);
+    return prepare_child_import(process,NULL);
+}
+
+SOFT_EXPORT int guard_prepare_sandbox_dns(HANDLE process,LPCWSTR pipe,BOOL recovery) {
+    GuardSandboxDnsBootstrap bootstrap={0};
+    static const WCHAR prefix[]=L"\\\\.\\pipe\\jiuwenbox-dns-";
+    if (!pipe || wcsncmp(pipe,prefix,ARRAYSIZE(prefix)-1) ||
+        wcscpy_s(bootstrap.pipe,ARRAYSIZE(bootstrap.pipe),pipe)) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    bootstrap.magic=GUARD_SANDBOX_DNS_BOOTSTRAP;
+    bootstrap.recovery=recovery!=FALSE;
+    return DetourCopyPayloadToProcess(process,&guard_sandbox_dns_guid,&bootstrap,sizeof(bootstrap))
+        && guard_prepare_process(process);
 }
 
 BOOL WINAPI softdelete_main(HINSTANCE instance, DWORD reason, LPVOID reserved) {
@@ -3512,8 +3557,10 @@ BOOL WINAPI softdelete_main(HINSTANCE instance, DWORD reason, LPVOID reserved) {
                 g_self_path[0] = L'\0';
             }
         }
-        if (!bind_recovery_config()) return FALSE;
-        wcscpy_s(recovery_config.enabled,2,L"1");
+        if (!dns_only()) {
+            if (!bind_recovery_config()) return FALSE;
+            wcscpy_s(recovery_config.enabled,2,L"1");
+        }
         InitializeCriticalSection(&g_lock);
         g_lock_ready = 1;
         {

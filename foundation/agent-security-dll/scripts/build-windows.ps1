@@ -64,7 +64,7 @@ foreach ($arch in 'x64','x86') {
             }
         }
         $caps = @('file','process','network','soft_delete','operation_results')
-        $caps += 'standalone_recovery'
+        $caps += 'standalone_recovery', 'standalone_dns_guard'
         $manifest = [ordered]@{protocol=6;architecture=$arch;platform='windows';host_architecture='x64';
             target_architectures=@('x64','x86');capabilities=$caps;hook_backend='detours';detours_commit=$commit;
             sha256=(Get-FileHash -Algorithm SHA256 -LiteralPath "$bundle/agent_security_guard.dll").Hash.ToLowerInvariant()}

@@ -27,9 +27,11 @@ import logging
 import os
 import secrets
 import sys
+import tempfile
 import threading
 import time
 import argparse
+from contextlib import contextmanager
 from pathlib import Path
 from ctypes import wintypes
 
@@ -1267,8 +1269,6 @@ def _resolve_uac_python() -> str | None:
 
 def _write_uac_python_launcher(payload_exe: str, payload_args: list[str]) -> str:
     """临时脚本: 提权后的 python.exe 再拉起冻包 exe 跑 win_setup."""
-    import tempfile
-
     argv = [payload_exe, *payload_args]
     setup_env = {}
     for key, value in os.environ.items():
@@ -1894,6 +1894,8 @@ def collect_preinstall_paths(policy) -> list[str]:
     目录). 故本集合只含这两类"需提权预装"的路径, 不含 workspace/venv (那些
     owner=当前用户, 会话时 apply_sandbox_acl 普通权限即可授权).
     """
+    from jiuwenbox.server.runner_python import runner_read_roots
+
     fs = policy.windows.filesystem
     paths: list[str] = list(fs.read_acl_preinstall or [])
     tp = fs.tool_paths
@@ -1915,7 +1917,7 @@ def collect_preinstall_paths(policy) -> list[str]:
         parent = os.path.dirname(bash_p)
         if parent and parent not in paths:
             paths.append(parent)
-    return paths
+    return list(dict.fromkeys([*paths, *runner_read_roots()]))
 
 
 def _record_acl_policy_paths(paths: set[str]) -> None:
@@ -2412,6 +2414,83 @@ def _applied_acl_paths_file() -> Path:
     return home / "applied_acl_paths.json"
 
 
+@contextmanager
+def _acl_history_lock():
+    import msvcrt
+
+    path = _applied_acl_paths_file().with_suffix(".lock")
+    with path.open("a+b") as lock:
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
+        try:
+            yield
+        finally:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def _active_acl_roots(ignore=()):
+    import pywintypes
+    import win32con
+    import win32file
+
+    ignored = {os.path.normcase(str(path)) for path in ignore}
+    for path in _applied_acl_paths_file().parent.glob("active_acl_*.json"):
+        if os.path.normcase(str(path)) in ignored:
+            continue
+        try:
+            handle = win32file.CreateFile(
+                str(path), win32con.GENERIC_READ,
+                win32con.FILE_SHARE_READ | win32con.FILE_SHARE_WRITE | win32con.FILE_SHARE_DELETE,
+                None, win32con.OPEN_EXISTING, win32file.FILE_FLAG_OPEN_REPARSE_POINT, None,
+            )
+        except pywintypes.error as exc:
+            if exc.winerror in {2, 303}:  # Already closed / delete pending.
+                continue
+            raise
+        try:
+            size = win32file.GetFileSize(handle)
+            data = json.loads(win32file.ReadFile(handle, size)[1])
+            if not isinstance(data, list) or any(not isinstance(root, str) for root in data):
+                raise ValueError(f"Invalid Windows ACL owner record: {path}")
+            yield from data
+        finally:
+            handle.Close()
+
+
+def _acl_paths_overlap(path: str, other: str) -> bool:
+    left, right = (Path(os.path.normcase(os.path.realpath(value))) for value in (path, other))
+    return left.is_relative_to(right) or right.is_relative_to(left)
+
+
+def hold_active_acl_roots(roots, local_leases=()):
+    """Register live roots before changing their DACLs. Windows deletes on close."""
+    from jiuwenbox.supervisor.win_acl_ownership import WindowsAclOwnershipConflict
+
+    with _acl_history_lock():
+        for active in _active_acl_roots(local_leases):
+            if any(_acl_paths_overlap(path, active) for path in roots):
+                raise WindowsAclOwnershipConflict(f"Windows ACL root is active in another JiuwenBox service: {active}")
+        handle = tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=_applied_acl_paths_file().parent, prefix="active_acl_", suffix=".json",
+        )
+        try:
+            json.dump(list(roots), handle)
+            handle.flush()
+            return handle
+        except BaseException:
+            handle.close()
+            raise
+
+
 def _load_applied_acl_paths() -> list[str]:
     """读历史施加路径清单 (文件优先, 兼容旧注册表数据)."""
     f = _applied_acl_paths_file()
@@ -2435,13 +2514,26 @@ def _load_applied_acl_paths() -> list[str]:
 def _save_applied_acl_paths(paths: list[str]) -> None:
     """写历史施加路径清单到文件 (用户目录, 普通用户可写)."""
     f = _applied_acl_paths_file()
+    temporary = None
     try:
-        f.write_text(json.dumps(paths, ensure_ascii=False), encoding="utf-8")
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=f.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(paths, stream, ensure_ascii=False)
+        os.replace(temporary, f)
     except OSError as exc:
         logger.warning("写施加路径历史文件失败 path=%s: %s", f, exc)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def record_applied_acl_paths(paths: list[str], workspace: str) -> None:
+    _require_windows()
+    with _acl_history_lock():
+        _record_applied_acl_paths(paths, workspace)
+
+
+def _record_applied_acl_paths(paths: list[str], workspace: str) -> None:
     """把 apply 施加过的非 workspace 路径追加进注册表历史清单 (去重)."""
     _require_windows()
     # 只记非 workspace 路径 (按 posix 归一比较).
@@ -2479,6 +2571,11 @@ def revoke_stale_acl(
 ) -> list[str]:
     """启动时差集清理: 历史施加路径 − 当前 policy 路径 − 数据根 → 对差集 revoke."""
     _require_windows()
+    with _acl_history_lock():
+        return _revoke_stale_acl(current_policy_paths, workspace, sandbox_user_sid)
+
+
+def _revoke_stale_acl(current_policy_paths, workspace, sandbox_user_sid):
     from jiuwenbox.supervisor import win_acl
 
     historical = _load_applied_acl_paths()
@@ -2500,9 +2597,14 @@ def revoke_stale_acl(
     stale = [p for p in historical if p.replace("\\", "/").rstrip("/").lower() not in current]
     if not stale:
         return []
+    active = tuple(_active_acl_roots())
+    protected = (*active, *current_policy_paths)
+    stale = [path for path in stale if not any(_acl_paths_overlap(path, live) for live in protected if live)]
+    if not stale:
+        return []
 
     try:
-        win_acl.revoke_sandbox_acl(stale, sandbox_user_sid=sandbox_user_sid)
+        win_acl.revoke_sandbox_acl(stale, sandbox_user_sid=sandbox_user_sid, strict=True)
     except Exception as exc:  # noqa: BLE001
         logger.warning("revoke_stale_acl 清理失败 (差集=%s): %s", stale, exc)
         return []
@@ -2765,17 +2867,20 @@ def _main(argv: list[str]) -> int:
 
     if args.cmd == "ensure":
         from jiuwenbox.server.policy_reader import PolicyReader
-        reader = PolicyReader(policy_path=Path(args.policy_path)) if args.policy_path else PolicyReader()
-        policy = reader.load_policy()
-        fs = policy.windows.filesystem
-        acl_paths = [*fs.allow_read, *fs.deny_read, *fs.allow_write, *fs.deny_write]
-        ensure_windows_setup(
-            preinstall_paths=collect_preinstall_paths(policy),
-            proxy_port_start=policy.windows.proxy.port_range_start,
-            proxy_port_end=policy.windows.proxy.port_range_end,
-            policy_path=str(reader.policy_path),
-            acl_paths=[os.path.expandvars(p) for p in acl_paths],
-        )
+        from jiuwenbox.server.runner_python import runner_environment, standalone_runner_settings
+
+        with runner_environment(standalone_runner_settings()):
+            reader = PolicyReader(policy_path=Path(args.policy_path)) if args.policy_path else PolicyReader()
+            policy = reader.load_policy()
+            fs = policy.windows.filesystem
+            acl_paths = [*fs.allow_read, *fs.deny_read, *fs.allow_write, *fs.deny_write]
+            ensure_windows_setup(
+                preinstall_paths=collect_preinstall_paths(policy),
+                proxy_port_start=policy.windows.proxy.port_range_start,
+                proxy_port_end=policy.windows.proxy.port_range_end,
+                policy_path=str(reader.policy_path),
+                acl_paths=[os.path.expandvars(p) for p in acl_paths],
+            )
         return 0
     if args.cmd == const.INSTALL_SUBCOMMAND.lstrip("-"):
         import base64

@@ -1,18 +1,19 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Unit tests for the Windows sandbox backend (phase 4, no host setup).
+"""Windows runtime tests, including a standalone runner on a loopback port.
 
-These tests exercise only the pure-logic, cross-platform surface of the
-Windows backend: platform guarding, capability advertisement (soft delete
-is available), egress filtering semantics, loopback-port
-allocation, and the background-job downgrade path. No ``jbx-sandbox``
-account, WFP filter, Job Object, or NTFS DACL mutation is required.
+The runner test uses the test process account and a temporary workspace.
 """
 
 from __future__ import annotations
 
+import asyncio
+import ctypes
+import hashlib
 import json
+import os
 import socket
 import sys
+from unittest.mock import Mock
 
 import pytest
 
@@ -27,8 +28,10 @@ from jiuwenbox.server.runtime.windows.runtime import (
     _alloc_loopback_port,
     _summarize_command,
 )
-from jiuwenbox.supervisor.win_proxy import EgressFilter
 from jiuwenbox.supervisor import win_exec
+from jiuwenbox.supervisor.sandbox_daemon import file_snapshot_operation
+from jiuwenbox.supervisor.win_dns_guard import DnsGuardPolicy
+from jiuwenbox.supervisor.win_proxy import EgressFilter
 
 
 class TestPlatformGuard:
@@ -129,6 +132,148 @@ class TestFileOpHelpers:
         assert result.error == "io_error"
 
 
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows runner and NTFS")
+async def test_file_snapshot_roundtrips_through_windows_runner(tmp_path):
+    runtime = WindowsRuntime()
+    path = str(tmp_path.resolve() / "snapshot.json")
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    token = b"snapshot-test-token"
+    runtime.bind_exec_state({"sb-1": {"control_port": port, "control_token": token.decode("ascii")}})
+    runner = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "jiuwenbox.supervisor.win_exec", win_exec.RUNNER_SUBCOMMAND,
+        "--sandbox-id", "sb-1", "--workspace", str(tmp_path), "--control-port", str(port),
+        stdin=asyncio.subprocess.PIPE,
+        env={**os.environ, "USERPROFILE": str(tmp_path), "JIUWENBOX_SOFT_DELETE": "0"},
+    )
+
+    try:
+        runner.stdin.write(len(token).to_bytes(4, "big") + token)
+        await runner.stdin.drain()
+        runner.stdin.close()
+        async with asyncio.timeout(8):
+            while not await asyncio.to_thread(win_exec.probe_runner_listen, port):
+                assert runner.returncode is None, "Windows runner exited before opening its control port"
+                await asyncio.sleep(0.05)
+
+        async def exchange(operation, options, content=b""):
+            payload = {"operation": operation, "path": path, "options": options}
+            return await runtime.file_snapshot("sb-1", payload, content)
+
+        missing, raw = await exchange("read", {"missing_ok": True})
+        assert missing["ok"] and not missing["exists"] and raw == b""
+        expected = {"expected_exists": False, "expected_content_sha256": missing["content_sha256"]}
+        contents = (b'{"status":"pending"}', b'{"status":"in_progress"}')
+        results = await asyncio.gather(*(exchange("compare_replace", expected, data) for data in contents))
+        assert sum(response["ok"] for response, _ in results) == 1
+        for response, _ in results:
+            if not response["ok"]:
+                assert response["error"] == "conflict"
+        winner = next(data for data, (response, _) in zip(contents, results) if response["ok"])
+
+        snapshot, raw = await exchange("read", {})
+        assert snapshot["ok"] and snapshot["exists"] and raw == winner
+        assert snapshot["content_sha256"] == hashlib.sha256(winner).hexdigest()
+        expected = {"expected_exists": True, "expected_content_sha256": snapshot["content_sha256"]}
+        updated, _ = await exchange("compare_replace", expected, b"")
+        assert updated["ok"] and updated["atomic_replace"]
+        empty, raw = await exchange("read", {})
+        assert empty["ok"] and empty["exists"] and raw == b""
+    finally:
+        if runner.returncode is None:
+            runner.kill()
+            await runner.wait()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows runtime")
+@pytest.mark.parametrize("payload", [{}, {"operation": "unknown"}])
+async def test_file_snapshot_rejects_invalid_operation_before_ipc(payload):
+    runtime = WindowsRuntime()
+    runtime.bind_exec_state({"sb-1": {}})
+
+    result, raw = await runtime.file_snapshot("sb-1", payload)
+
+    assert not result["ok"] and result["error"] == "bad_request"
+    assert raw == b""
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows security descriptors")
+def test_existing_snapshot_does_not_reapply_matching_windows_security(tmp_path, monkeypatch):
+    target = tmp_path.resolve() / "snapshot.json"
+    target.write_bytes(b"initial")
+    load_library = ctypes.WinDLL
+    advapi = load_library("advapi32", use_last_error=True)
+    set_named = Mock(return_value=5)
+
+    def deny_set_security(*args):
+        ctypes.set_last_error(5)
+        return 0
+
+    set_legacy = Mock(side_effect=deny_set_security)
+    monkeypatch.setattr(advapi, "SetNamedSecurityInfoW", set_named)
+    monkeypatch.setattr(advapi, "SetFileSecurityW", set_legacy)
+
+    def load_with_denied_security_write(name, *args, **kwargs):
+        if name == "advapi32":
+            return advapi
+        return load_library(name, *args, **kwargs)
+
+    monkeypatch.setattr(ctypes, "WinDLL", load_with_denied_security_write)
+    result, _ = file_snapshot_operation({
+        "operation": "compare_replace",
+        "path": str(target),
+        "options": {
+            "expected_exists": True,
+            "expected_content_sha256": hashlib.sha256(b"initial").hexdigest(),
+        },
+    }, b"updated")
+
+    assert result["ok"] and result["atomic_replace"]
+    assert target.read_bytes() == b"updated"
+    set_named.assert_not_called()
+    set_legacy.assert_not_called()
+
+
+@pytest.mark.parametrize("use_policy", [True, False])
+def test_core_bash_alias_prefers_policy_then_path(tmp_path, monkeypatch, use_policy):
+    policy_bash = tmp_path / "policy-bash.exe"
+    path_bash = tmp_path / "bash.exe"
+    policy_bash.touch()
+    path_bash.touch()
+    monkeypatch.setattr(win_exec, "_BASH_GONE_CACHE", {})
+    monkeypatch.setattr(win_exec.shutil, "which", lambda name: str(path_bash) if name == "bash" else None)
+    configured_bash = policy_bash if use_policy else tmp_path / "missing-bash.exe"
+    monkeypatch.setenv("JIUWENBOX_BASH_PATH", str(configured_bash))
+
+    args = win_exec.prepare_windows_shell_command(["/bin/bash", "-lc", "whoami"])
+
+    assert args == [str(policy_bash if use_policy else path_bash), "-lc", "whoami"]
+
+
+@pytest.mark.parametrize(("entry", "script", "prefix"), [
+    ("/bin/bash", "whoami", ["cmd", "/c"]),
+    ("/bin/bash", "Get-ChildItem", ["powershell", "-Command"]),
+    ("bash", "whoami", ["cmd", "/c"]),
+    ("/opt/tools/bash", "whoami", ["/opt/tools/bash", "-lc"]),
+])
+@pytest.mark.parametrize("wsl_only", [False, True])
+def test_windows_shell_fallback_without_native_bash(tmp_path, monkeypatch, entry, script, prefix, wsl_only):
+    monkeypatch.delenv("JIUWENBOX_BASH_PATH", raising=False)
+    monkeypatch.setattr(win_exec, "_BASH_GONE_CACHE", {})
+    wsl = None
+    if wsl_only:
+        wsl = tmp_path / "System32" / "bash.exe"
+        wsl.parent.mkdir()
+        wsl.touch()
+        monkeypatch.setenv("JIUWENBOX_BASH_PATH", str(wsl))
+    monkeypatch.setattr(win_exec.shutil, "which", lambda name: str(wsl) if wsl and name == "bash" else None)
+
+    assert win_exec.prepare_windows_shell_command([entry, "-lc", script]) == [*prefix, script]
+
+
 class TestEgressFilter:
     @staticmethod
     def _filter(egress: NetworkRulePolicy) -> EgressFilter:
@@ -137,6 +282,56 @@ class TestEgressFilter:
     def test_default_deny_rejects_without_rules(self):
         f = self._filter(NetworkRulePolicy(default="deny"))
         assert f.allow("example.com", 443) == (False, "default deny (no allow rules)")
+
+    @pytest.mark.parametrize("allow_rule", [
+        {"allowed_ips": [cidr(ipv4(192, 0, 2, 0), 24)]},
+        {"allowed_ports": [443]},
+    ])
+    def test_address_rules_do_not_authorize_dns(self, monkeypatch, allow_rule):
+        resolver = Mock(side_effect=AssertionError("unexpected DNS resolution"))
+        monkeypatch.setattr(socket, "getaddrinfo", resolver)
+        f = self._filter(NetworkRulePolicy(default="deny", **allow_rule))
+
+        assert f.check_destination("unlisted.example", 443) == (
+            False, "domain resolution not allowed under default deny", [],
+        )
+        assert f.check_destination(ipv4(192, 0, 2, 10), 443)[0]
+        resolver.assert_not_called()
+
+    def test_proxy_dns_budget_counts_new_wildcard_names_only(self, monkeypatch):
+        from jiuwenbox.supervisor import win_dns_limits
+
+        monkeypatch.setattr(win_dns_limits, "MAX_NAMES", 1)
+        record = (socket.AF_INET, socket.SOCK_STREAM, 0, "", (ipv4(192, 0, 2, 10), 0))
+        resolver = Mock(return_value=[record])
+        monkeypatch.setattr(socket, "getaddrinfo", resolver)
+        f = self._filter(NetworkRulePolicy(default="deny", allowed_domains=["*.example.test", "exact.example.test"]))
+
+        assert f.check_destination("one.example.test", 443)[0]
+        assert f.check_destination("ONE.example.test.", 443)[0]
+        assert f.check_destination("exact.example.test", 443)[0]
+        assert f.check_destination("two.example.test", 443) == (False, "distinct DNS name limit", [])
+        assert [call.args[0] for call in resolver.call_args_list] == [
+            "one.example.test", "one.example.test", "exact.example.test",
+        ]
+
+    def test_default_allow_does_not_share_a_dns_budget_for_unmatched_names(self, monkeypatch):
+        from jiuwenbox.supervisor import win_dns_limits
+
+        monkeypatch.setattr(win_dns_limits, "MAX_NAMES", 1)
+        record = (socket.AF_INET, socket.SOCK_STREAM, 0, "", (ipv4(192, 0, 2, 10), 0))
+        resolver = Mock(return_value=[record])
+        monkeypatch.setattr(socket, "getaddrinfo", resolver)
+        policy = NetworkRulePolicy(default="allow", allowed_domains=["*.allowed.test"])
+        proxy = self._filter(policy)
+        guard = DnsGuardPolicy(policy, "test")
+
+        for name in ("first.example.test", "second.example.test", "first.allowed.test"):
+            assert proxy.check_destination(name, 443)[0]
+            assert guard.allows(name)
+        assert proxy.check_destination("second.allowed.test", 443) == (False, "distinct DNS name limit", [])
+        assert not guard.allows("second.allowed.test")
+        assert resolver.call_count == 3
 
     def test_default_allow_passes_without_rules(self):
         f = self._filter(NetworkRulePolicy(default="allow"))

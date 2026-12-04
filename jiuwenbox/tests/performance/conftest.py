@@ -1,5 +1,3 @@
-# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-
 """Shared fixtures for jiuwenbox performance tests."""
 
 from __future__ import annotations
@@ -7,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import uuid
 
 import httpx
 import pytest
@@ -17,7 +16,68 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
+def random_stdio_paths() -> dict[str, str]:
+    """Absolute stdout/stderr paths directly under the server log directory.
+
+    Each call uses a new file pair. The directory must be the server's
+    ``JIUWENBOX_RUNTIME_LOG_DIR`` (default ``/opt/adx/logs/runtime``).
+    """
+    root = os.environ.get("JIUWENBOX_RUNTIME_LOG_DIR", "/opt/adx/logs/runtime").rstrip("/")
+    token = uuid.uuid4().hex
+    return {
+        "stdout": f"{root}/perf-{token}.stdout",
+        "stderr": f"{root}/perf-{token}.stderr",
+    }
+
+
+def process_create_body() -> dict:
+    """Create body used by process-runtime performance tests.
+
+    Appended onto the server default policy: run as user and group ``app``,
+    and bind the two host build directories read-write. The host must already
+    contain ``/app/build`` and ``/app/dist``. Each call also sets a fresh
+    stdout/stderr pair so creation exercises redirected warm-pool checkout.
+    """
+    return {
+        **random_stdio_paths(),
+        "policy_mode": "append",
+        "policy": {
+            "process": {
+                "run_as_user": "app",
+                "run_as_group": "app",
+            },
+            "filesystem_policy": {
+                "read_write": ["/app/docker", "/app/src"],
+                "bind_mounts": [
+                    {
+                        "host_path": "/app/docker",
+                        "sandbox_path": "/app/docker",
+                        "mode": "rw",
+                    },
+                    {
+                        "host_path": "/app/src",
+                        "sandbox_path": "/app/src",
+                        "mode": "rw",
+                    },
+                ],
+            },
+            "cgroup": {
+                "memory_max": 536870912,
+                "cpu_max": [100000, 100000],
+            },
+            "environment": {
+                "CPU_COUNT": "1",
+                "MEMORY_SIZE": "536870912",
+            },
+            "namespace": {
+                "user": True,
+            }
+        },
+    }
+
+
 def _normalize_endpoint(endpoint: str) -> str:
+    # http:// is used for local performance test server; use https:// for production
     return endpoint if "://" in endpoint else f"http://{endpoint}"
 
 

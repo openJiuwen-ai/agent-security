@@ -7,7 +7,6 @@ The BPF program is written to an anonymous memfd whose fd is passed to bwrap.
 
 from __future__ import annotations
 
-import logging
 import platform
 import struct
 from functools import lru_cache
@@ -18,7 +17,6 @@ from jiuwenbox.models.policy import SyscallPolicy
 from jiuwenbox.supervisor.syscall_numbers import AARCH64_SYSCALLS, X86_64_SYSCALLS
 
 configure_logging()
-logger = logging.getLogger(__name__)
 
 # ── BPF constants (linux/bpf_common.h, linux/seccomp.h) ──
 
@@ -122,22 +120,25 @@ def _get_syscall_numbers() -> dict[str, int]:
         ]
 
     for header in headers:
-        if header.exists():
-            try:
-                for line in header.read_text().splitlines():
-                    line = line.strip()
-                    if line.startswith("#define __NR_"):
-                        parts = line.split()
-                        if len(parts) >= 3:
-                            name = parts[1].removeprefix("__NR_")
-                            if name == "syscalls":  # Header count, not a callable syscall.
-                                continue
-                            try:
-                                table.setdefault(name, int(parts[2]))
-                            except ValueError:
-                                continue
-            except OSError:
-                continue
+        if not header.exists():
+            continue
+        try:
+            for line in header.read_text().splitlines():
+                line = line.strip()
+                if not line.startswith("#define __NR_"):
+                    continue
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                name = parts[1].removeprefix("__NR_")
+                if name == "syscalls":
+                    continue
+                try:
+                    table.setdefault(name, int(parts[2]))
+                except ValueError:
+                    continue
+        except OSError:
+            continue
 
     return table
 
@@ -210,11 +211,12 @@ def _append_daemon_signal_guard(prog: bytearray, syscall_table: dict[str, int]) 
         prog.extend(body)
 
 
-def build_seccomp_filter(policy: SyscallPolicy) -> bytes:
+def build_seccomp_filter(policy: SyscallPolicy, *, protect_daemon_signals: bool = True) -> bytes:
     """Build a seccomp-bpf binary filter from a SyscallPolicy.
 
     Returns raw bytes suitable for writing to a memfd and passing to
-    bwrap via --seccomp <fd>.
+    bwrap via --seccomp <fd>. The daemon guard defaults to enabled for
+    ProcessRuntime. One-shot runtimes can explicitly disable that guard.
     """
     blocked_names = set(_blocked_syscalls_for_current_arch(policy))
 
@@ -224,13 +226,15 @@ def build_seccomp_filter(policy: SyscallPolicy) -> bytes:
         if name in syscall_table:
             blocked_nrs.append(syscall_table[name])
         else:
-            raise ValueError(f"Cannot resolve configured syscall for {_machine()}: {name}")
+            raise ValueError(
+                f"Cannot resolve configured syscall for {_machine()}: {name}"
+            )
 
     blocked_nrs.sort()
-    return _assemble_bpf(blocked_nrs)
+    return _assemble_bpf(blocked_nrs, protect_daemon_signals=protect_daemon_signals)
 
 
-def _assemble_bpf(blocked_nrs: list[int]) -> bytes:
+def _assemble_bpf(blocked_nrs: list[int], *, protect_daemon_signals: bool = True) -> bytes:
     """Assemble a BPF program that blocks the given syscall numbers.
 
     Structure:
@@ -265,7 +269,8 @@ def _assemble_bpf(blocked_nrs: list[int]) -> bytes:
         errno = ERRNO_ENOSYS if nr == clone3_nr else ERRNO_EPERM
         prog += _bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | errno)
 
-    _append_daemon_signal_guard(prog, syscall_table)
+    if protect_daemon_signals:
+        _append_daemon_signal_guard(prog, syscall_table)
 
     # Default: allow
     prog += _bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)

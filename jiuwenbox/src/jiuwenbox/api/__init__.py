@@ -4,11 +4,13 @@
 from jiuwenbox.api.limits import (
     DEFAULT_LIMITS,
     Limits,
+    clamp_exec_timeout,
     resolve_limits,
 )
 
 __all__ = [
     "DEFAULT_LIMITS",
     "Limits",
+    "clamp_exec_timeout",
     "resolve_limits",
 ]

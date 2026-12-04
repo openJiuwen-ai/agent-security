@@ -89,7 +89,7 @@ def _exports(data, architecture):
 
 
 def validate_library(path: Path, architecture: str, *, required_protocol: int = PROTOCOL,
-                     standalone_recovery: bool = False) -> Path:
+                     standalone_recovery: bool = False, standalone_dns_guard: bool = False) -> Path:
     if required_protocol != PROTOCOL:
         raise ValueError(f"Consumer requires Guard protocol {required_protocol}, loader supports {PROTOCOL}")
     try:
@@ -102,6 +102,9 @@ def validate_library(path: Path, architecture: str, *, required_protocol: int = 
             capabilities = capabilities | {"standalone_recovery"}
         if "standalone_recovery" in capabilities:
             required |= {"guard_prepare_process", "guard_recover_local"}
+        if standalone_dns_guard or "standalone_dns_guard" in declared:
+            capabilities = capabilities | {"standalone_dns_guard"}
+            required.add("guard_prepare_sandbox_dns")
         targets = set(manifest.get("target_architectures", []))
         valid = (manifest.get("protocol") == PROTOCOL and manifest.get("architecture") == architecture
                  and manifest.get("platform") == "windows" and manifest.get("host_architecture") == "x64"
@@ -118,6 +121,6 @@ def validate_library(path: Path, architecture: str, *, required_protocol: int = 
 
 
 def validated_library(architecture: str = "x64", *, required_protocol: int = PROTOCOL,
-                      standalone_recovery: bool = False) -> Path:
+                      standalone_recovery: bool = False, standalone_dns_guard: bool = False) -> Path:
     return validate_library(guard_library(architecture), architecture, required_protocol=required_protocol,
-                            standalone_recovery=standalone_recovery)
+                            standalone_recovery=standalone_recovery, standalone_dns_guard=standalone_dns_guard)

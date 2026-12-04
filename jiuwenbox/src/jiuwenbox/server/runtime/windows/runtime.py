@@ -27,6 +27,7 @@ import json
 import logging
 import os
 import secrets
+import socket
 import sys
 import threading
 import time
@@ -52,8 +53,10 @@ from jiuwenbox.server.runtime.base import (
     RuntimeInstance,
 )
 from jiuwenbox.server.runtime.capabilities import RuntimeCapabilities
-from jiuwenbox.server.runtime.errors import RuntimeUnavailableError
+from jiuwenbox.server.runtime.errors import LimitExceededError, RuntimeUnavailableError
 from jiuwenbox.server.workspace import WIN_SANDBOX_WORKSPACE_ROOT
+from jiuwenbox.supervisor.win_acl_ownership import AclOwner, WindowsAclOwnershipConflict
+from jiuwenbox.supervisor.win_dns_guard import DnsGuard, DnsGuardPolicy
 
 configure_logging()
 logger = logging.getLogger(__name__)
@@ -73,12 +76,16 @@ WIN_RUNNER_READY_PROBE_INTERVAL = 0.1
 from jiuwenbox.supervisor.daemon_ipc import (  # noqa: E402
     MAX_FILE_BYTES,
     MAX_HEADER_BYTES,
+    MAX_SEARCH_RESPONSE_BYTES,
     LOG_FIELD_LEVEL,
     LOG_FIELD_MESSAGE,
     LOG_FIELD_TRACEBACK,
     REQUEST_TYPE_EXEC,
+    REQUEST_TYPE_FILE_SNAPSHOT,
     REQUEST_TYPE_LIST_DIR,
     REQUEST_TYPE_READ_FILE,
+    REQUEST_TYPE_SEARCH_FILES,
+    WINDOWS_SEARCH_TIMEOUT_SECONDS,
     REQUEST_TYPE_SHUTDOWN,
     REQUEST_TYPE_SUBSCRIBE_LOG,
     REQUEST_TYPE_WRITE_FILE,
@@ -90,7 +97,6 @@ from jiuwenbox.supervisor.daemon_ipc import (  # noqa: E402
 
 def _alloc_loopback_port() -> int:
     """Allocate a free TCP loopback port for the runner control channel."""
-    import socket
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         s.bind(("127.0.0.1", 0))
@@ -147,8 +153,11 @@ class WindowsRuntime(RuntimeAdapter):
         # Runner state keyed by sandbox_id.
         self._win_runners: dict[str, dict] = {}
         self._win_job_handles: dict[str, int] = {}
+        self._win_dns_guards: dict[str, DnsGuard] = {}
         self._win_acl_paths: dict[str, list[str]] = {}
         self._win_sandbox_sids: dict[str, str | None] = {}
+        self._win_acl_owners: dict[str, AclOwner] = {}
+        self._win_acl_leases = {}
         self._win_policies: dict[str, Any] = {}
         # Per-sandbox stop serialization and ACL mutation serialization.
         self._win_stop_locks: dict[str, asyncio.Lock] = {}
@@ -252,8 +261,11 @@ class WindowsRuntime(RuntimeAdapter):
             except asyncio.CancelledError:
                 try:
                     await task
-                finally:
-                    raise
+                except Exception:
+                    logger.warning(
+                        "Windows ACL operation failed after cancellation sandbox=%s", sandbox_id, exc_info=True,
+                    )
+                raise
             finally:
                 logger.info(
                     "[SandboxWin] %s ACL execution=%.3fs",
@@ -305,6 +317,10 @@ class WindowsRuntime(RuntimeAdapter):
         env: dict[str, str] | None = None,
     ) -> RuntimeInstance:
         self._ensure_platform()
+        if sandbox_id in self._win_runners:
+            if await self.is_running(sandbox_id):
+                raise WindowsAclOwnershipConflict(f"Windows sandbox {sandbox_id!r} is already running")
+            await self.stop(sandbox_id)
         from jiuwenbox.supervisor import (
             win_acl, win_exec, win_job, win_setup, win_constants as const,
         )
@@ -388,9 +404,6 @@ class WindowsRuntime(RuntimeAdapter):
             extra = os.pathsep.join(win_tool_dirs)
             env["PATH"] = f"{extra}{os.pathsep}{existing_path}" if existing_path else extra
             env.setdefault("SystemRoot", os.environ.get("SystemRoot", ""))
-        if _bash_path:
-            env.setdefault("JIUWENBOX_BASH_PATH", _bash_path)
-
         # Sandbox-writable temp under the jbx-sandbox profile.
         under_profile = (env.get("USERPROFILE") or "").strip() or os.path.join(
             os.environ.get("SystemDrive", r"C:").rstrip("\\") + "\\",
@@ -412,6 +425,11 @@ class WindowsRuntime(RuntimeAdapter):
 
         for _k, _v in inherited_environment(for_runner=True).items():
             env.setdefault(_k, _v)
+        if _bash_path:
+            for key in tuple(env):
+                if key.upper() == "JIUWENBOX_BASH_PATH":
+                    env.pop(key)
+            env["JIUWENBOX_BASH_PATH"] = _bash_path
         # Bind trusted tool directories after merging inherited variables.
         managed_dirs = {
             win_exec.MANAGED_NODE_DIR_ENV: (tool_paths.node_dir or "").strip(),
@@ -439,34 +457,36 @@ class WindowsRuntime(RuntimeAdapter):
             env["JIUWENBOX_SOFT_DELETE_RESULTS"] = os.path.join(
                 os.path.dirname(env["JIUWENBOX_SOFT_DELETE_TRACE"]), "softdelete-results.jsonl",
             )
-        try:
-            recycle_token = prepare_runner_recycle(
-                env, [workspace, *allow_write_paths],
-            )
-        except Exception:  # noqa: BLE001
-            logger.exception(
-                "软删除回收登记失败, 沙箱仍会启动 sandbox=%s", sandbox_id,
-            )
-            recycle_token = None
-        self._win_recycle_tokens[sandbox_id] = recycle_token
 
         def _apply_acl():
             sandbox_user_sid = win_setup.get_sandbox_user_sid()
+            if sandbox_id in self._win_acl_paths:
+                self._revoke_windows_acl(sandbox_id)
+            if win_acl.path_through_reparse(workspace) or any(
+                win_acl.path_through_reparse(path) for path in allow_write_paths
+            ):
+                raise ValueError("Required Windows sandbox path is a reparse point")
+            read_paths = [p for p in (allow_read_paths or [workspace]) if not win_acl.path_through_reparse(p)]
+            bounded_roots = _bounded_acl_roots(
+                workspace, policy.filesystem_policy.read_write, policy.filesystem_policy.bind_mounts,
+            )
+            bounded = [p for p in bounded_roots if not win_acl.path_through_reparse(p)]
+            _preinstalled = win_setup.get_preinstalled_read_paths()
+            owner = AclOwner.capture(
+                sandbox_id, sandbox_user_sid, workspace, allow_write_paths, read_paths,
+                deny_write_paths, deny_read_paths, bounded, _preinstalled,
+            )
+            owner.validate(self._win_acl_owners.values())
+            filesystem_policy = {axis: [] for axis, _ in owner.rules}
+            for item in (*self._win_acl_owners.values(), owner):
+                for axis, paths in item.rules:
+                    filesystem_policy[axis].extend(paths)
             _runner_py = (
                 (os.environ.get("JIUWENBOX_RUNNER_PYTHON") or "").strip()
                 or sys.executable
             )
-            if sandbox_user_sid and _runner_py:
-                try:
-                    win_acl.grant_parent_traverse(_runner_py, sandbox_user_sid)
-                except Exception:  # noqa: BLE001
-                    logger.warning(
-                        "[SandboxWin] %s grant_parent_traverse 失败 python=%s",
-                        sandbox_id, _runner_py, exc_info=True,
-                    )
-            _preinstalled = win_setup.get_preinstalled_read_paths()
             _all_acl_paths = list(dict.fromkeys(
-                [p for p in allow_read_paths if os.path.expandvars(p).rstrip("\\/").lower() not in _preinstalled]
+                [p for p in read_paths if os.path.expandvars(p).rstrip("\\/").lower() not in _preinstalled]
                 + deny_read_paths + allow_write_paths + deny_write_paths
             ))
             win_setup.ensure_acl_policy_paths_authorized(
@@ -476,22 +496,21 @@ class WindowsRuntime(RuntimeAdapter):
                 policy_path=str(policy_path),
                 allow_elevation=False,
             )
-            acl_paths = win_acl.apply_sandbox_acl(
-                workspace,
-                list(allow_write_paths),
-                deny_write_paths,
-                allow_read=list(allow_read_paths),
-                deny_read=deny_read_paths,
-                sandbox_user_sid=sandbox_user_sid,
-                preinstalled_read_paths=_preinstalled,
-                bounded_roots=_bounded_acl_roots(
-                    workspace,
-                    policy.filesystem_policy.read_write,
-                    policy.filesystem_policy.bind_mounts,
-                ),
-            )
+            active_leases = [handle.name for handle in self._win_acl_leases.values()]
+            lease = win_setup.hold_active_acl_roots(owner.roots, active_leases)
+            try:
+                acl_paths = win_acl.apply_sandbox_acl(
+                    workspace, list(allow_write_paths), deny_write_paths, allow_read=allow_read_paths,
+                    deny_read=deny_read_paths, sandbox_user_sid=sandbox_user_sid,
+                    preinstalled_read_paths=_preinstalled, bounded_roots=bounded,
+                )
+            except BaseException:
+                lease.close()
+                raise
+            self._win_acl_leases[sandbox_id] = lease
+            self._win_acl_owners[sandbox_id] = owner
             if sandbox_user_sid:
-                _traverse_targets: list[str] = [workspace, *allow_write_paths]
+                _traverse_targets: list[str] = [workspace, *allow_write_paths, _runner_py]
                 _seen_traverse: set[str] = set()
                 for _tp in _traverse_targets:
                     if not _tp:
@@ -501,9 +520,10 @@ class WindowsRuntime(RuntimeAdapter):
                         continue
                     _seen_traverse.add(_tk)
                     try:
-                        win_acl.grant_parent_traverse(_tp, sandbox_user_sid)
+                        win_acl.grant_parent_traverse(_tp, sandbox_user_sid, filesystem_policy=filesystem_policy)
                         win_acl.grant_parent_traverse(
                             _tp, win_acl.get_synthetic_write_sid(),
+                            filesystem_policy=filesystem_policy,
                         )
                     except Exception:  # noqa: BLE001
                         logger.warning(
@@ -519,39 +539,52 @@ class WindowsRuntime(RuntimeAdapter):
                     "record_applied_acl_paths 失败 sandbox=%s",
                     sandbox_id, exc_info=True,
                 )
+            self._win_recycle_tokens[sandbox_id] = prepare_runner_recycle(
+                env, allow_write_paths or [workspace],
+                denied=[*deny_write_paths, str(policy_path.parent)],
+                read_only=_preinstalled,
+            )
             return acl_paths or [workspace], sandbox_user_sid
 
         try:
             await self._run_windows_acl(_apply_acl, sandbox_id=sandbox_id)
-        except asyncio.CancelledError:
-            await self._stop_windows(sandbox_id)
+        except (Exception, asyncio.CancelledError):
+            await self._rollback_windows_start(sandbox_id)
             raise
 
-        # Two-hop spawn.
-        user = const.SANDBOX_USER_NAME
-        password = await asyncio.to_thread(win_setup.get_sandbox_user_password)
-        if not password:
-            raise RuntimeError(
-                "无法读取 jbx-sandbox 用户密码; 请重新运行安装包, 或管理员执行 "
-                "jiuwenbox-win-setup --install --force --recreate-user"
-            )
-        await asyncio.to_thread(win_setup.ensure_sandbox_user_can_logon)
         proxy_start = policy.windows.proxy.port_range_start
         proxy_end = policy.windows.proxy.port_range_end
-        control_port = _alloc_loopback_port()
-        control_token = secrets.token_urlsafe(32)
 
-        # Job = owner-death safety net. Resource limits come from policy.
         res = policy.windows.resource
+        dns_guard = None
         try:
+            password = await asyncio.to_thread(win_setup.get_sandbox_user_password)
+            if not password:
+                raise RuntimeError(
+                    "无法读取 jbx-sandbox 用户密码; 请重新运行安装包, 或管理员执行 "
+                    "jiuwenbox-win-setup --install --force --recreate-user"
+                )
+            await asyncio.to_thread(win_setup.ensure_sandbox_user_can_logon)
+            control_port = _alloc_loopback_port()
+            control_token = secrets.token_urlsafe(32)
+            # Job = owner-death safety net. Resource limits come from policy.
             job_handle = win_job.create_job(
                 memory_max=res.memory_max,
                 cpu_rate=res.cpu_rate,
                 max_processes=res.max_processes,
             )
             self._win_job_handles[sandbox_id] = job_handle
-        except Exception:
-            await self._stop_windows(sandbox_id)
+            if policy.windows.network.mode == "wfp_loopback_proxy":
+                sid = self._win_sandbox_sids.get(sandbox_id)
+                if not sid:
+                    raise RuntimeError("Windows DNS Guard requires the installed sandbox account SID")
+                dns_policy = DnsGuardPolicy(
+                    policy.windows.network.egress, sandbox_id, disable_all=policy.windows.network.disable_all,
+                )
+                dns_guard = DnsGuard(job_handle, sid, win_acl.get_synthetic_write_sid(), dns_policy)
+                self._win_dns_guards[sandbox_id] = dns_guard
+        except (Exception, asyncio.CancelledError):
+            await self._rollback_windows_start(sandbox_id)
             raise
 
         def remember_runner(pid, handle):
@@ -563,7 +596,7 @@ class WindowsRuntime(RuntimeAdapter):
         spawn_task = asyncio.create_task(asyncio.to_thread(
             win_exec.two_hop_spawn_and_authorize,
             sandbox_id,
-            sandbox_user=user,
+            sandbox_user=const.SANDBOX_USER_NAME,
             sandbox_password=password,
             workspace=workspace,
             proxy_port_start=proxy_start,
@@ -572,6 +605,7 @@ class WindowsRuntime(RuntimeAdapter):
             env=env,
             control_token=control_token,
             job_handle=job_handle,
+            dns_guard=dns_guard,
         ))
         try:
             runner_pid, proc_handle = await asyncio.shield(spawn_task)
@@ -583,10 +617,10 @@ class WindowsRuntime(RuntimeAdapter):
                 logger.warning(
                     "取消后 runner 启动失败 sandbox=%s", sandbox_id, exc_info=True,
                 )
-            await self._stop_windows(sandbox_id)
+            await self._rollback_windows_start(sandbox_id)
             raise
         except Exception:  # noqa: BLE001
-            await self._stop_windows(sandbox_id)
+            await self._rollback_windows_start(sandbox_id)
             raise
         logger.info(
             "[SandboxWin] %s runner spawned (two-hop): pid=%s, workspace=%s, "
@@ -613,12 +647,7 @@ class WindowsRuntime(RuntimeAdapter):
                 "Windows runner 启动就绪检查失败, 清理半启动沙箱 (sandbox=%s): %s",
                 sandbox_id, exc,
             )
-            try:
-                await self._stop_windows(sandbox_id)
-            except Exception:  # noqa: BLE001
-                logger.debug(
-                    "半启动沙箱清理异常 sandbox=%s", sandbox_id, exc_info=True,
-                )
+            await self._rollback_windows_start(sandbox_id)
             raise
 
         logger.info("Windows 沙箱已创建: %s runner_pid=%d", sandbox_id, runner_pid)
@@ -627,6 +656,13 @@ class WindowsRuntime(RuntimeAdapter):
             instance_id=sandbox_id,
             pid=runner_pid,
         )
+
+    async def _rollback_windows_start(self, sandbox_id: str) -> None:
+        """Clean up a failed start while preserving the original error and retry state."""
+        try:
+            await self._stop_windows(sandbox_id)
+        except Exception:
+            logger.warning("Windows sandbox startup rollback failed sandbox=%s", sandbox_id, exc_info=True)
 
     async def _wait_win_runner_ready(self, sandbox_id: str) -> None:
         import time as _t
@@ -641,16 +677,19 @@ class WindowsRuntime(RuntimeAdapter):
         process_handle = runner["process_handle"]
         loop = asyncio.get_running_loop()
         deadline = _t.perf_counter() + WIN_RUNNER_READY_TIMEOUT_SECONDS
+        dns_guard = self._win_dns_guards.get(sandbox_id)
         while True:
-            alive = await loop.run_in_executor(None, win_exec.is_runner_alive, process_handle)
-            if not alive:
+            if dns_guard is not None and dns_guard.closed:
+                raise RuntimeError(f"Windows DNS Guard closed before Runner startup (sandbox={sandbox_id})")
+            exit_code = await loop.run_in_executor(None, win_exec.poll_runner_exit, process_handle)
+            if exit_code is not None:
                 raise RuntimeError(
-                    f"Windows runner 启动期退出 (sandbox={sandbox_id}, pid={runner['pid']})"
+                    f"Windows runner 启动期退出 (sandbox={sandbox_id}, pid={runner['pid']}, exit={exit_code:#x})"
                 )
             listening = await loop.run_in_executor(
                 None, win_exec.probe_runner_listen, control_port,
             )
-            if listening:
+            if listening and (dns_guard is None or dns_guard.ready):
                 logger.info(
                     "Windows runner 已就绪 (listen 确认): sandbox=%s control_port=%d pid=%d",
                     sandbox_id, control_port, runner["pid"],
@@ -682,8 +721,11 @@ class WindowsRuntime(RuntimeAdapter):
                 self._win_stop_locks.pop(sandbox_id)
 
     async def _stop_windows(self, sandbox_id: str, timeout: float = 10.0) -> None:
-        from jiuwenbox.supervisor import win_acl, win_exec, win_job
+        from jiuwenbox.supervisor import win_exec, win_job
 
+        dns_guard = self._win_dns_guards.pop(sandbox_id, None)
+        if dns_guard is not None:
+            dns_guard.close()
         runner = self._win_runners.get(sandbox_id)
         if runner is not None:
             logger.info(
@@ -726,18 +768,25 @@ class WindowsRuntime(RuntimeAdapter):
                     "回收站转发注销失败 sandbox=%s", sandbox_id, exc_info=True,
                 )
 
+        await self._run_windows_acl(lambda: self._revoke_windows_acl(sandbox_id), sandbox_id=sandbox_id)
+
+    def _revoke_windows_acl(self, sandbox_id: str) -> None:
+        from jiuwenbox.supervisor import win_acl
+
         acl_paths = self._win_acl_paths.get(sandbox_id)
-        sandbox_user_sid = self._win_sandbox_sids.get(sandbox_id)
         if acl_paths:
-            try:
-                await self._run_windows_acl(
-                    lambda: win_acl.revoke_sandbox_acl(
-                        acl_paths, sandbox_user_sid=sandbox_user_sid,
-                    ),
-                    sandbox_id=sandbox_id,
-                )
-            except Exception:  # noqa: BLE001
-                logger.warning("撤销 ACL 失败 sandbox=%s", sandbox_id, exc_info=True)
+            preserve = {}
+            for key, owner in self._win_acl_owners.items():
+                if key != sandbox_id:
+                    preserve.update(dict.fromkeys(owner.roots))
+            win_acl.revoke_sandbox_acl(
+                acl_paths, sandbox_user_sid=self._win_sandbox_sids.get(sandbox_id),
+                preserve_roots=tuple(preserve), strict=True,
+            )
+        lease = self._win_acl_leases.pop(sandbox_id, None)
+        if lease:
+            lease.close()
+        self._win_acl_owners.pop(sandbox_id, None)
         self._win_acl_paths.pop(sandbox_id, None)
         self._win_sandbox_sids.pop(sandbox_id, None)
 
@@ -813,11 +862,11 @@ class WindowsRuntime(RuntimeAdapter):
         want_body: bool,
         read_timeout: float | None = None,
         control_token: str | None = None,
+        search_socket: socket.socket | None = None,
     ) -> "tuple[dict[str, Any] | None, bytes]":
-        import socket
         if control_token:
             payload = {**payload, "token": control_token}
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock = search_socket if search_socket is not None else socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             sock.settimeout(DAEMON_CONNECT_TIMEOUT_SECONDS)
             sock.connect(("127.0.0.1", control_port))
@@ -826,12 +875,17 @@ class WindowsRuntime(RuntimeAdapter):
                 if read_timeout is not None:
                     _exec_read_timeout = max(_exec_read_timeout, float(read_timeout) + 10.0)
                 sock.settimeout(_exec_read_timeout)
+            elif request_type == REQUEST_TYPE_SEARCH_FILES:
+                sock.settimeout(WINDOWS_SEARCH_TIMEOUT_SECONDS + 2)
             else:
                 sock.settimeout(DAEMON_FILE_OP_TIMEOUT_SECONDS)
             send_frame(sock, encode_request(request_type=request_type, payload=payload))
             if body_bytes:
                 send_frame(sock, body_bytes)
-            blob = recv_frame(sock, DAEMON_MAX_RESPONSE_BYTES)
+            maximum = (
+                MAX_SEARCH_RESPONSE_BYTES if request_type == REQUEST_TYPE_SEARCH_FILES else DAEMON_MAX_RESPONSE_BYTES
+            )
+            blob = recv_frame(sock, maximum)
             response = json.loads(blob.decode("utf-8"))
             body = b""
             if want_body and response.get("ok"):
@@ -852,6 +906,9 @@ class WindowsRuntime(RuntimeAdapter):
         read_timeout: float | None = None,
     ) -> dict[str, Any] | None:
         loop = asyncio.get_running_loop()
+        search_socket = None
+        if request_type == REQUEST_TYPE_SEARCH_FILES:
+            search_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             response, _ = await loop.run_in_executor(
                 None,
@@ -860,6 +917,7 @@ class WindowsRuntime(RuntimeAdapter):
                     request_type, payload, body_bytes, False,
                     read_timeout=read_timeout,
                     control_token=runner.get("control_token"),
+                    search_socket=search_socket,
                 ),
             )
             return response
@@ -868,6 +926,13 @@ class WindowsRuntime(RuntimeAdapter):
                 "Windows runner IPC 失败 (sandbox=%s): %s", sandbox_id, exc,
             )
             return None
+        finally:
+            if search_socket is not None:
+                try:
+                    search_socket.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                search_socket.close()
 
     async def _win_runner_roundtrip_with_body(
         self,
@@ -941,6 +1006,49 @@ class WindowsRuntime(RuntimeAdapter):
             return RuntimeFileOpResult(ok=True, content=content or b"")
         return self._file_op_result_from_response(response)
 
+    async def file_snapshot(
+        self,
+        sandbox_id: str,
+        payload: dict[str, Any],
+        content: bytes = b"",
+    ) -> tuple[dict[str, Any], bytes]:
+        self._ensure_platform()
+        runner = self._win_runners.get(sandbox_id)
+        if runner is None:
+            return {"ok": False, "error": "daemon_unavailable"}, b""
+
+        operation = payload.get("operation")
+        if operation not in ("read", "compare_replace"):
+            return {"ok": False, "error": "bad_request", "stderr": "Unsupported snapshot operation"}, b""
+        worker = asyncio.create_task(asyncio.to_thread(
+            self._win_roundtrip_blocking,
+            runner["control_port"],
+            REQUEST_TYPE_FILE_SNAPSHOT,
+            {**payload, "content_size": len(content)},
+            content or None,
+            operation == "read",
+            control_token=runner.get("control_token"),
+        ))
+        # Keep the in-flight request alive until it settles, even if its caller
+        # is cancelled during a conditional write.
+        settled = asyncio.gather(worker, return_exceptions=True)
+        cancelled = False
+        while not worker.done():
+            try:
+                await asyncio.shield(settled)
+            except asyncio.CancelledError:
+                cancelled = True
+        if cancelled:
+            raise asyncio.CancelledError
+        try:
+            return worker.result()
+        except (OSError, ValueError) as exc:
+            return {
+                "ok": False,
+                "error": "outcome_unknown" if operation == "compare_replace" else "transport_failure",
+                "stderr": str(exc),
+            }, b""
+
     async def list_dir(
         self,
         sandbox_id: str,
@@ -974,6 +1082,26 @@ class WindowsRuntime(RuntimeAdapter):
                 items = []
             return RuntimeFileOpResult(ok=True, items=items)
         return self._file_op_result_from_response(response)
+
+    async def search_files(self, sandbox_id, sandbox_path, pattern, exclude_patterns=None):
+        self._ensure_platform()
+        runner = self._win_runners.get(sandbox_id)
+        if runner is None:
+            raise OSError("Windows sandbox runner is unavailable")
+        response = await self._win_runner_roundtrip(
+            sandbox_id, runner, REQUEST_TYPE_SEARCH_FILES,
+            {"path": sandbox_path, "pattern": pattern, "exclude_patterns": exclude_patterns or []}, None,
+        )
+        if response and response.get("ok"):
+            return response["items"]
+        error = (response or {}).get("error")
+        if error == "not_found":
+            raise FileNotFoundError(sandbox_path)
+        if error == "not_a_directory":
+            raise NotADirectoryError(sandbox_path)
+        if error == "limit_exceeded":
+            raise LimitExceededError(response["detail"])
+        raise OSError((response or {}).get("detail") or "Windows runner search failed")
 
     # ------------------------------------------------------------------
     # background jobs
@@ -1112,7 +1240,6 @@ class WindowsRuntime(RuntimeAdapter):
 
     @staticmethod
     def _send_runner_shutdown_blocking(runner: dict) -> None:
-        import socket
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             sock.settimeout(DAEMON_SHUTDOWN_TIMEOUT_SECONDS)
@@ -1139,7 +1266,6 @@ class WindowsRuntime(RuntimeAdapter):
         sandbox_id: str, control_port: int, stop_evt: threading.Event,
         control_token: str | None = None,
     ) -> None:
-        import socket
         prefix = f"[win-runner][sandbox={sandbox_id}]"
         _sub_payload: dict[str, Any] = {}
         if control_token:

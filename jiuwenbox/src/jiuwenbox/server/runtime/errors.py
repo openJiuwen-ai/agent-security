@@ -1,20 +1,59 @@
-# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Stable runtime error codes shared across all runtime adapters.
-
-This module is the single source of truth for the machine-readable error
-taxonomy required by the unified architecture (see the design doc section
-5.6 "错误模型"). Route handlers translate these domain errors into HTTP
-responses; runtime adapters and the policy engine raise them without ever
-constructing FastAPI exceptions directly.
-
-The codes are intentionally coarse: they must remain stable across
-releases so clients can branch on them. Adding a code is a backwards
-compatible change; renaming or renumbering one is not.
-"""
+# Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
+"""Shared server / runtime exceptions mapped to HTTP responses."""
 
 from __future__ import annotations
 
 import enum
+import logging
+
+logger = logging.getLogger(__name__)
+
+
+class BackgroundJobNotFoundError(Exception):
+    """Raised when a background job id is unknown for a sandbox."""
+
+
+class SandboxNotFoundError(Exception):
+    def __init__(self, *args: object) -> None:
+        super().__init__(*args)
+        logger.warning("%s: %s", self.__class__.__name__, str(self))
+
+
+class SandboxStateError(Exception):
+    def __init__(self, *args: object) -> None:
+        super().__init__(*args)
+        # Expected client/API conflicts (e.g. Conch stop unsupported, exec while
+        # stopped) map to HTTP 4xx; keep them off ERROR to avoid alarm noise.
+        logger.warning("%s: %s", self.__class__.__name__, str(self))
+
+
+class SandboxCreateError(RuntimeError):
+    """Startup failure with a public message and optional internal diagnostics."""
+
+    def __init__(self, public_message: str, *, diagnostic: str | None = None) -> None:
+        super().__init__(diagnostic or public_message)
+        self.public_message = public_message
+
+
+class SandboxConflictError(Exception):
+    """Raised for expected request conflicts such as duplicate sandbox IDs."""
+
+
+class PolicyValidationError(Exception):
+    """Raised when a policy fails validation."""
+
+    def __init__(self, *args: object) -> None:
+        super().__init__(*args)
+        # Expected request validation failures map to HTTP 400; avoid ERROR noise.
+        logger.warning("%s: %s", self.__class__.__name__, str(self))
+
+
+class InvalidSandboxIdError(Exception):
+    """Raised when a user-supplied sandbox_id fails format validation."""
+
+
+class InvalidJobIdError(Exception):
+    """Raised when a user-supplied job_id fails format validation."""
 
 
 class ErrorCode(str, enum.Enum):
@@ -89,12 +128,6 @@ class RequestFormatError(JiuwenboxError):
     code = ErrorCode.BAD_REQUEST
 
 
-class PolicyValidationError(JiuwenboxError):
-    """A policy failed schema / semantic validation."""
-
-    code = ErrorCode.POLICY_VALIDATION
-
-
 class RuntimeUnavailableError(JiuwenboxError):
     """The requested runtime backend is not configured or cannot load."""
 
@@ -123,13 +156,3 @@ class BackendError(JiuwenboxError):
     code = ErrorCode.BACKEND_ERROR
 
 
-class SandboxConflictError(JiuwenboxError):
-    """Sandbox lifecycle conflict (duplicate id, wrong phase, etc.)."""
-
-    code = ErrorCode.CONFLICT
-
-
-class SandboxNotFoundError(JiuwenboxError):
-    """Referenced sandbox does not exist."""
-
-    code = ErrorCode.NOT_FOUND

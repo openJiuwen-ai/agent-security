@@ -11,16 +11,19 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import fnmatch
 import json
 import logging
 import os
 import re
 import shutil
 import socket
+import stat
 import sys
 import threading as _threading
 import time
 from ctypes import wintypes
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -35,9 +38,13 @@ from jiuwenbox.supervisor.daemon_ipc import (
     LOG_FRAME_TYPE,
     MAX_FILE_BYTES,
     MAX_HEADER_BYTES,
+    MAX_SEARCH_RESPONSE_BYTES,
+    MAX_SEARCH_RESULTS,
     MAX_STDIN_BYTES,
     MAX_STDOUT_BYTES,
+    REQUEST_TYPE_SEARCH_FILES,
     REQUEST_TYPE_SUBSCRIBE_LOG,
+    WINDOWS_SEARCH_TIMEOUT_SECONDS,
     recv_frame,
     send_frame,
 )
@@ -350,6 +357,11 @@ def get_kernel32() -> ctypes.WinDLL:
         _kernel32.GetCurrentProcess.restype = wintypes.HANDLE
         _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         _kernel32.CloseHandle.restype = wintypes.BOOL
+        _kernel32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+            ctypes.POINTER(SecurityAttr), wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+        ]
+        _kernel32.CreateFileW.restype = wintypes.HANDLE
         _kernel32.CreatePipe.argtypes = [
             ctypes.POINTER(wintypes.HANDLE),
             ctypes.POINTER(wintypes.HANDLE),
@@ -468,6 +480,7 @@ def _build_runner_command(
         py = sys.executable or "python"
     parts = [
         py,
+        "-P",
         "-m", RUNNER_MODULE,
         RUNNER_SUBCOMMAND,
         "--sandbox-id", sandbox_id,
@@ -639,6 +652,24 @@ def stop_runner(pid: int, process_handle: int, timeout_ms: int = 5000) -> None:
     kernel32.CloseHandle(handle)
 
 
+def poll_runner_exit(process_handle: int) -> int | None:
+    """Read the exit code only after the Windows process handle is signaled."""
+    _require_windows()
+    kernel = get_kernel32()
+    handle = wintypes.HANDLE(process_handle)
+    state = kernel.WaitForSingleObject(handle, 0)
+    if state == 0x102:  # WAIT_TIMEOUT
+        return None
+    if state == 0xFFFFFFFF:  # WAIT_FAILED
+        raise ctypes.WinError(ctypes.get_last_error())
+    if state != 0:
+        raise RuntimeError(f"Unexpected process wait result: {state:#x}")
+    code = wintypes.DWORD()
+    if not kernel.GetExitCodeProcess(handle, ctypes.byref(code)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return code.value
+
+
 def is_runner_alive(process_handle: int) -> bool:
     """返回 runner 进程是否仍在运行 (未退出).
 
@@ -720,6 +751,7 @@ def two_hop_spawn_and_authorize(
     env: dict[str, str] | None = None,
     control_token: str | None = None,
     job_handle: int | None = None,
+    dns_guard=None,
 ) -> "tuple[int, int]":
     """两跳拉起 runner + 写 token + resume 主线程 (一站式, review #2).
 
@@ -769,7 +801,12 @@ def two_hop_spawn_and_authorize(
                 f"control_token 写入 pipe 失败, runner 未启动 (sandbox_id={sandbox_id})"
             )
         from jiuwenbox.supervisor import win_softdelete
-        if win_softdelete.enabled_from_environ():
+        recovery = win_softdelete.enabled_from_environ()
+        if dns_guard is not None:
+            dns_guard.bind_runner(runner_pid)
+            win_softdelete.prepare_dll_for_sandbox_user(dns_guard=True)
+            win_softdelete.inject_suspended(int(proc_handle), dns_pipe=dns_guard.name, recovery=recovery)
+        elif recovery:
             dll = win_softdelete.prepare_dll_for_sandbox_user()
             win_softdelete.inject_suspended(int(proc_handle))
             logger.info("软删除已就绪 sandbox=%s pid=%s dll=%s", sandbox_id, runner_pid, dll)
@@ -1403,6 +1440,8 @@ def _handle_one_request(  # pylint: disable=huawei-too-many-arguments
                     send_frame(conn, raw)
             elif req_type == "list_dir":
                 _handle_list_dir_request(conn, header)
+            elif req_type == REQUEST_TYPE_SEARCH_FILES:
+                _handle_search_files_request(conn, header, workspace)
             else:
                 _send_error_response(conn, f"unknown request type: {req_type!r}")
         finally:
@@ -1664,27 +1703,33 @@ def _normalize_bash_script_backslashes(command: list) -> list | None:
 
 
 # box-server 在 WindowsRuntime.create 把 policy 探测到的 bash 绝对路径 (git 的
-# usr/bin/bash.exe) 经 env 注入 runner. runner exec 时若 cmd0 是裸 "bash"/"sh"
-# (无路径分隔符), 替换成该绝对路径
+# usr/bin/bash.exe) 经 env 注入 runner，用于裸 bash/sh 和 Core 的 /bin/bash 入口。
 _BASH_PATH_ENV = "JIUWENBOX_BASH_PATH"
+_CORE_BASH_PATH = "/bin/bash"
+
+
+def _is_native_bash_file(path: str) -> bool:
+    return os.path.isfile(path) and not _is_wsl_bash(path)
 
 
 def _rewrite_bash_to_absolute(command: list) -> None:
-    """把裸 bash/sh cmd0 重写为 JIUWENBOX_BASH_PATH 指向的绝对路径 (原地改 command).
-
-    不命中 (无 env / cmd0 非裸名 / 绝对路径文件不存在) 则静默, 回退原 PATH 搜索.
-    """
+    """Resolve bare bash/sh and Core's Windows bash alias using the runner path."""
     if not command:
         return
     exe = str(command[0])
     exe_base = os.path.basename(exe).lower()
     if exe_base not in ("bash", "bash.exe", "sh", "sh.exe"):
         return
-    # 已带路径分隔符 (绝对/相对路径) 不重写, 尊重调用方显式指定.
-    if "\\" in exe or "/" in exe:
+    # /bin/bash is the fixed entry sent by Core even for a Windows backend.
+    if exe != _CORE_BASH_PATH and ("\\" in exe or "/" in exe):
         return
     bash_path = (os.environ.get(_BASH_PATH_ENV) or "").strip()
-    if not bash_path or not os.path.isfile(bash_path) or _is_wsl_bash(bash_path):
+    if exe == _CORE_BASH_PATH:
+        if not (os.path.isabs(bash_path) and _is_native_bash_file(bash_path)):
+            bash_path = shutil.which("bash") or ""
+            if not (os.path.isabs(bash_path) and _is_native_bash_file(bash_path)):
+                return
+    elif not _is_native_bash_file(bash_path):
         return
     command[0] = bash_path
     _push_log(
@@ -1771,7 +1816,7 @@ def _bash_unavailable() -> bool:
     if cached is not None:
         return cached
     env_bash = (os.environ.get(_BASH_PATH_ENV) or "").strip()
-    if env_bash and os.path.isfile(env_bash) and not _is_wsl_bash(env_bash):
+    if _is_native_bash_file(env_bash):
         _BASH_GONE_CACHE["gone"] = False
         return False
     found = shutil.which("bash") or shutil.which("sh")
@@ -1800,8 +1845,8 @@ def _fallback_bash_to_native_shell(command: list) -> None:
         return
     exe = str(command[0])
     flag = str(command[1])
-    # 已带路径分隔符 (绝对/相对路径) 说明 _rewrite 成功找到了 bash, 不退化.
-    if "\\" in exe or "/" in exe:
+    # Preserve explicit paths. The unresolved Core alias can use the same fallback as bare bash.
+    if exe != _CORE_BASH_PATH and ("\\" in exe or "/" in exe):
         return
     exe_base = os.path.basename(exe).lower()
     if exe_base not in ("bash", "bash.exe", "sh", "sh.exe"):
@@ -1819,6 +1864,15 @@ def _fallback_bash_to_native_shell(command: list) -> None:
         command[1] = "/c"
         _push_log("INFO",
                   f"bash unavailable, fallback to cmd /c: {script[:120]!r}")
+
+
+def prepare_windows_shell_command(command: list) -> list:
+    """Resolve the Windows shell and apply the native shell fallback when needed."""
+    command = _normalize_bash_script_backslashes(command) or command
+    _rewrite_bash_to_absolute(command)
+    if command[0] == _CORE_BASH_PATH or _bash_unavailable():
+        _fallback_bash_to_native_shell(command)
+    return command
 
 
 def _exec_peer_disconnected(stream) -> bool:
@@ -1856,16 +1910,7 @@ def _handle_exec_request(stream, header, restricted_token, workspace, stdin_byte
     if _c0 in ("python3", "python3.13", "python3.12", "python3.11") or _c0.startswith("python3."):
         if "\\" not in _c0 and "/" not in _c0:
             command[0] = "python"
-    # bash -lc 双引号段内反斜杠规整为正斜杠: bash 双引号内会吞掉路径反斜杠致 MODULE_NOT_FOUND.
-    # 只动双引号内, 不碰单引号/双引号外, 避免误伤 shell 元字符. 只对 ["bash"|"sh","-lc"|" -c",script,...] 生效.
-    _norm_command = _normalize_bash_script_backslashes(command)
-    if _norm_command is not None:
-        command = _norm_command
-    # 裸 bash/sh cmd0 重写为 JIUWENBOX_BASH_PATH 绝对路径, 绕开 PATH 搜索误解析到 WSL.
-    _rewrite_bash_to_absolute(command)
-    # 若 bash 确实不可用 (机器无 Git/WSL), 退化为 cmd /c 或 powershell -Command.
-    if _bash_unavailable():
-        _fallback_bash_to_native_shell(command)
+    command = prepare_windows_shell_command(command)
     # 建立 pipe 收集子进程 stdout/stderr.
     kernel32 = get_kernel32()
     sa = SecurityAttr()
@@ -2137,37 +2182,37 @@ def _handle_exec_request(stream, header, restricted_token, workspace, stdin_byte
 
 
 def open_runner_write_stream(path: str):
-    """Open a sandbox upload destination with bounded Win32 sharing retries."""
+    """Open a sandbox upload with data-only access and bounded sharing retries."""
     if sys.platform != "win32":
         return open(path, "wb")
 
     import msvcrt
-    import pywintypes
-    import win32con
-    import win32file
 
+    path = os.fsdecode(path)
     if "\0" in path:
         raise ValueError("embedded null character")
+    kernel32 = get_kernel32()
+    synchronize, share_read_write = 0x00100000, 0x00000003
+    open_always, normal_attributes = 4, 0x00000080
+    invalid_handle = ctypes.c_void_p(-1).value
     delays = (0.02, 0.05, 0.1)
     for attempt in range(len(delays) + 1):
-        try:
-            handle = win32file.CreateFile(
-                path, win32con.GENERIC_WRITE, win32con.FILE_SHARE_READ | win32con.FILE_SHARE_WRITE,
-                None, win32con.OPEN_ALWAYS, win32con.FILE_ATTRIBUTE_NORMAL, None,
-            )
+        raw_handle = kernel32.CreateFileW(
+            path, const.FILE_WRITE_DATA | synchronize, share_read_write,
+            None, open_always, normal_attributes, None,
+        )
+        if raw_handle != invalid_handle:
             break
-        except pywintypes.error as exc:
-            # Permission denial is persistent. Only retry lock/sharing failures.
-            if exc.winerror not in {32, 33} or attempt == len(delays):
-                error = ctypes.WinError(exc.winerror)
-                error.filename = path
-                raise error from exc
-            time.sleep(delays[attempt])
-    raw_handle = handle.Detach()
+        winerror = ctypes.get_last_error()
+        if winerror not in {32, 33} or attempt == len(delays):
+            error = ctypes.WinError(winerror)
+            error.filename = path
+            raise error
+        time.sleep(delays[attempt])
     try:
         fd = msvcrt.open_osfhandle(raw_handle, os.O_WRONLY | os.O_BINARY | os.O_NOINHERIT)
     except BaseException:
-        win32file.CloseHandle(raw_handle)
+        kernel32.CloseHandle(raw_handle)
         raise
     try:
         os.ftruncate(fd, 0)
@@ -2255,6 +2300,100 @@ def _handle_list_dir_request(stream, header) -> None:
         })
     except Exception as exc:  # noqa: BLE001
         _send_error_response(stream, str(exc))
+
+
+def _is_reparse(metadata: os.stat_result) -> bool:
+    return bool(getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or stat.S_ISLNK(metadata.st_mode))
+
+
+def _search_file_entries(root: Path, pattern: str, exclude_patterns: list[str], check):
+    absolute = Path(os.path.abspath(root))
+    for directory in (*reversed(absolute.parents), absolute):
+        metadata = directory.lstat()
+        if not stat.S_ISDIR(metadata.st_mode) or _is_reparse(metadata):
+            raise NotADirectoryError(str(directory))
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        check()
+        try:
+            if _is_reparse(directory.lstat()):
+                continue
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    check()
+                    path = Path(entry.path)
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if _is_reparse(info):
+                        continue
+                    if stat.S_ISDIR(info.st_mode):
+                        pending.append(path)
+                        continue
+                    relative = str(path.relative_to(root))
+                    names = (entry.name, relative)
+                    if not stat.S_ISREG(info.st_mode) or not any(fnmatch.fnmatch(n, pattern) for n in names):
+                        continue
+                    if any(fnmatch.fnmatch(name, rule) for name in names for rule in exclude_patterns):
+                        continue
+                    yield path, info
+        except (FileNotFoundError, PermissionError):
+            if directory == root:
+                raise
+
+
+def _handle_search_files_request(stream, header, workspace: str) -> None:
+    pattern = header["pattern"]
+    excluded = header["exclude_patterns"]
+    if len(pattern) > 4096 or len(excluded) > 256 or any(len(rule) > 4096 for rule in excluded):
+        _send_response(stream, {"ok": False, "error": "limit_exceeded", "detail": "File search pattern limit"})
+        return
+    deadline = time.monotonic() + WINDOWS_SEARCH_TIMEOUT_SECONDS
+    next_peer_check = 0.0
+
+    def check():
+        nonlocal next_peer_check
+        now = time.monotonic()
+        if now >= deadline:
+            raise TimeoutError("File search timed out")
+        if now >= next_peer_check:
+            if _exec_peer_disconnected(stream):
+                raise ConnectionAbortedError("File search cancelled")
+            next_peer_check = now + 0.25
+
+    requested = Path(header["path"])
+    root = Path(os.path.abspath(Path(workspace) / requested))
+    items = []
+    size = len(b'{"ok": true, "items": []}')
+    try:
+        for path, info in _search_file_entries(root, pattern, excluded, check):
+            item = {
+                "name": path.name, "path": str(requested / path.relative_to(root)),
+                "size": info.st_size, "is_directory": False,
+                "modified_time": datetime.fromtimestamp(info.st_mtime).isoformat(),
+                "type": path.suffix or None,
+            }
+            size += len(json.dumps(item, ensure_ascii=False).encode("utf-8")) + (2 if items else 0)
+            if len(items) >= MAX_SEARCH_RESULTS or size > MAX_SEARCH_RESPONSE_BYTES:
+                _send_response(stream, {"ok": False, "error": "limit_exceeded", "detail": "File search result limit"})
+                return
+            items.append(item)
+    except ConnectionAbortedError:
+        return
+    except FileNotFoundError:
+        _send_response(stream, {"ok": False, "error": "not_found"})
+        return
+    except NotADirectoryError:
+        _send_response(stream, {"ok": False, "error": "not_a_directory"})
+        return
+    except OSError as exc:
+        _send_error_response(stream, str(exc))
+        return
+    items.sort(key=lambda item: item["path"])
+    _send_response(stream, {"ok": True, "items": items})
 
 
 if __name__ == "__main__":  # pragma: no cover - runner 入口

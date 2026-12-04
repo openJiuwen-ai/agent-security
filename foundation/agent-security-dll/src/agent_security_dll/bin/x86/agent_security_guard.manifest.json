@@ -1,0 +1,22 @@
+{
+  "protocol": 6,
+  "architecture": "x86",
+  "platform": "windows",
+  "host_architecture": "x64",
+  "target_architectures": [
+    "x64",
+    "x86"
+  ],
+  "capabilities": [
+    "file",
+    "process",
+    "network",
+    "soft_delete",
+    "operation_results",
+    "standalone_recovery",
+    "standalone_dns_guard"
+  ],
+  "hook_backend": "detours",
+  "detours_commit": "e4bfd6b03e50de46b47abfbd1e46b384f0c5f833",
+  "sha256": "b33535e42a76e6ec45db3c7721ea9a8322e54ebdc17476674ea20b4256a33b41"
+}

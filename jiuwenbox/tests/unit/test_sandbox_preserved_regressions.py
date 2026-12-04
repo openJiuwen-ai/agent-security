@@ -1,8 +1,10 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Already implemented ACL, soft-delete and opt-in auth boundaries stay intact."""
+"""Verify ACL, soft-delete and HTTP authentication boundaries."""
 # pylint: disable=protected-access
 # The bounded walker is tested without invoking DACL mutation entrypoints.
 import sys
+from contextlib import asynccontextmanager
+from importlib import import_module
 from unittest.mock import Mock
 
 import pytest
@@ -60,7 +62,8 @@ def test_readable_program_files_dll_does_not_require_rewriting_its_dacl(tmp_path
     (None, None, 200), ('', None, 200), ('secret', None, 401),
     ('secret', 'Bearer wrong', 401), ('secret', 'Bearer secret', 200),
 ])
-def test_box_http_auth_remains_opt_in(monkeypatch, expected_token, provided, status):
+def test_box_http_auth_remains_opt_in_on_posix(monkeypatch, expected_token, provided, status):
+    monkeypatch.setattr(sys, "platform", "linux")
     if expected_token is None:
         monkeypatch.delenv('JIUWENBOX_API_TOKEN', raising=False)
     else:
@@ -75,3 +78,44 @@ def test_box_http_auth_remains_opt_in(monkeypatch, expected_token, provided, sta
     with TestClient(app) as client:
         response = client.get('/probe', headers={'Authorization': provided} if provided else {})
     assert response.status_code == status
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows service requirements")
+def test_windows_box_requires_token_before_starting(monkeypatch):
+    module = import_module("jiuwenbox.server.app")
+    from jiuwenbox.server import launcher
+
+    monkeypatch.delenv("JIUWENBOX_API_TOKEN", raising=False)
+    monkeypatch.setenv("JIUWENBOX_LISTEN", "http://127.0.0.1:8321")
+    backend = Mock(side_effect=AssertionError("backend started before credential validation"))
+    monkeypatch.setattr(module, "_service_lifespan", backend)
+
+    assert launcher.main([]) == 2
+    with pytest.raises(ValueError, match="requires JIUWENBOX_API_TOKEN"), TestClient(module.create_app()):
+        pytest.fail("service started")
+    backend.assert_not_called()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows service requirements")
+def test_windows_box_auth_and_origin_apply_to_real_routes(monkeypatch):
+    module = import_module("jiuwenbox.server.app")
+    monkeypatch.setenv("JIUWENBOX_API_TOKEN", "test-service-credential")
+    monkeypatch.setenv("JIUWENBOX_CORS_ORIGINS", "https://trusted.example")
+
+    @asynccontextmanager
+    async def backend(_application, _startup):
+        assert module.os.environ.get("JIUWENBOX_API_TOKEN") is None
+        yield
+
+    monkeypatch.setattr(module, "_service_lifespan", backend)
+    app = module.create_app()
+    with TestClient(app) as client:
+        assert client.get("/health").status_code == 401
+        headers = {"Authorization": "Bearer test-service-credential"}
+        assert client.get("/health", headers=headers).status_code == 200
+        assert client.get("/health", headers={**headers, "Origin": "https://untrusted.example"}).status_code == 403
+        allowed = client.get("/health", headers={**headers, "Origin": "https://trusted.example"})
+        assert allowed.status_code == 200
+        assert allowed.headers["Access-Control-Allow-Origin"] == "https://trusted.example"
+        assert client.get("/health", headers={**headers, "Origin": "http://testserver"}).status_code == 200
+    assert app.state.api_token is None

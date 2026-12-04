@@ -1,5 +1,3 @@
-# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-
 """HTTP-aware inference privacy proxy with path-based routing.
 
 Supports multiple target endpoints through path prefix routing:
@@ -17,12 +15,13 @@ Features:
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import re
 import ssl
 from dataclasses import dataclass, field
 from typing import Callable
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 from jiuwenbox.logging_config import configure_logging
 
@@ -33,12 +32,27 @@ logger = logging.getLogger(__name__)
 PLACEHOLDER = "<placeholder>"
 
 
+def _prefix_matches_path(prefix: str, path: str) -> bool:
+    """Whether ``path`` falls under ``prefix`` on a segment boundary.
+
+    ``/api`` matches ``/api`` and ``/api/chat`` but *not* ``/api-v2/chat``.
+    """
+    if not prefix:
+        return True
+    if path == prefix:
+        return True
+    return path.startswith(prefix + "/")
+
+
 @dataclass
 class ProxyRoute:
     path_prefix: str
     target_endpoint: str
     api_key: str = ""
     skip_cert_verify: bool = False
+    basic_username: str = ""
+    basic_password: str = field(default="", repr=False)
+    basic_password_file: str = ""
     _target_host: str = ""
     _target_port: int = 0
     _use_tls: bool = False
@@ -164,33 +178,43 @@ class InferencePrivacyProxy:
 
     def _match_route(self, path: str) -> ProxyRoute | None:
         """Match request path to the longest matching enabled route.
-        
-        Longest-prefix matching ensures specific routes take precedence
-        over generic routes that could incorrectly match due to string
-        prefix collision (e.g., '/api' matching '/api-v2/chat').
-        
-        With single-level path_prefix requirement:
-        - '/api' matches '/api/chat' and '/api-v2/chat' (string prefix)
-        - '/api-v2' matches '/api-v2/chat' (longer, more specific)
-        - Request '/api-v2/chat' -> matches '/api-v2' (len=6) not '/api' (len=4)
-        
+
+        Matching is done on **path-segment boundaries**, not on raw string
+        prefixes. A plain ``str.startswith`` lets ``/api`` claim
+        ``/api-v2/chat``: the request is then rewritten to ``-v2/chat`` and
+        forwarded to the wrong upstream with the wrong API key. Treating
+        ``/api`` and ``/api/chat`` as matches while rejecting ``/api-v2``
+        is what callers expect from a "path prefix".
+
+        Longest-prefix wins, so ``/api-v2`` beats ``/api`` when both are
+        registered and the request is ``/api-v2/chat``.
+
+        Query strings and fragments are not part of the path: ``/api?x=1``
+        must match the ``/api`` route just like ``/api`` does, and
+        ``/api/chat?x=1`` must match ``/api`` (never 404 on a route root).
+
         Args:
             path: Request path to match
-            
+
         Returns:
             ProxyRoute with longest matching prefix, or None if no match
+
         """
-        path = path.rstrip("/")
+        path = urlsplit(path).path.rstrip("/")
         best_match = None
         best_length = 0
-        
+
         for route in self.config.routes:
-            if path.startswith(route.path_prefix) and self.is_route_enabled(route.path_prefix):
-                prefix_len = len(route.path_prefix)
-                if prefix_len > best_length:
-                    best_match = route
-                    best_length = prefix_len
-        
+            prefix = route.path_prefix
+            if not self.is_route_enabled(prefix):
+                continue
+            if not _prefix_matches_path(prefix, path):
+                continue
+            prefix_len = len(prefix)
+            if prefix_len > best_length:
+                best_match = route
+                best_length = prefix_len
+
         return best_match
 
     def match_route(self, path: str) -> ProxyRoute | None:
@@ -199,13 +223,25 @@ class InferencePrivacyProxy:
 
     @staticmethod
     def _rewrite_path(path: str, route: ProxyRoute) -> str:
-        """Rewrite request path by stripping prefix and adding target base path."""
-        path = path.rstrip("/")
-        stripped = path[len(route.path_prefix):]
-        
+        """Rewrite request path by stripping prefix and adding target base path.
+
+        The query string / fragment travel with the request and are appended
+        back after the prefix swap, so ``/openai?version=1`` against a route
+        with target base path ``/v1`` becomes ``/v1?version=1`` rather than
+        losing the query.
+        """
+        parsed = urlsplit(path)
+        suffix = parsed.path.rstrip("/")
+        if parsed.query:
+            suffix += "?" + parsed.query
+        if parsed.fragment:
+            suffix += "#" + parsed.fragment
+
+        stripped = suffix[len(route.path_prefix):]
+
         if not stripped:
             return route.target_base_path or "/"
-        
+
         if route.target_base_path:
             return route.target_base_path + stripped
         return stripped
@@ -215,12 +251,19 @@ class InferencePrivacyProxy:
         return self._rewrite_path(path, route)
 
     def _inject_api_key(self, headers: bytes, route: ProxyRoute) -> bytes:
-        """Inject API key into headers (wildcard replacement).
+        """Inject auth credentials into headers.
 
-        Replaces ANY existing key with configured key:
-        - Authorization: Bearer <any-key> -> Authorization: Bearer {route.api_key}
-        - X-Api-Key: <any-key> -> X-Api-Key: {route.api_key}
+        Dispatches by route auth scheme:
+        - Basic route (``basic_username`` set): overwrite any existing
+          ``Authorization`` (case-insensitive) with the configured Basic header,
+          adding it when absent. ``X-Api-Key`` and other headers are untouched.
+        - api_key route: wildcard-replace ``Authorization: Bearer <any>`` and
+          ``X-Api-Key: <any>`` (existing behavior, unchanged).
+        - Neither configured: pass through unchanged.
         """
+        if route.basic_username:
+            return self._inject_basic_auth(headers, route)
+
         if not route.api_key:
             return headers
 
@@ -244,6 +287,29 @@ class InferencePrivacyProxy:
             self._log(f"Injected API key for route '{route.path_prefix}'")
 
         return result.encode()
+
+    def _inject_basic_auth(self, headers: bytes, route: ProxyRoute) -> bytes:
+        """Inject HTTP Basic ``Authorization`` header for a Basic route.
+
+        Removes any existing ``Authorization`` header (case-insensitive, any
+        scheme — Bearer / Basic / other) and appends a single
+        ``Authorization: Basic <base64(user:pass)>`` header. If no
+        ``Authorization`` is present the header is added. Other headers (e.g.
+        ``X-Api-Key``) are preserved untouched. The credential value is never
+        logged.
+        """
+        credential = base64.b64encode(
+            f"{route.basic_username}:{route.basic_password}".encode("utf-8")
+        ).decode("ascii")
+
+        lines = headers.decode(errors="replace").split("\r\n")
+        # Drop every existing Authorization header (case-insensitive) so the
+        # upstream receives exactly one, regardless of what the client sent.
+        filtered = [line for line in lines if not line.lower().startswith("authorization:")]
+        filtered.append(f"Authorization: Basic {credential}")
+
+        self._log(f"Injected Basic auth for route '{route.path_prefix}'")
+        return "\r\n".join(filtered).encode()
 
     def inject_api_key(self, headers: bytes, route: ProxyRoute) -> bytes:
         """Public wrapper for API key header injection."""
@@ -293,14 +359,19 @@ class InferencePrivacyProxy:
             route = self._match_route(original_path)
             if route is None:
                 self._log(f"[{conn_id}] No route matched for path: {original_path}")
+                # Content-Length 必须与实际写出的字节数一致:路径长度不定,且
+                # original_path 可含非 ASCII(decode(errors="replace") 的产物),
+                # len() 数的是码点、encode() 写的是 UTF-8 字节,二者不等会让
+                # keep-alive 连接的后续字节被错切成下一条响应。
+                error_body = f"No route matched: {original_path}"
+                error_body_bytes = error_body.encode()
                 error_response = (
                     "HTTP/1.1 404 Not Found\r\n"
                     "Content-Type: text/plain\r\n"
-                    "Content-Length: 20\r\n"
+                    f"Content-Length: {len(error_body_bytes)}\r\n"
                     "\r\n"
-                    f"No route matched: {original_path}"
-                )
-                client_writer.write(error_response.encode())
+                ).encode() + error_body_bytes
+                client_writer.write(error_response)
                 await client_writer.drain()
                 return
 
@@ -383,14 +454,17 @@ class InferencePrivacyProxy:
         except Exception as e:
             self._log(f"[{conn_id}] Error: {e}")
             try:
-                error_response = (
+                # Content-Length 是字节数：异常文本常含非 ASCII（本地化系统消息、
+                # 目标主机名），按字符数写会截断/污染后续帧。
+                error_body = f"{e}".encode("utf-8", "replace")
+                error_head = (
                     "HTTP/1.1 502 Bad Gateway\r\n"
-                    "Content-Type: text/plain\r\n"
-                    f"Content-Length: {len(str(e))}\r\n"
+                    "Content-Type: text/plain; charset=utf-8\r\n"
+                    f"Content-Length: {len(error_body)}\r\n"
+                    "Connection: close\r\n"
                     "\r\n"
-                    f"{e}"
                 )
-                client_writer.write(error_response.encode())
+                client_writer.write(error_head.encode("ascii") + error_body)
                 await client_writer.drain()
             except Exception as exc:
                 logger.debug("[%s] Failed to send error response: %s", conn_id, exc)

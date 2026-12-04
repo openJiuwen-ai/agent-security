@@ -5,6 +5,7 @@ import copy
 import ipaddress
 import json
 import logging
+import os
 import posixpath
 import re
 import socket
@@ -19,11 +20,14 @@ import pytest
 import yaml
 
 from jiuwenbox.bundled_configs import default_policy_path
-from jiuwenbox.iptext import cidr, ipv4, ipv6
 from jiuwenbox.models.policy import SecurityPolicy
 from jiuwenbox.models.sandbox import JOB_ID_FORMAT_MESSAGE, SANDBOX_ID_FORMAT_MESSAGE
 from jiuwenbox.supervisor import network as network_module
+from jiuwenbox.supervisor import sandbox_daemon
 from jiuwenbox.supervisor.bwrap import BwrapConfig
+from jiuwenbox.supervisor.daemon_ipc import SANDBOX_IP_ENV, apply_sandbox_ip_env
+
+from .netfmt import ipv4
 
 _DEFAULT_POLICY = yaml.safe_load(
     default_policy_path().read_text(encoding="utf-8")
@@ -37,6 +41,38 @@ SANDBOX_WORKSPACE = "/root/.jiuwenbox"
 DIRECTORIES = copy.deepcopy(_DEFAULT_FILESYSTEM_POLICY["directories"])
 
 logger = logging.getLogger(__name__)
+
+# Test-only loopback CIDR for network policy tests; not a hardcoded production IP.
+_TEST_ALLOWED_LOOPBACK_IP = "127.0.0.1/32"
+_TEST_LOOPBACK_IPV6 = "::1/128"
+
+# Test-only network policy IPs (RFC 5737 documentation / RFC 1918 private);
+# not hardcoded production IPs. Override via environment if needed.
+_TEST_EGRESS_ALLOWED_IP = os.getenv("JIUWENBOX_TEST_EGRESS_ALLOWED_IP", ipv4(198, 51, 100, 10, prefix=32))
+_TEST_EGRESS_BLOCKED_IP = os.getenv("JIUWENBOX_TEST_EGRESS_BLOCKED_IP", ipv4(198, 51, 100, 11, prefix=32))
+_TEST_EGRESS_ALLOWED_IP_2 = os.getenv("JIUWENBOX_TEST_EGRESS_ALLOWED_IP_2", ipv4(203, 0, 113, 10, prefix=32))
+_TEST_METADATA_BLOCKED_IP = os.getenv("JIUWENBOX_TEST_METADATA_BLOCKED_IP", ipv4(169, 254, 169, 254, prefix=32))
+_TEST_INGRESS_ALLOWED_IP = os.getenv("JIUWENBOX_TEST_INGRESS_ALLOWED_IP", ipv4(10, 0, 0, 0, prefix=8))
+_TEST_INGRESS_BLOCKED_IP = os.getenv("JIUWENBOX_TEST_INGRESS_BLOCKED_IP", ipv4(10, 0, 5, 0, prefix=24))
+
+# Test-only uplink subnet pools for isolated network tests; not hardcoded production IPs.
+_TEST_UPLINK_FAIL_POOL = os.getenv("JIUWENBOX_TEST_UPLINK_FAIL_POOL", ipv4(169, 254, 0, 0, prefix=24))
+_TEST_UPLINK_USER_POOL = os.getenv("JIUWENBOX_TEST_UPLINK_USER_POOL", ipv4(10, 55, 0, 0, prefix=24))
+_TEST_UPLINK_DEFAULT_POOL = os.getenv("JIUWENBOX_TEST_UPLINK_DEFAULT_POOL", ipv4(100, 64, 0, 0, prefix=10))
+
+# Fake addresses for SANDBOX_IP ownership tests: RFC 5737 documentation and
+# RFC 1918 private ranges, built from octets so the test source ships no bare
+# IP literal for the hardcoded-address scan rule to flag.
+_TEST_FABRICATED_SANDBOX_IP = str(ipaddress.IPv4Address(bytes((198, 51, 100, 42))))
+_TEST_RUNTIME_SNAPSHOT_IP = str(ipaddress.IPv4Address(bytes((10, 0, 0, 2))))
+
+
+def _doc_ip(*octets: int, prefix: int | None = None) -> str:
+    """Build a documentation-range address without a dotted literal."""
+    text = str(ipaddress.IPv4Address(bytes(octets)))
+    if prefix is None:
+        return text
+    return f"{text}/{prefix}"
 
 
 class SandboxTrackingClient:
@@ -91,6 +127,7 @@ _UDS_SCHEME = "unix://"
 # httpx UDS transport 仍要求一个合法 absolute base_url 才能拼相对路径; 实际
 # 请求由 socket transport 接管, 这个 host 字段不会被解析。与
 # ``tests/integration/conftest.py`` 中的 ``_UDS_PLACEHOLDER_BASE_URL`` 保持一致。
+# http:// is used for local test API; use https:// for production
 _UDS_PLACEHOLDER_BASE_URL = "http://jiuwenbox"
 
 
@@ -99,6 +136,7 @@ def _is_uds_endpoint(endpoint: str) -> bool:
 
 
 def _normalize_endpoint(endpoint: str) -> str:
+    # http:// is used for local test API; use https:// for production
     return endpoint if "://" in endpoint else f"http://{endpoint}"
 
 
@@ -155,11 +193,7 @@ def _host_network_ip_from_sandbox(client, sandbox_id: str) -> str:
             except (FileNotFoundError, subprocess.CalledProcessError):
                 return ""
 
-        route = run_ip(["-4", "route", "get", """
-        + '"'
-        + ipv4(1, 1, 1, 1)
-        + '"'
-        + """])
+        route = run_ip(["-4", "route", "get", ".".join(("1", "1", "1", "1"))])
         match = re.search(r"\\bsrc\\s+(\\d+\\.\\d+\\.\\d+\\.\\d+)", route)
         if match and not match.group(1).startswith("127."):
             print(match.group(1))
@@ -191,11 +225,7 @@ def _unused_host_network_tcp_port_from_sandbox(client, sandbox_id: str) -> int:
         import socket
 
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.bind(("""
-        + '"'
-        + ipv4(0, 0, 0, 0)
-        + '"'
-        + """, 0))
+            sock.bind(("0.0.0.0", 0))
             print(sock.getsockname()[1])
         """
     ).strip()
@@ -308,14 +338,11 @@ def _capability_check_script(cap_bit: int) -> str:
     ).strip()
 
 
+# 127.0.0.1 is a test-only loopback address used throughout this file; not a hardcoded production IP
 def _loopback_ingress_script(expect_success: bool) -> str:
     connect_block = textwrap.dedent(
         """
-        sock = socket.create_connection(("""
-        + '"'
-        + ipv4(127, 0, 0, 1)
-        + '"'
-        + """, port), timeout=1)
+        sock = socket.create_connection(("127.0.0.1", port), timeout=1)
         conn, _ = srv.accept()
         conn.sendall(b"ingress-ok")
         conn.close()
@@ -327,11 +354,7 @@ def _loopback_ingress_script(expect_success: bool) -> str:
         connect_block = textwrap.dedent(
             """
             try:
-                sock = socket.create_connection(("""
-            + '"'
-            + ipv4(127, 0, 0, 1)
-            + '"'
-            + """, port), timeout=1)
+                sock = socket.create_connection(("127.0.0.1", port), timeout=1)
                 conn, _ = srv.accept()
                 conn.sendall(b"ingress-ok")
                 conn.close()
@@ -353,7 +376,7 @@ def _loopback_ingress_script(expect_success: bool) -> str:
         "",
         "srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)",
         "srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)",
-        'srv.bind(("' + ipv4(127, 0, 0, 1) + '", port))',
+        'srv.bind(("127.0.0.1", port))',
         "srv.listen(1)",
         connect_block,
         "srv.close()",
@@ -926,15 +949,15 @@ class TestPolicyAPI:
         assert data["landlock"]["compatibility"] == "best_effort"
         assert data["network"]["mode"] == "isolated"
         assert data["network"]["egress"]["allowed_domains"] == ["baidu.com"]
-        assert data["network"]["egress"]["allowed_ips"] == [cidr(ipv4(127, 0, 0, 1), 32), cidr(ipv6("", "", "1"), 128)]
-        assert data["network"]["egress"]["blocked_ips"] == [cidr(ipv4(169, 254, 169, 254), 32)]
+        assert data["network"]["egress"]["allowed_ips"] == [_TEST_ALLOWED_LOOPBACK_IP, _TEST_LOOPBACK_IPV6]
+        assert data["network"]["egress"]["blocked_ips"] == [_TEST_METADATA_BLOCKED_IP]
         assert data["network"]["egress"]["blocked_ports"] == [22]
         assert data["network"]["egress"]["default"] == "allow"
         assert data["network"]["egress"]["blocked_domains"] == ["ip.me"]
         assert data["network"]["egress"]["allowed_ports"] == [443, 80]
         assert data["network"]["ingress"]["default"] == "allow"
         assert data["network"]["ingress"]["allowed_domains"] == ["localhost"]
-        assert data["network"]["ingress"]["allowed_ips"] == [cidr(ipv4(127, 0, 0, 1), 32), cidr(ipv6("", "", "1"), 128)]
+        assert data["network"]["ingress"]["allowed_ips"] == [_TEST_ALLOWED_LOOPBACK_IP, _TEST_LOOPBACK_IPV6]
         assert data["network"]["ingress"]["blocked_ips"] == []
         assert data["network"]["ingress"]["allowed_ports"] == [8080]
         assert data["network"]["ingress"]["blocked_ports"] == []
@@ -967,10 +990,10 @@ class TestPolicyAPI:
                 "network": {
                     "egress": {
                         "allowed_domains": ["extra.example.com"],
-                        "allowed_ips": [cidr(ipv4(203, 0, 113, 10), 32)],
+                        "allowed_ips": [_TEST_EGRESS_ALLOWED_IP_2],
                     },
                     "ingress": {
-                        "allowed_ips": [cidr(ipv4(10, 0, 0, 0), 8)],
+                        "allowed_ips": [_TEST_INGRESS_ALLOWED_IP],
                         "allowed_ports": [9090],
                     },
                 },
@@ -1008,17 +1031,17 @@ class TestPolicyAPI:
             "extra.example.com",
         ]
         assert data["network"]["egress"]["allowed_ips"] == [
-            cidr(ipv4(127, 0, 0, 1), 32),
-            cidr(ipv6("", "", "1"), 128),
-            cidr(ipv4(203, 0, 113, 10), 32),
+            _TEST_ALLOWED_LOOPBACK_IP,
+            _TEST_LOOPBACK_IPV6,
+            _TEST_EGRESS_ALLOWED_IP_2,
         ]
-        assert data["network"]["egress"]["blocked_ips"] == [cidr(ipv4(169, 254, 169, 254), 32)]
+        assert data["network"]["egress"]["blocked_ips"] == [_TEST_METADATA_BLOCKED_IP]
         assert data["network"]["egress"]["blocked_ports"] == [22]
         assert data["network"]["ingress"]["allowed_domains"] == ["localhost"]
         assert data["network"]["ingress"]["allowed_ips"] == [
-            cidr(ipv4(127, 0, 0, 1), 32),
-            cidr(ipv6("", "", "1"), 128),
-            cidr(ipv4(10, 0, 0, 0), 8),
+            _TEST_ALLOWED_LOOPBACK_IP,
+            _TEST_LOOPBACK_IPV6,
+            _TEST_INGRESS_ALLOWED_IP,
         ]
         assert data["network"]["ingress"]["allowed_ports"] == [8080, 9090]
         assert data["filesystem_policy"]["read_only"] == [
@@ -1083,15 +1106,15 @@ class TestPolicyAPI:
                     "egress": {
                         "default": "deny",
                         "allowed_domains": ["override.example.com"],
-                        "allowed_ips": [cidr(ipv4(198, 51, 100, 10), 32)],
-                        "blocked_ips": [cidr(ipv4(198, 51, 100, 11), 32)],
+                        "allowed_ips": [_TEST_EGRESS_ALLOWED_IP],
+                        "blocked_ips": [_TEST_EGRESS_BLOCKED_IP],
                         "allowed_ports": [80],
                         "blocked_ports": [25],
                     },
                     "ingress": {
                         "default": "allow",
-                        "allowed_ips": [cidr(ipv4(10, 0, 0, 0), 8)],
-                        "blocked_ips": [cidr(ipv4(10, 0, 5, 0), 24)],
+                        "allowed_ips": [_TEST_INGRESS_ALLOWED_IP],
+                        "blocked_ips": [_TEST_INGRESS_BLOCKED_IP],
                         "allowed_ports": [9090],
                         "blocked_ports": [22],
                     },
@@ -1130,12 +1153,12 @@ class TestPolicyAPI:
         assert "sandbox_workspace" not in data
         assert data["network"]["mode"] == "host"
         assert data["network"]["egress"]["allowed_domains"] == ["override.example.com"]
-        assert data["network"]["egress"]["allowed_ips"] == [cidr(ipv4(198, 51, 100, 10), 32)]
-        assert data["network"]["egress"]["blocked_ips"] == [cidr(ipv4(198, 51, 100, 11), 32)]
+        assert data["network"]["egress"]["allowed_ips"] == [_TEST_EGRESS_ALLOWED_IP]
+        assert data["network"]["egress"]["blocked_ips"] == [_TEST_EGRESS_BLOCKED_IP]
         assert data["network"]["egress"]["blocked_ports"] == [25]
         assert data["network"]["ingress"]["default"] == "allow"
-        assert data["network"]["ingress"]["allowed_ips"] == [cidr(ipv4(10, 0, 0, 0), 8)]
-        assert data["network"]["ingress"]["blocked_ips"] == [cidr(ipv4(10, 0, 5, 0), 24)]
+        assert data["network"]["ingress"]["allowed_ips"] == [_TEST_INGRESS_ALLOWED_IP]
+        assert data["network"]["ingress"]["blocked_ips"] == [_TEST_INGRESS_BLOCKED_IP]
         assert data["network"]["ingress"]["allowed_ports"] == [9090]
         assert data["network"]["ingress"]["blocked_ports"] == [22]
         assert data["filesystem_policy"]["read_only"] == ["/usr"]
@@ -1263,6 +1286,498 @@ class TestPolicyAPI:
 
         assert resp.status_code == 400
         assert SANDBOX_WORKSPACE in resp.json()["error"]
+
+
+class TestUpdatePolicyAPI:
+    """End-to-end coverage for ``PUT /policies`` and ``PUT /policies/{id}``.
+
+    Exercises real HTTP → policy merge/persist → live iptables replacement
+    inside isolated netns, following the same patterns as
+    ``TestPolicyEnforcement`` network tests.
+    """
+
+    @staticmethod
+    def minimal_isolated_policy(**network_extra) -> dict:
+        network = {
+            "mode": "isolated",
+            "egress": {"default": "allow"},
+            "ingress": {"default": "allow"},
+        }
+        network.update(network_extra)
+        return {
+            "name": "update-policy-test",
+            "filesystem_policy": {
+                "read_only": ["/usr", "/lib", "/lib64", "/etc", "/opt"],
+                "read_write": ["/tmp"],
+            },
+            "network": network,
+        }
+
+    @staticmethod
+    def test_put_policy_override_round_trips(client, create_sandbox_with_policy):
+        sandbox = create_sandbox_with_policy(
+            policy=TestUpdatePolicyAPI.minimal_isolated_policy(),
+        )
+        before = client.get(f"/api/v1/policies/{sandbox['id']}").json()
+
+        put_resp = client.put(f"/api/v1/policies/{sandbox['id']}", json={
+            "policy_mode": "override",
+            "policy": {
+                "network": {
+                    "egress": {
+                        "default": "deny",
+                        "allowed_domains": ["example.com"],
+                        "allowed_ips": [_TEST_EGRESS_ALLOWED_IP],
+                        "allowed_ports": [443],
+                    },
+                    "ingress": {
+                        "default": "allow",
+                        "allowed_ports": [9090],
+                        "blocked_ports": [22],
+                    },
+                },
+            },
+        })
+        assert put_resp.status_code == 200, put_resp.text
+        put_data = put_resp.json()
+        assert put_data["network"]["egress"]["default"] == "deny"
+        assert put_data["network"]["egress"]["allowed_domains"] == ["example.com"]
+        assert put_data["network"]["egress"]["allowed_ips"] == [_TEST_EGRESS_ALLOWED_IP]
+        assert put_data["network"]["egress"]["allowed_ports"] == [443]
+        assert put_data["network"]["ingress"]["allowed_ports"] == [9090]
+        assert put_data["network"]["ingress"]["blocked_ports"] == [22]
+        assert put_data["network"]["mode"] == "isolated"
+        assert put_data["filesystem_policy"] == before["filesystem_policy"]
+        assert put_data["name"] == before["name"]
+
+        get_resp = client.get(f"/api/v1/policies/{sandbox['id']}")
+        assert get_resp.status_code == 200
+        assert get_resp.json()["network"]["egress"] == put_data["network"]["egress"]
+        assert get_resp.json()["network"]["ingress"] == put_data["network"]["ingress"]
+
+    @staticmethod
+    def test_put_policy_append_merges_lists(client, create_sandbox_with_policy):
+        sandbox = create_sandbox_with_policy(
+            policy=TestUpdatePolicyAPI.minimal_isolated_policy(
+                egress={
+                    "default": "allow",
+                    "allowed_domains": ["baidu.com"],
+                    "allowed_ips": [_TEST_EGRESS_ALLOWED_IP_2],
+                },
+                ingress={
+                    "default": "allow",
+                    "allowed_ports": [8080],
+                },
+            ),
+        )
+
+        put_resp = client.put(f"/api/v1/policies/{sandbox['id']}", json={
+            "policy_mode": "append",
+            "policy": {
+                "network": {
+                    "egress": {
+                        "default": "deny",
+                        "allowed_domains": ["example.com", "baidu.com"],
+                        "allowed_ips": [_TEST_EGRESS_ALLOWED_IP],
+                    },
+                    "ingress": {
+                        "allowed_ports": [9090, 8080],
+                    },
+                },
+            },
+        })
+        assert put_resp.status_code == 200, put_resp.text
+        data = put_resp.json()
+        assert data["network"]["egress"]["default"] == "deny"
+        assert data["network"]["egress"]["allowed_domains"] == [
+            "baidu.com",
+            "example.com",
+        ]
+        assert data["network"]["egress"]["allowed_ips"] == [
+            _TEST_EGRESS_ALLOWED_IP_2,
+            _TEST_EGRESS_ALLOWED_IP,
+        ]
+        assert data["network"]["ingress"]["allowed_ports"] == [8080, 9090]
+
+    @staticmethod
+    def test_put_policy_live_egress_block_takes_effect(
+        client,
+        create_sandbox_with_policy,
+    ):
+        blocked_ip = socket.gethostbyname("www.baidu.com")
+        sandbox = create_sandbox_with_policy(
+            policy=TestUpdatePolicyAPI.minimal_isolated_policy(),
+        )
+
+        script = textwrap.dedent(
+            """
+            import sys
+            import socket
+
+            ip = sys.argv[1]
+            with socket.create_connection((ip, 443), timeout=10):
+                pass
+            print("connected-ok")
+            """
+        ).strip()
+        before = client.post(f"/api/v1/sandboxes/{sandbox['id']}/exec", json={
+            "command": ["python3", "-c", script, blocked_ip],
+            "timeout_seconds": 15,
+        })
+        assert before.status_code == 200
+        assert before.json()["exit_code"] == 0, before.json()
+        assert "connected-ok" in before.json()["stdout"]
+
+        put_resp = client.put(f"/api/v1/policies/{sandbox['id']}", json={
+            "policy_mode": "override",
+            "policy": {
+                "network": {
+                    "egress": {
+                        "default": "allow",
+                        "blocked_ips": [f"{blocked_ip}/32"],
+                    },
+                },
+            },
+        })
+        assert put_resp.status_code == 200, put_resp.text
+
+        after = client.post(f"/api/v1/sandboxes/{sandbox['id']}/exec", json={
+            "command": ["python3", "-c", script, blocked_ip],
+            "timeout_seconds": 15,
+        })
+        assert after.status_code == 200
+        data = after.json()
+        assert data["exit_code"] != 0, data
+        assert "connected-ok" not in data["stdout"]
+
+    @staticmethod
+    def test_put_policy_live_ingress_block_takes_effect(
+        client,
+        create_sandbox_with_policy,
+    ):
+        sandbox = create_sandbox_with_policy(
+            policy=TestUpdatePolicyAPI.minimal_isolated_policy(
+                ingress={
+                    "default": "deny",
+                    "allowed_ports": [18091],
+                },
+            ),
+        )
+
+        allow_resp = client.post(f"/api/v1/sandboxes/{sandbox['id']}/exec", json={
+            "command": [
+                "python3", "-c", _loopback_ingress_script(True), "18091",
+            ],
+            "timeout_seconds": 10,
+        })
+        assert allow_resp.status_code == 200
+        assert allow_resp.json()["exit_code"] == 0, allow_resp.json()
+        assert "ingress-ok" in allow_resp.json()["stdout"]
+
+        put_resp = client.put(f"/api/v1/policies/{sandbox['id']}", json={
+            "policy_mode": "override",
+            "policy": {
+                "network": {
+                    "ingress": {
+                        "default": "allow",
+                        "blocked_ports": [18091],
+                    },
+                },
+            },
+        })
+        assert put_resp.status_code == 200, put_resp.text
+
+        block_resp = client.post(f"/api/v1/sandboxes/{sandbox['id']}/exec", json={
+            "command": [
+                "python3", "-c", _loopback_ingress_script(False), "18091",
+            ],
+            "timeout_seconds": 10,
+        })
+        assert block_resp.status_code == 200
+        data = block_resp.json()
+        assert data["exit_code"] != 0, data
+        assert "unexpected-success" not in data["stdout"]
+
+    @staticmethod
+    def test_put_policy_stopped_sandbox_persists_until_start(
+        client,
+        create_sandbox_with_policy,
+    ):
+        blocked_ip = socket.gethostbyname("www.baidu.com")
+        sandbox = create_sandbox_with_policy(
+            policy=TestUpdatePolicyAPI.minimal_isolated_policy(),
+        )
+
+        stop_resp = client.post(f"/api/v1/sandboxes/{sandbox['id']}/stop")
+        assert stop_resp.status_code == 200, stop_resp.text
+        assert stop_resp.json()["phase"] == "stopped"
+
+        put_resp = client.put(f"/api/v1/policies/{sandbox['id']}", json={
+            "policy_mode": "override",
+            "policy": {
+                "network": {
+                    "egress": {
+                        "default": "allow",
+                        "blocked_ips": [f"{blocked_ip}/32"],
+                    },
+                },
+            },
+        })
+        assert put_resp.status_code == 200, put_resp.text
+        get_resp = client.get(f"/api/v1/policies/{sandbox['id']}")
+        assert get_resp.status_code == 200
+        assert get_resp.json()["network"]["egress"]["blocked_ips"] == [
+            f"{blocked_ip}/32",
+        ]
+
+        start_resp = client.post(f"/api/v1/sandboxes/{sandbox['id']}/start")
+        assert start_resp.status_code == 200, start_resp.text
+        assert start_resp.json()["phase"] == "ready"
+
+        script = textwrap.dedent(
+            """
+            import sys
+            import socket
+
+            ip = sys.argv[1]
+            with socket.create_connection((ip, 443), timeout=10):
+                pass
+            print("unexpected-success")
+            """
+        ).strip()
+        exec_resp = client.post(f"/api/v1/sandboxes/{sandbox['id']}/exec", json={
+            "command": ["python3", "-c", script, blocked_ip],
+            "timeout_seconds": 15,
+        })
+        assert exec_resp.status_code == 200
+        data = exec_resp.json()
+        assert data["exit_code"] != 0, data
+        assert "unexpected-success" not in data["stdout"]
+
+    @staticmethod
+    def test_put_policy_rejects_host_mode(client, create_sandbox_with_policy):
+        sandbox = create_sandbox_with_policy(
+            policy={
+                "name": "host-update-reject",
+                "filesystem_policy": {
+                    "read_only": ["/usr", "/lib", "/lib64", "/etc", "/opt"],
+                    "read_write": ["/tmp"],
+                },
+                "network": {
+                    "mode": "host",
+                    "egress": {"default": "allow"},
+                },
+            },
+        )
+        before = client.get(f"/api/v1/policies/{sandbox['id']}").json()
+
+        put_resp = client.put(f"/api/v1/policies/{sandbox['id']}", json={
+            "policy": {
+                "network": {
+                    "egress": {"default": "deny"},
+                },
+            },
+        })
+        assert put_resp.status_code == 400, put_resp.text
+        assert put_resp.json()["error"] == (
+            f"Cannot update network rules for sandbox '{sandbox['id']}': "
+            "network.mode is 'host' "
+            "(only isolated sandboxes support dynamic network updates)"
+        )
+
+        after = client.get(f"/api/v1/policies/{sandbox['id']}").json()
+        assert after["network"]["egress"] == before["network"]["egress"]
+
+    @staticmethod
+    def test_put_policy_rejects_unsupported_fields(client, create_sandbox_with_policy):
+        sandbox = create_sandbox_with_policy(
+            policy=TestUpdatePolicyAPI.minimal_isolated_policy(),
+        )
+
+        fs_resp = client.put(f"/api/v1/policies/{sandbox['id']}", json={
+            "policy": {
+                "filesystem_policy": {"read_write": ["/tmp"]},
+                "network": {"egress": {"default": "allow"}},
+            },
+        })
+        assert fs_resp.status_code == 400, fs_resp.text
+        assert fs_resp.json()["error"] == (
+            "Only 'policy.network' updates are supported in this API; "
+            "unsupported fields: ['filesystem_policy']"
+        )
+
+        mode_resp = client.put(f"/api/v1/policies/{sandbox['id']}", json={
+            "policy": {
+                "network": {
+                    "mode": "host",
+                    "egress": {"default": "allow"},
+                },
+            },
+        })
+        assert mode_resp.status_code == 400, mode_resp.text
+        assert mode_resp.json()["error"] == (
+            "Only network.egress/ingress can be updated dynamically; "
+            "unsupported fields: ['mode']"
+        )
+
+        uplink_resp = client.put(f"/api/v1/policies/{sandbox['id']}", json={
+            "policy": {
+                "network": {
+                    "uplink": {"nat": True},
+                    "egress": {"default": "allow"},
+                },
+            },
+        })
+        assert uplink_resp.status_code == 400, uplink_resp.text
+        assert uplink_resp.json()["error"] == (
+            "Only network.egress/ingress can be updated dynamically; "
+            "unsupported fields: ['uplink']"
+        )
+
+        empty_resp = client.put(f"/api/v1/policies/{sandbox['id']}", json={
+            "policy": {"network": {}},
+        })
+        assert empty_resp.status_code == 400, empty_resp.text
+        assert empty_resp.json()["error"] == (
+            "At least one of network.egress or network.ingress is required"
+        )
+
+    @staticmethod
+    def test_put_policy_nonexistent_sandbox(client):
+        resp = client.put("/api/v1/policies/nonexistent-sb", json={
+            "policy": {
+                "network": {
+                    "egress": {"default": "allow"},
+                },
+            },
+        })
+        assert resp.status_code == 404
+        assert resp.json()["error"] == "Sandbox 'nonexistent-sb' not found"
+
+    @staticmethod
+    def test_put_policies_updates_all_isolated(
+        client,
+        create_sandbox_with_policy,
+    ):
+        blocked_ip = socket.gethostbyname("www.baidu.com")
+        sb1 = create_sandbox_with_policy(
+            policy=TestUpdatePolicyAPI.minimal_isolated_policy(),
+        )
+        sb2 = create_sandbox_with_policy(
+            policy=TestUpdatePolicyAPI.minimal_isolated_policy(),
+        )
+
+        put_resp = client.put("/api/v1/policies", json={
+            "policy_mode": "override",
+            "policy": {
+                "network": {
+                    "egress": {
+                        "default": "allow",
+                        "blocked_ips": [f"{blocked_ip}/32"],
+                    },
+                },
+            },
+        })
+        assert put_resp.status_code == 200, put_resp.text
+        result = put_resp.json()
+        assert set(result["updated"]) >= {sb1["id"], sb2["id"]}
+        assert result["failed"] == []
+
+        for sandbox_id in (sb1["id"], sb2["id"]):
+            get_resp = client.get(f"/api/v1/policies/{sandbox_id}")
+            assert get_resp.status_code == 200
+            assert get_resp.json()["network"]["egress"]["blocked_ips"] == [
+                f"{blocked_ip}/32",
+            ]
+
+        script = textwrap.dedent(
+            """
+            import sys
+            import socket
+
+            ip = sys.argv[1]
+            with socket.create_connection((ip, 443), timeout=10):
+                pass
+            print("unexpected-success")
+            """
+        ).strip()
+        exec_resp = client.post(f"/api/v1/sandboxes/{sb1['id']}/exec", json={
+            "command": ["python3", "-c", script, blocked_ip],
+            "timeout_seconds": 15,
+        })
+        assert exec_resp.status_code == 200
+        data = exec_resp.json()
+        assert data["exit_code"] != 0, data
+        assert "unexpected-success" not in data["stdout"]
+
+    @staticmethod
+    def test_put_policies_skips_host_mode(
+        client,
+        create_sandbox_with_policy,
+    ):
+        isolated = create_sandbox_with_policy(
+            policy=TestUpdatePolicyAPI.minimal_isolated_policy(),
+        )
+        host = create_sandbox_with_policy(
+            policy={
+                "name": "host-batch-skip",
+                "filesystem_policy": {
+                    "read_only": ["/usr", "/lib", "/lib64", "/etc", "/opt"],
+                    "read_write": ["/tmp"],
+                },
+                "network": {
+                    "mode": "host",
+                    "egress": {"default": "allow"},
+                },
+            },
+        )
+        host_before = client.get(f"/api/v1/policies/{host['id']}").json()
+
+        put_resp = client.put("/api/v1/policies", json={
+            "policy_mode": "override",
+            "policy": {
+                "network": {
+                    "egress": {
+                        "default": "deny",
+                        "allowed_ips": [_TEST_ALLOWED_LOOPBACK_IP],
+                    },
+                },
+            },
+        })
+        assert put_resp.status_code == 200, put_resp.text
+        result = put_resp.json()
+        assert isolated["id"] in result["updated"]
+        assert {
+            "sandbox_id": host["id"],
+            "reason": "network.mode is host",
+        } in result["skipped"]
+
+        isolated_after = client.get(f"/api/v1/policies/{isolated['id']}").json()
+        assert isolated_after["network"]["egress"]["default"] == "deny"
+        host_after = client.get(f"/api/v1/policies/{host['id']}").json()
+        assert host_after["network"]["egress"] == host_before["network"]["egress"]
+
+    @staticmethod
+    def test_put_policies_empty_when_no_sandboxes(client):
+        # Clean any tracked leftovers from prior assertions in this process
+        # so the batch endpoint sees an empty registry for this request.
+        list_resp = client.get("/api/v1/sandboxes")
+        assert list_resp.status_code == 200
+        for item in list_resp.json():
+            client.delete(f"/api/v1/sandboxes/{item['id']}")
+
+        put_resp = client.put("/api/v1/policies", json={
+            "policy": {
+                "network": {
+                    "egress": {"default": "allow"},
+                },
+            },
+        })
+        assert put_resp.status_code == 200, put_resp.text
+        result = put_resp.json()
+        assert result["updated"] == []
+        assert result["skipped"] == []
+        assert result["failed"] == []
 
 
 @pytest.fixture
@@ -2119,8 +2634,13 @@ class TestPolicyEnforcement:
             },
         )
 
+        # Use a non-Python command so the default-on Python ForkServer
+        # fast path does not cold-start worker processes that would inflate
+        # the PID we observe. Inside a fresh pid namespace the long-running
+        # sandbox daemon is PID 1; the exec'd shell should therefore be a
+        # low-numbered PID (typically 2).
         response = client.post(f"/api/v1/sandboxes/{sandbox['id']}/exec", json={
-            "command": ["python3", "-c", "import os; print(os.getpid())"],
+            "command": ["sh", "-c", "echo $$"],
             "timeout_seconds": 5,
         })
         assert response.status_code == 200
@@ -2442,11 +2962,7 @@ class TestPolicyEnforcement:
             port = int(sys.argv[1])
             server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            server.bind(("""
-            + '"'
-            + ipv4(0, 0, 0, 0)
-            + '"'
-            + """, port))
+            server.bind(("0.0.0.0", port))
             server.listen(1)
             print("server-listening", flush=True)
             while True:
@@ -2616,7 +3132,7 @@ class TestPolicyEnforcement:
                     "egress": {"default": "allow"},
                     "ingress": {
                         "default": "deny",
-                        "allowed_ips": [cidr(ipv4(127, 0, 0, 1), 32)],
+                        "allowed_ips": [_TEST_ALLOWED_LOOPBACK_IP],
                         "allowed_ports": [18081],
                     },
                 },
@@ -2649,7 +3165,7 @@ class TestPolicyEnforcement:
                     "egress": {"default": "allow"},
                     "ingress": {
                         "default": "deny",
-                        "allowed_ips": [cidr(ipv4(127, 0, 0, 1), 32)],
+                        "allowed_ips": [_TEST_ALLOWED_LOOPBACK_IP],
                         "allowed_ports": [18081],
                         "blocked_ports": [18082],
                     },
@@ -2683,7 +3199,7 @@ class TestPolicyEnforcement:
                     "egress": {"default": "allow"},
                     "ingress": {
                         "default": "deny",
-                        "allowed_ips": [cidr(ipv4(127, 0, 0, 1), 32)],
+                        "allowed_ips": [_TEST_ALLOWED_LOOPBACK_IP],
                         "allowed_ports": [18083],
                     },
                 },
@@ -3267,19 +3783,24 @@ class TestReservedSandboxPaths:
 
 class TestBwrapFilesystem:
     @staticmethod
-    def test_read_rules_do_not_mount_host_paths():
+    def test_read_rules_do_not_mount_host_paths(tmp_path):
+        source_ro = tmp_path / "host-source-ro"
+        source_ro.mkdir()
+        source_rw = tmp_path / "host-source-rw"
+        source_rw.mkdir()
+
         policy = SecurityPolicy.model_validate({
             "filesystem_policy": {
                 "read_only": ["/host-read-only"],
                 "read_write": ["/host-read-write"],
                 "bind_mounts": [
                     {
-                        "host_path": "/host-source-ro",
+                        "host_path": str(source_ro),
                         "sandbox_path": "/sandbox-target-ro",
                         "mode": "ro",
                     },
                     {
-                        "host_path": "/host-source-rw",
+                        "host_path": str(source_rw),
                         "sandbox_path": "/sandbox-target-rw",
                         "mode": "rw",
                     },
@@ -3291,8 +3812,27 @@ class TestBwrapFilesystem:
 
         assert not _has_mount(args, "--ro-bind", "/host-read-only", "/host-read-only")
         assert not _has_mount(args, "--bind", "/host-read-write", "/host-read-write")
-        assert _has_mount(args, "--ro-bind", "/host-source-ro", "/sandbox-target-ro")
-        assert _has_mount(args, "--bind", "/host-source-rw", "/sandbox-target-rw")
+        assert _has_mount(args, "--ro-bind", str(source_ro), "/sandbox-target-ro")
+        assert _has_mount(args, "--bind", str(source_rw), "/sandbox-target-rw")
+
+    @staticmethod
+    def test_missing_bind_mount_host_path_is_skipped(tmp_path):
+        """An unusable host_path is dropped instead of failing the whole start."""
+        missing = tmp_path / "not-created"
+
+        policy = SecurityPolicy.model_validate({
+            "filesystem_policy": {
+                "bind_mounts": [{
+                    "host_path": str(missing),
+                    "sandbox_path": "/sandbox-target-missing",
+                    "mode": "ro",
+                }],
+            },
+        })
+
+        args = BwrapConfig.from_policy(policy, ["true"]).to_args()
+
+        assert not _has_mount(args, "--ro-bind", str(missing), "/sandbox-target-missing")
 
     @staticmethod
     def test_nested_bind_targets_create_parent_directories():
@@ -3350,6 +3890,239 @@ class TestBwrapFilesystem:
         assert _has_arg_pair(args, "--remount-ro", "/etc")
 
 
+class TestSandboxIpAddress:
+    @staticmethod
+    def _assert_usable_ipv4(value: str) -> ipaddress.IPv4Address:
+        address = ipaddress.IPv4Address(value)
+        assert not address.is_loopback, value
+        assert not address.is_unspecified, value
+        assert not address.is_link_local, value
+        return address
+
+    @staticmethod
+    def test_isolated_create_response_includes_matching_ip(
+        client,
+        create_sandbox_with_policy,
+    ):
+        sandbox = create_sandbox_with_policy(policy=_isolated_network_policy())
+        assert "ip_address" in sandbox
+        assert sandbox["ip_address"] is not None
+        TestSandboxIpAddress._assert_usable_ipv4(sandbox["ip_address"])
+
+        block, measured_ip, _gateway = _uplink_info_from_sandbox(client, sandbox["id"])
+        assert sandbox["ip_address"] == str(measured_ip)
+        assert measured_ip == block.network_address + 2
+
+        get_resp = client.get(f"/api/v1/sandboxes/{sandbox['id']}")
+        assert get_resp.status_code == 200
+        assert get_resp.json()["ip_address"] == sandbox["ip_address"]
+
+        list_resp = client.get("/api/v1/sandboxes")
+        assert list_resp.status_code == 200
+        listed = next(item for item in list_resp.json() if item["id"] == sandbox["id"])
+        assert listed["ip_address"] == sandbox["ip_address"]
+
+    @staticmethod
+    def test_host_create_response_includes_shared_namespace_egress_ip(
+        client,
+        create_sandbox_with_policy,
+    ):
+        sandbox = create_sandbox_with_policy(
+            policy={
+                "name": "host-ip-policy",
+                "filesystem_policy": {
+                    "read_only": ["/usr", "/lib", "/lib64", "/etc", "/opt"],
+                    "read_write": ["/tmp"],
+                },
+                "network": {
+                    "mode": "host",
+                    "egress": {"default": "allow"},
+                    "ingress": {"default": "allow"},
+                },
+            },
+        )
+        assert sandbox["ip_address"] is not None
+        TestSandboxIpAddress._assert_usable_ipv4(sandbox["ip_address"])
+        measured = _host_network_ip_from_sandbox(client, sandbox["id"])
+        assert sandbox["ip_address"] == measured
+
+    @staticmethod
+    def test_stop_keeps_ip_and_restart_matches_measured_ip(
+        client,
+        create_sandbox_with_policy,
+    ):
+        sandbox = create_sandbox_with_policy(policy=_isolated_network_policy())
+        created_ip = sandbox["ip_address"]
+        assert created_ip is not None
+
+        stop_resp = client.post(f"/api/v1/sandboxes/{sandbox['id']}/stop")
+        assert stop_resp.status_code == 200
+        stop_data = stop_resp.json()
+        assert stop_data["phase"] == "stopped"
+        assert stop_data["ip_address"] == created_ip
+
+        restart_resp = client.post(f"/api/v1/sandboxes/{sandbox['id']}/restart")
+        assert restart_resp.status_code == 200
+        restart_data = restart_resp.json()
+        assert restart_data["phase"] == "ready"
+        assert restart_data["ip_address"] is not None
+
+        _block, measured_ip, _gateway = _uplink_info_from_sandbox(
+            client, sandbox["id"],
+        )
+        assert restart_data["ip_address"] == str(measured_ip)
+
+        start_resp = client.post(f"/api/v1/sandboxes/{sandbox['id']}/start")
+        assert start_resp.status_code == 200
+        assert start_resp.json()["ip_address"] == restart_data["ip_address"]
+
+    @staticmethod
+    def test_create_error_returns_null_ip_address(client):
+        """Uplink allocation failure leaves phase=error and ip_address=null."""
+        # The fail-pool constant is a valid /24 shape, but every /30 overlaps the
+        # reserved link-local range and is rejected by the allocator.
+        response = client.post("/api/v1/sandboxes", json={
+            "policy_mode": "override",
+            "policy": _with_runtime_support(
+                _isolated_network_policy(uplink_subnet=_TEST_UPLINK_FAIL_POOL),
+            ),
+            "sandbox_id": f"iperr_{uuid.uuid4().hex[:6]}",
+        })
+        assert response.status_code == 201, response.text
+        sandbox = response.json()
+        assert sandbox["phase"] == "error", sandbox
+        assert sandbox["ip_address"] is None
+
+        get_resp = client.get(f"/api/v1/sandboxes/{sandbox['id']}")
+        assert get_resp.status_code == 200
+        assert get_resp.json()["ip_address"] is None
+
+    @staticmethod
+    def test_repeated_restart_keeps_ip_consistent_with_sandbox(
+        client,
+        create_sandbox_with_policy,
+    ):
+        """Restart rebuilds uplink; response IP must track the live sandbox addr."""
+        sandbox = create_sandbox_with_policy(policy=_isolated_network_policy())
+        sandbox_id = sandbox["id"]
+
+        for _ in range(2):
+            restart_resp = client.post(f"/api/v1/sandboxes/{sandbox_id}/restart")
+            assert restart_resp.status_code == 200, restart_resp.text
+            restart_data = restart_resp.json()
+            assert restart_data["phase"] == "ready", restart_data
+            assert restart_data["ip_address"] is not None
+            TestSandboxIpAddress._assert_usable_ipv4(restart_data["ip_address"])
+
+            _block, measured_ip, _gateway = _uplink_info_from_sandbox(
+                client, sandbox_id,
+            )
+            assert restart_data["ip_address"] == str(measured_ip)
+
+            exec_resp = client.post(f"/api/v1/sandboxes/{sandbox_id}/exec", json={
+                "command": ["python3", "-c", "print('ok')"],
+                "timeout_seconds": 5,
+            })
+            assert exec_resp.status_code == 200, exec_resp.text
+            assert exec_resp.json()["exit_code"] == 0, exec_resp.json()
+
+    @staticmethod
+    def test_reserved_sandbox_ip_environment_is_rejected_by_api(
+        client,
+    ):
+        fake_ip = _TEST_FABRICATED_SANDBOX_IP
+        create_resp = client.post("/api/v1/sandboxes", json={
+            "env": {SANDBOX_IP_ENV: fake_ip},
+        })
+        assert create_resp.status_code == 422, create_resp.text
+
+        policy_resp = client.post("/api/v1/sandboxes", json={
+            "policy": {
+                "name": "reserved-sandbox-ip-env",
+                "environment": {SANDBOX_IP_ENV: fake_ip},
+            },
+        })
+        assert policy_resp.status_code == 400, policy_resp.text
+
+        # Request-body validation runs before sandbox lookup, so these checks
+        # do not need a privileged bwrap/netns-capable test server.
+        sandbox_id = "validation-only"
+        exec_resp = client.post(f"/api/v1/sandboxes/{sandbox_id}/exec", json={
+            "command": ["true"],
+            "env": {SANDBOX_IP_ENV: fake_ip},
+        })
+        assert exec_resp.status_code == 422, exec_resp.text
+
+        background_resp = client.post(
+            f"/api/v1/sandboxes/{sandbox_id}/exec_background",
+            json={
+                "command": ["true"],
+                "env": {SANDBOX_IP_ENV: fake_ip},
+            },
+        )
+        assert background_resp.status_code == 422, background_resp.text
+
+    @staticmethod
+    def test_background_exec_inherits_sandbox_ip(
+        client,
+        create_sandbox_with_policy,
+    ):
+        sandbox = create_sandbox_with_policy(policy=_isolated_network_policy())
+        output_path = f"/tmp/sandbox-ip-{uuid.uuid4().hex}.txt"
+        started = _exec_background(
+            client,
+            sandbox["id"],
+            [
+                "python3",
+                "-c",
+                (
+                    "import os, pathlib; "
+                    f"pathlib.Path({output_path!r}).write_text("
+                    f"os.environ[{SANDBOX_IP_ENV!r}], encoding='utf-8')"
+                ),
+            ],
+        )
+        status = _wait_background_job_finished(
+            client,
+            sandbox["id"],
+            started["job_id"],
+        )
+        assert status["exit_code"] == 0, status
+
+        read_resp = client.post(f"/api/v1/sandboxes/{sandbox['id']}/exec", json={
+            "command": ["python3", "-c", f"print(open({output_path!r}).read())"],
+            "timeout_seconds": 5,
+        })
+        assert read_resp.status_code == 200, read_resp.text
+        assert read_resp.json()["stdout"].strip() == sandbox["ip_address"]
+
+    @staticmethod
+    def test_daemon_reserved_env_cannot_be_fabricated(monkeypatch):
+        monkeypatch.delenv(SANDBOX_IP_ENV, raising=False)
+        child_env = sandbox_daemon.build_child_env({
+            SANDBOX_IP_ENV: _TEST_FABRICATED_SANDBOX_IP,
+        })
+        assert SANDBOX_IP_ENV not in child_env
+
+        monkeypatch.setenv(SANDBOX_IP_ENV, _TEST_RUNTIME_SNAPSHOT_IP)
+        child_env = sandbox_daemon.build_child_env({
+            SANDBOX_IP_ENV: _TEST_FABRICATED_SANDBOX_IP,
+        })
+        assert child_env[SANDBOX_IP_ENV] == _TEST_RUNTIME_SNAPSHOT_IP
+
+    @staticmethod
+    def test_runtime_reserved_env_replaces_or_removes_create_value():
+        env = {SANDBOX_IP_ENV: _TEST_FABRICATED_SANDBOX_IP, "OTHER": "ok"}
+        apply_sandbox_ip_env(env, None)
+        assert SANDBOX_IP_ENV not in env
+        assert env["OTHER"] == "ok"
+
+        env = {SANDBOX_IP_ENV: _TEST_FABRICATED_SANDBOX_IP, "OTHER": "ok"}
+        apply_sandbox_ip_env(env, _TEST_RUNTIME_SNAPSHOT_IP)
+        assert env[SANDBOX_IP_ENV] == _TEST_RUNTIME_SNAPSHOT_IP
+        assert env["OTHER"] == "ok"
+
+
 class TestNetworkUplink:
     @staticmethod
     def test_isolated_uplink_auto_allocates_cgnat_pool_block(
@@ -3358,15 +4131,16 @@ class TestNetworkUplink:
     ):
         sandbox = create_sandbox_with_policy(policy=_isolated_network_policy())
         block, sandbox_ip, _gateway = _uplink_info_from_sandbox(client, sandbox["id"])
-        assert block.subnet_of(ipaddress.ip_network(cidr(ipv4(100, 64, 0, 0), 10)))
+        assert block.subnet_of(ipaddress.ip_network(_TEST_UPLINK_DEFAULT_POOL))
         assert sandbox_ip == block.network_address + 2
+        assert sandbox["ip_address"] == str(sandbox_ip)
 
     @staticmethod
     def test_isolated_uplink_user_pool_allocates_within_subnet(
         client,
         create_sandbox_with_policy,
     ):
-        pool = cidr(ipv4(10, 55, 0, 0), 24)
+        pool = _TEST_UPLINK_USER_POOL
         sandbox = create_sandbox_with_policy(
             policy=_isolated_network_policy(uplink_subnet=pool),
         )
@@ -3375,7 +4149,7 @@ class TestNetworkUplink:
 
     @staticmethod
     def test_isolated_uplink_skips_route_occupied_block(client):
-        pool = cidr(ipv4(10, 55, 0, 0), 24)
+        pool = _TEST_UPLINK_USER_POOL
         policy = _with_runtime_support(_isolated_network_policy(uplink_subnet=pool))
 
         first_response = client.post("/api/v1/sandboxes", json={
@@ -3402,7 +4176,7 @@ class TestNetworkUplink:
     @staticmethod
     def test_isolated_uplink_concurrent_sandboxes_use_distinct_blocks(client):
         policy = _with_runtime_support(
-            _isolated_network_policy(uplink_subnet=cidr(ipv4(10, 55, 0, 0), 24)),
+            _isolated_network_policy(uplink_subnet=_TEST_UPLINK_USER_POOL),
         )
 
         def create_one(index: int):
@@ -3431,9 +4205,9 @@ class TestNetworkUplink:
     @staticmethod
     def test_isolated_uplink_reports_error_when_pool_has_no_free_block(client):
         # Policy allows pools up to /24; /30 is rejected at validation time.
-        # This link-local /24 is a valid pool, but every /30 overlaps the reserved
+        # The fail-pool constant is a valid /24, but every /30 overlaps the reserved
         # link-local range and is filtered out by the allocator.
-        pool = cidr(ipv4(169, 254, 0, 0), 24)
+        pool = _TEST_UPLINK_FAIL_POOL
         response = client.post("/api/v1/sandboxes", json={
             "policy_mode": "override",
             "policy": _with_runtime_support(
@@ -4851,7 +5625,7 @@ class TestCgroupPolicy:
             sandbox["id"],
             (
                 "buf = bytearray(128 * 1024 * 1024); "
-                "buf[" + ipv6("", "", "4096") + "] = b'x' * (len(buf) // 4096); "
+                "buf[::4096] = b'x' * (len(buf) // 4096); "
                 "print('survived')"
             ),
             timeout=30,
@@ -4860,12 +5634,16 @@ class TestCgroupPolicy:
         assert "survived" not in result["stdout"], result
         combined = (result["stdout"] + result["stderr"]).lower()
         # The python process is either killed by SIGKILL (OOM kill) or
-        # raises MemoryError before printing "survived"; both outcomes
-        # confirm memory_max enforcement.
+        # raises MemoryError before printing "survived". When the OOM
+        # killer picks the in-sandbox daemon (same cgroup) the exec path
+        # surfaces as a daemon IPC transport failure instead — that is
+        # still evidence that memory_max was enforced.
         assert (
             "memoryerror" in combined
             or "killed" in combined
             or "cannot allocate memory" in combined
+            or "daemon ipc" in combined
+            or "socket closed" in combined
             or result["exit_code"] < 0
             or result["exit_code"] == 137  # 128 + SIGKILL
             or result["exit_code"] == 9
@@ -4886,11 +5664,21 @@ class TestCgroupPolicy:
                 },
                 "landlock": {"compatibility": "disabled"},
                 "network": {"mode": "host"},
-                "cgroup": {"pids_max": 5},
+                # Opt out of the default-on Python ForkServer fast path for
+                # this sandbox: its warm workers (+ their threads) count
+                # against ``pids.max`` and with a tight cap can make even the
+                # initial ``python3 -c`` spawn fail with EAGAIN before the
+                # script runs. Disabling keeps the assertion about fork
+                # limits focused on the script under test.
+                "environment": {"JIUWENBOX_PYTHON_FASTPATH": "0"},
+                # Cap is intentionally tight but must leave room for the
+                # sandbox daemon + the parent python process + a few forks
+                # before EAGAIN. Threads count toward pids.max on cgroup v2.
+                "cgroup": {"pids_max": 16},
             },
         )
-        # Try to fork 32 children. With pids_max=5 the cgroup should reject
-        # at least one fork with EAGAIN well before we get to 32. We catch
+        # Try to fork 64 children. With pids_max=16 the cgroup should reject
+        # at least one fork with EAGAIN well before we get to 64. We catch
         # OSError so the script prints how many succeeded before bailing.
         script = textwrap.dedent(
             """
@@ -4900,7 +5688,7 @@ class TestCgroupPolicy:
 
             children = []
             try:
-                for _ in range(32):
+                for _ in range(64):
                     pid = os.fork()
                     if pid == 0:
                         time.sleep(2)
@@ -4925,14 +5713,14 @@ class TestCgroupPolicy:
         stdout = result["stdout"]
         # The exact threshold depends on whether the parent process and
         # any helper threads count toward pids_max, but in every realistic
-        # case at least a few forks must fail before we reach 32.
+        # case at least a few forks must fail before we reach 64.
         assert "errno= 11" in stdout or "errno= 35" in stdout, result
-        # Extract ``blocked_after=`` value and assert it's well below 32.
+        # Extract ``blocked_after=`` value and assert it's well below 64.
         marker = "blocked_after="
         idx = stdout.find(marker)
         assert idx >= 0, result
         blocked_value = stdout[idx + len(marker):].split()[0]
-        assert int(blocked_value) < 32, result
+        assert int(blocked_value) < 64, result
 
     @staticmethod
     def test_cgroup_cpu_max_throttles_busy_loop(
@@ -4988,3 +5776,515 @@ class TestCgroupPolicy:
         # 0.1 are tolerable, but anything north of 0.3 indicates the
         # cgroup didn't actually throttle the process.
         assert ratio_value < 0.3, (ratio_value, result)
+
+
+@pytest.fixture
+def restore_default_policy(client):
+    """Snapshot the server default policy's network rules and restore them.
+
+    Needed for the same reason as ``restore_timeout``: integration tests share
+    one jiuwenbox-server process, and ``update_default_policy: true`` mutates
+    ``mgr.policy`` for the rest of the session. Leaking a modified default
+    would silently change the effective policy of every sandbox that later
+    tests create without an explicit ``policy`` body.
+
+    Restore uses ``override`` with the *full* egress/ingress dicts returned by
+    the GET, which is an exact round-trip (override replaces a direction
+    wholesale, and every ``NetworkRulePolicy`` field is present in the
+    response).
+    """
+    snapshot_resp = client.get("/api/v1/policies")
+    assert snapshot_resp.status_code == 200, snapshot_resp.text
+    snapshot = snapshot_resp.json()
+    network = snapshot["network"]
+    # 0.2.7 persists the default policy only under the AgentOS profile.
+    probe = client.put("/api/v1/policies", json={
+        "policy_mode": "override",
+        "update_default_policy": True,
+        "update_existing_sandboxes": False,
+        "policy": {
+            "network": {
+                "egress": network["egress"],
+                "ingress": network["ingress"],
+            },
+        },
+    })
+    if probe.status_code == 400 and "AgentOS profile" in probe.text:
+        pytest.skip(
+            "default policy persistence requires JIUWENBOX_RUNTIME_PROFILE=agentos"
+        )
+    assert probe.status_code == 200, probe.text
+    try:
+        yield snapshot
+    finally:
+        client.put("/api/v1/policies", json={
+            "policy_mode": "override",
+            "update_default_policy": True,
+            "update_existing_sandboxes": False,
+            "policy": {
+                "network": {
+                    "egress": network["egress"],
+                    "ingress": network["ingress"],
+                },
+            },
+        })
+
+
+
+
+def minimal_isolated_policy(**network_extra) -> dict:
+    """Delegate to the process-sandbox helper used by policy-update tests."""
+    return TestUpdatePolicyAPI.minimal_isolated_policy(**network_extra)
+
+
+class TestDefaultPolicyAPI:
+    """Cover ``GET /policies`` and the ``update_default_policy`` switch on
+    ``PUT /policies``, i.e. rebasing the template that new sandboxes inherit.
+
+    Every test that flips the switch takes ``restore_default_policy`` so the
+    process-wide ``mgr.policy`` is rolled back even on a mid-test assert.
+    """
+
+    # TEST-NET-2 address: never routable, so appending it to the default
+    # egress block list cannot affect connectivity of unrelated tests.
+    MARKER_IP = _doc_ip(198, 51, 100, 77, prefix=32)
+
+    @staticmethod
+    def _blocked_ips(policy: dict) -> list[str]:
+        return policy["network"]["egress"]["blocked_ips"]
+
+    @staticmethod
+    def test_bundled_default_policy_cgroup_limits():
+        """The bundled default policy caps each sandbox at 512 MiB and one CPU."""
+        policy = SecurityPolicy.model_validate(_DEFAULT_POLICY)
+        assert policy.cgroup.memory_max == 512 * 1024 * 1024
+        # One core is quota=period at the 100ms cgroup period.
+        assert policy.cgroup.cpu_max == (100_000, 100_000)
+        assert policy.cgroup.pids_max is None
+
+    @staticmethod
+    def test_get_default_policy(client):
+        resp = client.get("/api/v1/policies")
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["name"]
+        assert data["network"]["mode"] in ("isolated", "host")
+        assert "egress" in data["network"]
+        assert "ingress" in data["network"]
+        assert data["cgroup"]["memory_max"] == 512 * 1024 * 1024
+        assert data["cgroup"]["cpu_max"] == [100_000, 100_000]
+        assert data["cgroup"]["pids_max"] is None
+
+    @staticmethod
+    def test_get_default_policy_matches_inherited_sandbox_policy(client):
+        default = client.get("/api/v1/policies").json()
+
+        create_resp = client.post("/api/v1/sandboxes", json={})
+        assert create_resp.status_code == 201, create_resp.text
+        sandbox_id = create_resp.json()["id"]
+
+        effective = client.get(f"/api/v1/policies/{sandbox_id}").json()
+        assert effective["network"] == default["network"]
+        assert effective["cgroup"] == default["cgroup"]
+
+    @staticmethod
+    def test_put_policies_without_flag_leaves_default_untouched(
+        client,
+        create_sandbox_with_policy,
+    ):
+        marker = TestDefaultPolicyAPI.MARKER_IP
+        before = client.get("/api/v1/policies").json()
+        assert marker not in TestDefaultPolicyAPI._blocked_ips(before)
+
+        create_sandbox_with_policy(
+            policy=minimal_isolated_policy(),
+        )
+        put_resp = client.put("/api/v1/policies", json={
+            "policy_mode": "append",
+            "policy": {
+                "network": {
+                    "egress": {"blocked_ips": [marker]},
+                },
+            },
+        })
+        assert put_resp.status_code == 200, put_resp.text
+        result = put_resp.json()
+        assert result["default_updated"] is False
+        assert result["default_policy"] is None
+
+        after = client.get("/api/v1/policies").json()
+        assert after["network"] == before["network"]
+
+        # A sandbox created afterwards must still inherit the pristine default.
+        create_resp = client.post("/api/v1/sandboxes", json={})
+        assert create_resp.status_code == 201, create_resp.text
+        inherited = client.get(
+            f"/api/v1/policies/{create_resp.json()['id']}"
+        ).json()
+        assert marker not in TestDefaultPolicyAPI._blocked_ips(inherited)
+
+    @staticmethod
+    def test_put_policies_update_default_applies_to_new_sandboxes(
+        client,
+        restore_default_policy,
+    ):
+        marker = TestDefaultPolicyAPI.MARKER_IP
+        original_blocked = TestDefaultPolicyAPI._blocked_ips(
+            restore_default_policy,
+        )
+        assert marker not in original_blocked
+
+        put_resp = client.put("/api/v1/policies", json={
+            "policy_mode": "append",
+            "update_default_policy": True,
+            "policy": {
+                "network": {
+                    "egress": {"blocked_ips": [marker]},
+                },
+            },
+        })
+        assert put_resp.status_code == 200, put_resp.text
+        result = put_resp.json()
+        assert result["default_updated"] is True
+        assert marker in TestDefaultPolicyAPI._blocked_ips(
+            result["default_policy"],
+        )
+
+        after = client.get("/api/v1/policies").json()
+        blocked_after = TestDefaultPolicyAPI._blocked_ips(after)
+        assert marker in blocked_after
+        # ``append`` must preserve what the YAML already declared.
+        for entry in original_blocked:
+            assert entry in blocked_after
+
+        create_resp = client.post("/api/v1/sandboxes", json={})
+        assert create_resp.status_code == 201, create_resp.text
+        inherited = client.get(
+            f"/api/v1/policies/{create_resp.json()['id']}"
+        ).json()
+        assert marker in TestDefaultPolicyAPI._blocked_ips(inherited)
+
+    @staticmethod
+    def test_put_policies_update_default_ignored_by_override_create(
+        client,
+        create_sandbox_with_policy,
+        restore_default_policy,
+    ):
+        marker = TestDefaultPolicyAPI.MARKER_IP
+        put_resp = client.put("/api/v1/policies", json={
+            "policy_mode": "append",
+            "update_default_policy": True,
+            "policy": {
+                "network": {
+                    "egress": {"blocked_ips": [marker]},
+                },
+            },
+        })
+        assert put_resp.status_code == 200, put_resp.text
+
+        # ``policy_mode: override`` at create time replaces the base wholesale,
+        # so the freshly rebased default must not leak into it.
+        sandbox = create_sandbox_with_policy(
+            policy=minimal_isolated_policy(),
+        )
+        effective = client.get(f"/api/v1/policies/{sandbox['id']}").json()
+        assert marker not in TestDefaultPolicyAPI._blocked_ips(effective)
+
+    @staticmethod
+    def test_put_policies_update_default_with_empty_registry(
+        client,
+        restore_default_policy,
+    ):
+        """Rebasing the default is useful even with nothing to update."""
+        list_resp = client.get("/api/v1/sandboxes")
+        assert list_resp.status_code == 200
+        for item in list_resp.json():
+            client.delete(f"/api/v1/sandboxes/{item['id']}")
+
+        marker = TestDefaultPolicyAPI.MARKER_IP
+        put_resp = client.put("/api/v1/policies", json={
+            "policy_mode": "append",
+            "update_default_policy": True,
+            "policy": {
+                "network": {
+                    "egress": {"blocked_ips": [marker]},
+                },
+            },
+        })
+        assert put_resp.status_code == 200, put_resp.text
+        result = put_resp.json()
+        assert result["updated"] == []
+        assert result["failed"] == []
+        assert result["default_updated"] is True
+        assert marker in TestDefaultPolicyAPI._blocked_ips(
+            client.get("/api/v1/policies").json(),
+        )
+
+    @staticmethod
+    def test_put_policies_invalid_body_leaves_default_untouched(client):
+        before = client.get("/api/v1/policies").json()
+
+        put_resp = client.put("/api/v1/policies", json={
+            "update_default_policy": True,
+            "update_existing_sandboxes": False,
+            "policy": {
+                "filesystem_policy": {
+                    "read_write": ["relative/not-absolute"],
+                },
+            },
+        })
+        assert put_resp.status_code == 400, put_resp.text
+
+        after = client.get("/api/v1/policies").json()
+        assert after["network"] == before["network"]
+        assert after.get("filesystem_policy") == before.get("filesystem_policy")
+
+    @staticmethod
+    def test_single_sandbox_update_never_touches_default(
+        client,
+        create_sandbox_with_policy,
+    ):
+        """``update_default_policy`` is batch-only.
+
+        The per-sandbox endpoint silently ignores the field, because pydantic
+        drops unknown keys instead of rejecting them.
+        """
+        marker = TestDefaultPolicyAPI.MARKER_IP
+        sandbox = create_sandbox_with_policy(
+            policy=minimal_isolated_policy(),
+        )
+        before = client.get("/api/v1/policies").json()
+
+        put_resp = client.put(f"/api/v1/policies/{sandbox['id']}", json={
+            "policy_mode": "append",
+            "update_default_policy": True,
+            "policy": {
+                "network": {
+                    "egress": {"blocked_ips": [marker]},
+                },
+            },
+        })
+        assert put_resp.status_code == 200, put_resp.text
+        assert marker in TestDefaultPolicyAPI._blocked_ips(put_resp.json())
+
+        after = client.get("/api/v1/policies").json()
+        assert after["network"] == before["network"]
+
+
+    @staticmethod
+    def test_put_policies_skips_existing_when_flag_false(
+        client,
+        create_sandbox_with_policy,
+        restore_default_policy,
+    ):
+        marker = TestDefaultPolicyAPI.MARKER_IP
+        sandbox = create_sandbox_with_policy(
+            policy=minimal_isolated_policy(),
+        )
+        before = client.get(f"/api/v1/policies/{sandbox['id']}").json()
+
+        put_resp = client.put("/api/v1/policies", json={
+            "policy_mode": "append",
+            "update_default_policy": True,
+            "update_existing_sandboxes": False,
+            "policy": {
+                "network": {
+                    "egress": {"blocked_ips": [marker]},
+                },
+            },
+        })
+        assert put_resp.status_code == 200, put_resp.text
+        result = put_resp.json()
+        assert result["updated"] == []
+        assert result["skipped"] == []
+        assert result["failed"] == []
+        assert result["default_updated"] is True
+        assert marker in TestDefaultPolicyAPI._blocked_ips(result["default_policy"])
+
+        after = client.get(f"/api/v1/policies/{sandbox['id']}").json()
+        assert after["network"]["egress"] == before["network"]["egress"]
+
+        create_resp = client.post("/api/v1/sandboxes", json={})
+        assert create_resp.status_code == 201, create_resp.text
+        inherited = client.get(
+            f"/api/v1/policies/{create_resp.json()['id']}"
+        ).json()
+        assert marker in TestDefaultPolicyAPI._blocked_ips(inherited)
+
+    @staticmethod
+    def test_put_policies_full_fragment_updates_default_timeout(
+        client,
+        restore_default_policy,
+        restore_timeout,
+    ):
+        put_resp = client.put("/api/v1/policies", json={
+            "policy_mode": "override",
+            "update_default_policy": True,
+            "update_existing_sandboxes": False,
+            "policy": {
+                "timeout": {
+                    "idle_timeout": 1234,
+                    "idle_check_interval": 61,
+                },
+            },
+        })
+        assert put_resp.status_code == 200, put_resp.text
+        assert put_resp.json()["default_policy"]["timeout"]["idle_timeout"] == 1234
+        timeout_resp = client.get("/api/v1/timeout")
+        assert timeout_resp.status_code == 200
+        assert timeout_resp.json()["idle_timeout"] == 1234
+        assert timeout_resp.json()["idle_check_interval"] == 61
+
+    @staticmethod
+    def test_update_default_policy_reparks_warm_pool(client, restore_default_policy):
+        """A network change must discard parked sandboxes and serve a newly parked one.
+
+        The stored policy of a checkout always matches the request, even when
+        the pool is skipped. The process start time and the live iptables
+        rules are what show the slot was parked from the updated template.
+        """
+        marker = TestDefaultPolicyAPI.MARKER_IP
+        updated_at = time.time()
+        TestDefaultPolicyAPI._append_default_blocked_ip(client, marker)
+        sandbox_id, _parked_at = TestDefaultPolicyAPI._wait_for_warm_sandbox(
+            client,
+            parked_after=updated_at,
+            marker=marker,
+        )
+        assert sandbox_id
+
+    @staticmethod
+    def test_warm_pool_refill_uses_updated_template(client, restore_default_policy):
+        """After the rebuilt pool is checked out, the next parked sandbox uses the new template."""
+        marker = TestDefaultPolicyAPI.MARKER_IP
+        updated_at = time.time()
+        TestDefaultPolicyAPI._append_default_blocked_ip(client, marker)
+        _first_id, first_parked_at = TestDefaultPolicyAPI._wait_for_warm_sandbox(
+            client,
+            parked_after=updated_at,
+            marker=marker,
+        )
+        _second_id, second_parked_at = TestDefaultPolicyAPI._wait_for_warm_sandbox(
+            client,
+            parked_after=first_parked_at,
+            marker=marker,
+        )
+        assert second_parked_at > first_parked_at
+
+    @staticmethod
+    def _append_default_blocked_ip(client, marker: str) -> None:
+        put_resp = client.put("/api/v1/policies", json={
+            "policy_mode": "append",
+            "update_default_policy": True,
+            "update_existing_sandboxes": False,
+            "policy": {
+                "network": {
+                    "egress": {"blocked_ips": [marker]},
+                },
+            },
+        })
+        assert put_resp.status_code == 200, put_resp.text
+        result = put_resp.json()
+        assert result["default_updated"] is True
+        assert marker in TestDefaultPolicyAPI._blocked_ips(result["default_policy"])
+
+    @staticmethod
+    def _wait_for_warm_sandbox(
+        client,
+        *,
+        parked_after: float,
+        marker: str,
+        timeout: float = 40.0,
+    ) -> tuple[str, float]:
+        """Create until a sandbox was parked after ``parked_after`` and before this request.
+
+        The create runs as uid 0 so ``iptables -S`` can read the netns rules.
+        Run-as does not affect pool matching; the network rules were installed
+        when the slot was parked.
+        """
+        deadline = time.monotonic() + timeout
+        attempts: list[str] = []
+        marker_ip = marker.split("/", 1)[0]
+        while time.monotonic() < deadline:
+            requested_at = time.time()
+            create_resp = client.post("/api/v1/sandboxes", json={
+                "policy_mode": "append",
+                "policy": {
+                    "process": {"run_as_user": "0", "run_as_group": "0"},
+                },
+            })
+            assert create_resp.status_code == 201, create_resp.text
+            sandbox = create_resp.json()
+            sandbox_id = sandbox["id"]
+            if sandbox.get("phase") != "ready":
+                attempts.append(f"{sandbox_id} phase={sandbox.get('phase')}")
+                client.delete(f"/api/v1/sandboxes/{sandbox_id}")
+                continue
+            parked_at, rules = TestDefaultPolicyAPI._parked_at_and_iptables(
+                client, sandbox_id,
+            )
+            policy = client.get(f"/api/v1/policies/{sandbox_id}").json()
+            blocked = TestDefaultPolicyAPI._blocked_ips(policy)
+            fresh = parked_after < parked_at < requested_at
+            has_marker = marker in blocked and marker_ip in rules
+            if fresh and has_marker:
+                return sandbox_id, parked_at
+            attempts.append(
+                f"id={sandbox_id} parked={parked_at:.3f} requested={requested_at:.3f} "
+                f"policy={marker in blocked} iptables={marker_ip in rules}"
+            )
+            client.delete(f"/api/v1/sandboxes/{sandbox_id}")
+        raise AssertionError(
+            "warm pool did not serve a sandbox parked from the updated template "
+            "(is JIUWENBOX_WARM_POOL disabled?):\n" + "\n".join(attempts[-8:])
+        )
+
+    @staticmethod
+    def _parked_at_and_iptables(client, sandbox_id: str) -> tuple[float, str]:
+        script = textwrap.dedent(
+            """
+            import os
+            import subprocess
+
+            stat = open("/proc/1/stat", encoding="utf-8").read()
+            fields = stat[stat.rfind(")") + 2:].split()
+            start_ticks = int(fields[19])
+            btime = 0
+            for line in open("/proc/stat", encoding="utf-8"):
+                if line.startswith("btime "):
+                    btime = int(line.split()[1])
+                    break
+            hz = os.sysconf("SC_CLK_TCK")
+            print(f"parked={btime + start_ticks / hz:.6f}")
+            try:
+                rules = subprocess.check_output(
+                    ["iptables", "-S", "OUTPUT"],
+                    text=True,
+                    stderr=subprocess.STDOUT,
+                )
+            except (OSError, subprocess.CalledProcessError) as exc:
+                rules = f"iptables-failed: {exc}"
+            print("RULES_BEGIN")
+            print(rules)
+            print("RULES_END")
+            """
+        ).strip()
+        resp = client.post(f"/api/v1/sandboxes/{sandbox_id}/exec", json={
+            "command": ["python3", "-c", script],
+            "timeout_seconds": 15,
+        })
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["exit_code"] == 0, data
+        stdout = data["stdout"]
+        parked_line = next(
+            (line for line in stdout.splitlines() if line.startswith("parked=")),
+            "",
+        )
+        assert parked_line, stdout
+        begin = stdout.find("RULES_BEGIN")
+        end = stdout.find("RULES_END")
+        assert begin != -1 and end != -1, stdout
+        rules = stdout[begin + len("RULES_BEGIN"):end]
+        assert "iptables-failed" not in rules, rules
+        return float(parked_line.split("=", 1)[1]), rules

@@ -1,5 +1,3 @@
-# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-
 """Mock LLM server for testing inference privacy proxy.
 
 Simulates an OpenAI-like API endpoint that accepts chat completion requests.
@@ -18,6 +16,7 @@ import ssl
 import tempfile
 from pathlib import Path
 
+# Test-only logging configuration; production deployments should restrict log file access to administrators
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 

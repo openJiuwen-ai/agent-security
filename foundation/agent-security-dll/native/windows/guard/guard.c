@@ -21,6 +21,7 @@
 #include "process_architecture.h"
 #include "recovery.h"
 #include "guard_lifecycle.h"
+#include "pipe_io.h"
 #include "file_name_snapshot.c"
 
 /* Import-table injection establishes the child runtime and IPC protocol.
@@ -67,6 +68,7 @@ static BOOL (WINAPI *original_mount_name)(LPCWSTR,LPWSTR,DWORD);
 static wchar_t self_path[1024];
 static LONG sequence;
 static GuardSessionConfig config;
+static BOOL sandbox_dns_active;
 #include "allow_cache.c"
 #define GUARD_MAX_REQUEST_BYTES (128u * 1024u)
 
@@ -90,7 +92,8 @@ static int transfer(HANDLE pipe, void *data, DWORD size, int writing) {
 static HANDLE connect_policy_pipe(void) {
     ULONGLONG deadline=GetTickCount64()+5000;
     for(;;) {
-        HANDLE pipe=CreateFileW(config.pipe,0x0012019bu,0,NULL,OPEN_EXISTING,0,NULL);
+        HANDLE pipe=CreateFileW(config.pipe,0x0012019bu,0,NULL,OPEN_EXISTING,
+                                sandbox_dns_active ? FILE_FLAG_OVERLAPPED : 0,NULL);
         if(pipe!=INVALID_HANDLE_VALUE)return pipe;
         /* Another runtime thread can connect before the server posts its next
            listener. Retry only contention; all other errors remain closed. */
@@ -125,7 +128,10 @@ static DWORD decide_fields(DWORD action,LPCWSTR *fields,int count) {
     request.action=slot?(action|0x80000000u):action; request.length=total-1;
     pipe=connect_policy_pipe();
     if(pipe==INVALID_HANDLE_VALUE)goto cleanup;
-    ok=transfer(pipe,&request,sizeof(request),1)&&transfer(pipe,text,request.length,1)&&transfer(pipe,&reply,sizeof(reply),0);
+    if (sandbox_dns_active)
+        ok=pipe_transact_binary(pipe,&request,sizeof(request),text,request.length,&reply,sizeof(reply),5000);
+    else
+        ok=transfer(pipe,&request,sizeof(request),1)&&transfer(pipe,text,request.length,1)&&transfer(pipe,&reply,sizeof(reply),0);
     if(ok && reply.magic==0x44475031 && reply.seq==request.seq) {
         allowed=(action==41 || action==49)?reply.allowed:(reply.allowed==1 || (slot && reply.allowed==2));
         if(slot && reply.allowed==2)cache_allow(slot,action,fields[0]);

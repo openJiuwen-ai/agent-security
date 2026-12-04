@@ -71,7 +71,7 @@ workspace/agent/memory/*.db-wal
 # Build-time Node runtime cache used by packaging scripts.
 vendor/node/
 
-# Native outputs are produced by the product build.
+# Ignore intermediate native outputs. The DLL package ships its prebuilt bundle.
 *.dll
 *.exe
 *.obj
@@ -79,4 +79,11 @@ vendor/node/
 *.lib
 *.pdb
 *.whl
-foundation/agent-security-dll/src/agent_security_dll/bin/
+/foundation/agent-security-dll/src/agent_security_dll/bin/**
+!/foundation/agent-security-dll/src/agent_security_dll/bin/x64/
+!/foundation/agent-security-dll/src/agent_security_dll/bin/x86/
+!/foundation/agent-security-dll/src/agent_security_dll/bin/x64/agent_security_guard.dll
+!/foundation/agent-security-dll/src/agent_security_dll/bin/x64/agent_security_guard.manifest.json
+!/foundation/agent-security-dll/src/agent_security_dll/bin/x64/process_guard.exe
+!/foundation/agent-security-dll/src/agent_security_dll/bin/x86/agent_security_guard.dll
+!/foundation/agent-security-dll/src/agent_security_dll/bin/x86/agent_security_guard.manifest.json

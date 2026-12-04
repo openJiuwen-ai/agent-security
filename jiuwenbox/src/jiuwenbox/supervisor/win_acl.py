@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import os
+import stat
 import sys
 import time
 from collections.abc import Callable
@@ -456,6 +457,7 @@ def _rebuild_acl_with_order(
 def purge_sid_aces(
     path: str, sid_objs: "list[object]", *, propagate: bool = True, allow_only: bool = False,
     check_forbidden: bool = True,
+    verify: bool = False,
 ) -> int:
     """清除 ``path`` 上属于 ``sid_objs`` 任一 SID 的所有 ACE (不管 Allow/Deny).
         配置切换 (路径从 deny_read 移到 allow_read) 时, apply 前先清掉旧 ACE,
@@ -478,6 +480,28 @@ def purge_sid_aces(
         return 0
     # 预算待清 SID 的稳定字符串键 (SDDL 形式), 用字符串相等比对.
     purge_keys = {_sid_dedup_key(t) for t in sid_objs}
+    if verify:
+        # Delete matching entries from the actual ACL so object-specific and
+        # inherited foreign ACEs retain their complete representation.
+        indexes = []
+        for index in range(existing_dacl.GetAceCount()):
+            kind, _, _, sid = _parse_getace_tuple(existing_dacl.GetAce(index))
+            if _sid_dedup_key(sid) in purge_keys and not (allow_only and kind == const.ACCESS_DENIED_ACE_TYPE):
+                indexes.append(index)
+        if not indexes:
+            return 0
+        protection = sd.GetSecurityDescriptorControl()[0] & const.SE_DACL_PROTECTED
+        for index in reversed(indexes):
+            existing_dacl.DeleteAce(index)
+        expected = [existing_dacl.GetAce(i) for i in range(existing_dacl.GetAceCount())]
+        _write_file_dacl(path, existing_dacl, sd=sd)
+        readback = win32security.GetFileSecurity(path, win32security.DACL_SECURITY_INFORMATION)
+        actual = readback.GetSecurityDescriptorDacl()
+        if (actual is None or [actual.GetAce(i) for i in range(actual.GetAceCount())] != expected
+                or readback.GetSecurityDescriptorControl()[0] & const.SE_DACL_PROTECTED != protection):
+            raise RuntimeError(f"Windows ACL revoke readback mismatch: {path}")
+        return len(indexes)
+
     deny_aces: list[tuple[int, int, object]] = []
     allow_aces: list[tuple[int, int, object]] = []
     removed = 0
@@ -893,14 +917,35 @@ _ACL_SLOW_OBJECT_SECONDS = 1.0
 _ACL_MAX_FAILURE_LOGS = 20
 
 
-def _walk_acl_objects(root: str, *, strict: bool | Callable[[str], bool] = False, recursive: bool = True):
+def path_through_reparse(path: str) -> bool:
+    """Inspect each existing component without following a redirect."""
+    target = Path(os.path.abspath(os.path.expandvars(path)))
+    for component in (*reversed(target.parents), target):
+        try:
+            metadata = os.lstat(component)
+        except FileNotFoundError:
+            return False
+        if stat.S_ISLNK(metadata.st_mode) or getattr(metadata, "st_file_attributes", 0) & 0x400:
+            return True
+    return False
+
+
+def _walk_acl_objects(
+    root: str, *, strict: bool | Callable[[str], bool] = False, recursive: bool = True,
+    on_junction: Callable[[str], None] | None = None,
+    skip: Callable[[str], bool] | None = None,
+):
     """Visit objects without reparse traversal; required paths cannot be skipped."""
     pending = [root]
     while pending:
         path = pending.pop()
+        if skip is not None and skip(path):
+            continue
         try:
-            stat = os.stat(path, follow_symlinks=False)
-            if os.path.islink(path) or getattr(stat, "st_file_attributes", 0) & 0x400:
+            metadata = os.stat(path, follow_symlinks=False)
+            if os.path.islink(path) or getattr(metadata, "st_file_attributes", 0) & 0x400:
+                if on_junction is not None and path != root and getattr(metadata, "st_reparse_tag", 0) == 0xA0000003:
+                    on_junction(path)
                 continue
             yield path
             if recursive and os.path.isdir(path):
@@ -1050,6 +1095,7 @@ def _write_bounded_acl(path: str, root: str, acl, sd, aces: list, sid_keys: set[
 def _apply_bounded_acl(
     root: str, sid_objs: list, policy: dict, *, require_write: bool = False,
     changes: list[_AclChange] | None = None, recursive: bool = True, legacy_owner_sid: str | None = None,
+    junction_updates: list[tuple[str, bool]] | None = None,
 ) -> list[str]:
     """Apply final policy per object; never ask Windows to propagate a whole tree.
 
@@ -1062,7 +1108,7 @@ def _apply_bounded_acl(
     deny = {axis: _compile_acl_rules(policy[f"deny_{axis}"]) for axis in ("read", "write")}
     visited = written = failed = 0
     t0 = time.perf_counter()
-    if os.path.islink(root) or getattr(os.stat(root, follow_symlinks=False), "st_file_attributes", 0) & 0x400:
+    if path_through_reparse(root):
         raise ValueError(f"Refusing recursive sandbox ACL on reparse point: {root}")
     walk_root = str(_expand_fs_path(root))
     # The walk never follows reparse points, so descendants of a permitted
@@ -1081,7 +1127,9 @@ def _apply_bounded_acl(
             _acl_subtree_contains_rule(key, allow["write"] + deny["read"] + deny["write"])
         )
 
-    for path in _walk_acl_objects(walk_root, strict=required_subtree if require_write else False, recursive=recursive):
+    junctions = []
+    for path in _walk_acl_objects(walk_root, strict=required_subtree if require_write else False,
+                                  recursive=recursive, on_junction=junctions.append if require_write else None):
         visited += 1
         if visited % _ACL_PROGRESS_EVERY == 0:
             logger.info(
@@ -1132,6 +1180,10 @@ def _apply_bounded_acl(
         "[ACL] tree done path=%s objects=%d written=%d failed=%d elapsed=%.2fs",
         walk_root, visited, written, failed, time.perf_counter() - t0,
     )
+    if junction_updates is not None:
+        for junction in junctions:
+            rights, denied = _effective_acl_rights(os.path.normcase(junction), allow, deny)
+            junction_updates.append((junction, not denied and bool(rights & const.FILE_DELETE_ACCESS)))
     # Revoke walks this root explicitly too. Keep persistence in its existing
     # root-based format rather than adding every child to registry history.
     return [root] if visited else []
@@ -1154,6 +1206,10 @@ def apply_sandbox_acl(
     Returns: 施加过 ACE 的顶层路径列表, 供 revoke_sandbox_acl 按清单撤销.
     """
     _require_windows()
+    required_paths = list(allow_write) or [workspace]
+    for path in [workspace, *required_paths]:
+        if path_through_reparse(path):
+            raise ValueError(f"Refusing required sandbox ACL on a reparse point: {path}")
     sid = get_synthetic_write_sid()
     allow_read = list(allow_read) if allow_read else []
     deny_read = list(deny_read) if deny_read else []
@@ -1169,8 +1225,9 @@ def apply_sandbox_acl(
 
     # Every explicit write target is required, including targets outside the
     # automatic workspace/project roots. Read-only targets remain optional.
-    required_paths = list(allow_write) or [workspace]
-    original_roots = [os.path.abspath(os.path.expandvars(p)) for p in bounded_roots or [] if os.path.isdir(p)]
+    bounded_roots = [p for p in bounded_roots or [] if not path_through_reparse(p)]
+    allow_read = [p for p in (allow_read or [workspace]) if not path_through_reparse(p)]
+    original_roots = [os.path.abspath(os.path.expandvars(p)) for p in bounded_roots if os.path.isdir(p)]
     original_keys = {os.path.normcase(p) for p in original_roots}
     write_keys = {os.path.normcase(os.path.abspath(os.path.expandvars(p))) for p in required_paths}
 
@@ -1208,7 +1265,7 @@ def apply_sandbox_acl(
         ) for root in roots)
 
     write_targets = list(allow_write) or [workspace]
-    read_targets = allow_read or [workspace]
+    read_targets = allow_read
     bounded_policy = {
         "allow_write": write_targets, "allow_read": read_targets,
         "deny_write": deny_write, "deny_read": deny_read,
@@ -1219,15 +1276,23 @@ def apply_sandbox_acl(
             if _bounded(expanded) and not os.path.exists(expanded):
                 os.makedirs(expanded, exist_ok=True)
     changes: list[_AclChange] = []
+    junction_updates: list[tuple[str, bool]] = []
     try:
         for root in roots:
             applied.extend(_apply_bounded_acl(
                 root, purge_sids, bounded_policy, require_write=True, changes=changes, recursive=recursive_root(root),
-                legacy_owner_sid=sandbox_user_sid,
+                legacy_owner_sid=sandbox_user_sid, junction_updates=junction_updates,
             ))
     except Exception:
         _rollback_acl_changes(changes)
         raise
+    from jiuwenbox.supervisor.win_junction_acl import sync_junction_delete
+
+    for junction, grant in junction_updates:
+        try:
+            sync_junction_delete(junction, purge_sids, grant=grant)
+        except Exception:
+            logger.warning("[ACL] junction DELETE update failed path=%s", junction, exc_info=True)
     for path in required_paths:
         expanded = os.path.abspath(os.path.expandvars(path))
         key = os.path.normcase(expanded)
@@ -1374,7 +1439,6 @@ def apply_sandbox_acl(
                 "allow_read 路径已由 install 预装读 ACL, 跳过运行时 grant: %s",
                 expanded,
             )
-            applied.append(expanded)
             _n_seg += 1
             continue
         try:
@@ -1477,6 +1541,9 @@ def apply_sandbox_acl(
 def revoke_sandbox_acl(
     paths: list[str] | str,
     sandbox_user_sid: str | None = None,
+    *,
+    preserve_roots: tuple[str, ...] = (),
+    strict: bool = False,
 ) -> None:
     """撤销沙箱施加的所有 ACE (合成 SID + 真实 jbx-sandbox SID).
 
@@ -1486,7 +1553,10 @@ def revoke_sandbox_acl(
         sandbox_user_sid: 真实 jbx-sandbox SID 字符串.
     """
     _require_windows()
-    win32security, win32con, _ = _ensure_pywin32()
+    from jiuwenbox.supervisor.win_acl_ownership import WindowsAclCleanupError
+    from jiuwenbox.supervisor.win_acl_recovery import recover_dacl_management
+    from jiuwenbox.supervisor.win_junction_acl import sync_junction_delete
+
     sid_str = get_synthetic_write_sid()
     target_sids = [_resolve_sid(sid_str)]
     if sandbox_user_sid:
@@ -1501,29 +1571,85 @@ def revoke_sandbox_acl(
     # first, then descendants, without triggering implicit kernel propagation.
     cleaned = 0
     seen: set[str] = set()
+    failures: list[tuple[str, Exception]] = []
+    failure_count = 0
+    parents = {os.path.normcase(str(parent)) for root in preserve_roots for parent in Path(root).parents}
+
+    def preserved(path: str) -> bool:
+        key = os.path.normcase(os.path.abspath(path))
+        return any(_acl_rule_covers(root, key) for root in preserve_roots)
+
+    def revoke_junction(path: str) -> None:
+        try:
+            sync_junction_delete(path, target_sids)
+        except Exception as exc:
+            record_failure(path, exc)
+
+    def record_failure(path: str, exc: Exception) -> None:
+        nonlocal failure_count
+        failure_count += 1
+        if len(failures) < _ACL_MAX_FAILURE_LOGS:
+            failures.append((path, exc))
+
+    def revoke_target(target: str, root: str) -> int:
+        def purge():
+            return purge_sid_aces(target, target_sids, propagate=False, check_forbidden=False, verify=strict)
+
+        try:
+            return purge()
+        except Exception as exc:
+            if not sandbox_user_sid or getattr(exc, "winerror", None) != 5:
+                raise
+            with recover_dacl_management(target, root, sandbox_user_sid, _acl_object_identity(target)) as repaired:
+                if repaired is None:
+                    raise exc
+                return purge()
+
     for root_path in root_list:
         p = os.path.expandvars(root_path)
-        if not os.path.exists(p) or os.path.normcase(os.path.abspath(p)) in seen:
+        if os.path.normcase(os.path.abspath(p)) in seen:
+            continue
+        try:
+            os.lstat(p)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            record_failure(p, exc)
             continue
         if _is_acl_forbidden_path(p):
             logger.warning("拒绝改盘符根/Users 的 DACL (revoke): %s", p)
             continue
         try:
-            for target in _walk_acl_objects(p):
+            if path_through_reparse(p):
+                raise ValueError("revoke root became a reparse point")
+            for target in _walk_acl_objects(p, strict=strict, skip=preserved, on_junction=revoke_junction):
                 key = os.path.normcase(os.path.abspath(target))
                 if key in seen:
                     continue
                 seen.add(key)
                 try:
-                    removed = purge_sid_aces(
-                        target, target_sids, propagate=False, check_forbidden=False,
-                    )
-                except Exception:  # noqa: BLE001 - 单对象失败不放弃整棵树
-                    logger.debug("revoke 单个对象失败: %s", target, exc_info=True)
+                    removed = revoke_target(target, p)
+                    if key in parents:
+                        for sid in target_sids:
+                            _set_ace_no_propagate(
+                                target, sid, rights=const.FILE_TRAVERSE, mode="ALLOW", inheritable=False,
+                            )
+                except Exception as exc:  # Continue to clean the other objects.
+                    if isinstance(exc, FileNotFoundError) or getattr(exc, "winerror", None) in {2, 3}:
+                        continue
+                    record_failure(target, exc)
                     continue
                 if removed > 0:
                     cleaned += 1
                     logger.debug("revoke: 清理 %s 上 %d 个 ACE", target, removed)
-        except Exception:  # noqa: BLE001 - ACL 清理是 best-effort
-            logger.debug("revoke 单个路径失败: %s", p, exc_info=True)
+        except Exception as exc:
+            record_failure(p, exc)
+    if failures:
+        for path, exc in failures:
+            logger.warning("[ACL] revoke failed path=%s: %s", path, exc)
+        if strict:
+            path, exc = failures[0]
+            raise WindowsAclCleanupError(
+                f"Windows ACL cleanup failed on {path!r} ({failure_count} errors): {exc}"
+            ) from exc
     logger.info("撤销沙箱 ACL 完成: 清理根路径数=%d", cleaned)

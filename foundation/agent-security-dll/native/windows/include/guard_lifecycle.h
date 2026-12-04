@@ -12,7 +12,16 @@ typedef struct {
     WCHAR archive[32768], port[16], token[256], result_file[32768];
 } GuardRecoveryBootstrap;
 
-enum { GUARD_CAP_SHIELD = 1, GUARD_CAP_RECOVERY = 2 };
+static const GUID guard_sandbox_dns_guid =
+    {0x95997241,0xaefe,0x4eaa,{0x96,0x26,0x3d,0x4b,0xe8,0x75,0x67,0xe0}};
+#define GUARD_SANDBOX_DNS_BOOTSTRAP 0x53444e31u
+#define GUARD_SANDBOX_DNS_READY 93u
+typedef struct {
+    DWORD magic, recovery;
+    WCHAR pipe[256];
+} GuardSandboxDnsBootstrap;
+
+enum { GUARD_CAP_SHIELD = 1, GUARD_CAP_RECOVERY = 2, GUARD_CAP_SANDBOX_DNS = 4 };
 enum { GUARD_DELETE_RECOVER = 0, GUARD_DELETE_PERMANENT = 1 };
 typedef struct Config {
     DWORD magic;

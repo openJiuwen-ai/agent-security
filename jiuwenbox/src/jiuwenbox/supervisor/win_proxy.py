@@ -32,6 +32,7 @@ from jiuwenbox.iptext import cidr, ipv4, ipv6
 from jiuwenbox.logging_config import configure_logging
 from jiuwenbox.models.policy import NetworkRulePolicy
 from jiuwenbox.supervisor import win_constants as const
+from jiuwenbox.supervisor.win_dns_limits import DnsQueryLimits, canonical_name, matching_domain_rule
 from jiuwenbox.supervisor.win_upstream import resolve_upstream
 
 configure_logging()
@@ -79,6 +80,7 @@ class EgressFilter:
         disable_all: bool = False,
     ) -> None:
         self.egress = egress
+        self._dns_limits = DnsQueryLimits("windows-proxy")
         self.ingress = ingress
         # 网络总开关 (disable_all). True 时短路拒绝所有出站, 不清空
         # allow/blocked_domains (用户配置原样保留, 关掉总开关即恢复).
@@ -101,23 +103,6 @@ class EgressFilter:
             except ValueError:
                 logger.warning("忽略无效 IP/CIDR 规则: %s", v)
         return nets
-
-    @staticmethod
-    def _domain_matches(pattern: str, host: str) -> bool:
-        """通配符域名匹配: '*.example.com' 匹配 'a.example.com' / 'example.com'?.
-
-        约定 (与 network.py resolve_domains 一致): 通配符前缀 '*' 匹配任意
-        子域; 无通配符则精确匹配.
-        """
-        if not pattern or not host:
-            return False
-        pat = pattern.lower().strip()
-        host = host.lower().strip()
-        if pat.startswith("*."):
-            base = pat[2:]
-            # *.example.com 匹配 sub.example.com, 也匹配 example.com (兼容写法).
-            return host == base or host.endswith("." + base)
-        return pat == host
 
     @staticmethod
     def _ip_in_networks(ip_str: str, nets: list) -> bool:
@@ -144,38 +129,46 @@ class EgressFilter:
              - allowed_ports 是另一条 ACCEPT-by-port 规则.
              对齐 Linux iptables 的独立 ACCEPT 链 (review MAJOR #10:
              旧版在 IP+port 同时存在时做 AND, 比 Linux 严).
-          3. 无任何 allow 规则: 按 default.
+          3. default=deny 时，域名需要独立的解析授权。IP 和端口规则只授权连接。
+          4. 无任何 allow 规则: 按 default.
         """
         if self.disable_all:
             return False, "network disabled (disable_all)", []
         host = host.lower().rstrip(".")
         if not host or _host_has_controls(host) or not 1 <= port <= 65535:
             return False, "invalid destination", []
+        try:
+            ip_host = str(ipaddress.ip_address(host))
+        except ValueError:
+            ip_host = None
+            host = canonical_name(host)
+            if host is None:
+                return False, "invalid DNS destination", []
 
         # 1. 域名 deny 优先.
-        for pat in self._blocked_domains:
-            if self._domain_matches(pat, host):
-                return False, f"domain blocked by {pat}", []
+        blocked_domain = matching_domain_rule(self._blocked_domains, host)
+        if blocked_domain is not None:
+            return False, f"domain blocked by {blocked_domain}", []
 
         # 2. 端口 deny.
         if port in self._blocked_ports:
             return False, f"port {port} blocked", []
 
-        domain_allowed = any(self._domain_matches(pat, host) for pat in self._allowed_domains)
+        domain_rule = matching_domain_rule(self._allowed_domains, host)
+        domain_allowed = domain_rule is not None
         port_in_allow = port in self._allowed_ports
         if self.egress.default == "deny" and not self._has_allow_rules():
             return False, "default deny (no allow rules)", []
-        # The host resolver is outside WFP's sandbox account. Avoid sending
-        # DNS queries for names that cannot match the active allow policy.
-        if self.egress.default == "deny" and not (domain_allowed or port_in_allow or self._allowed_ips):
-            return False, f"{host}:{port} not in any allow rule", []
-
         # Resolve once so direct connections use only validated IPs.
         resolved_ips: list[str] = []
-        ip_host: str | None = None
-        try:
-            ip_host = str(ipaddress.ip_address(host))
-        except ValueError:
+        if ip_host is None:
+            # The host resolver runs outside the sandbox account. Explicitly
+            # authorize names before handing them to it under default deny.
+            if self.egress.default == "deny" and not domain_allowed:
+                return False, "domain resolution not allowed under default deny", []
+            reason = self._dns_limits.rejection(host, domain_rule)
+            if reason:
+                return False, reason, []
             try:
                 infos = socket.getaddrinfo(
                     host, None, socket.AF_UNSPEC, socket.SOCK_STREAM,
@@ -184,7 +177,7 @@ class EgressFilter:
                     resolved_ips.append(info[4][0])
             except socket.gaierror:
                 if self._blocked_ips or self.egress.default == "deny":
-                    return False, f"unresolvable destination {host}", []
+                    return False, "unresolvable destination", []
                 # A trusted upstream proxy may resolve names unavailable locally.
                 return True, "unresolvable domain, default allow", []
 
@@ -227,7 +220,7 @@ class EgressFilter:
                 return True, f"explicitly allowed ({'+'.join(reasons)})", ips_to_check
             if self.egress.default != "deny":
                 return True, "default allow (no allow rule matched)", ips_to_check
-            return False, f"{host}:{port} not in any allow rule", []
+            return False, "destination not in any allow rule", []
 
         # 5. 无任何 allow 规则: 按 default.
         if self.egress.default == "deny":
@@ -297,10 +290,11 @@ def _host_has_controls(host: str) -> bool:
 
 
 def _log_host(host: str) -> str:
-    """日志里不回放带控制字符的 host, 避免把一行日志拆成多行."""
-    if not host or _host_has_controls(host):
-        return "<rejected>"
-    return host
+    """Log IP literals without echoing sandbox-controlled DNS names."""
+    try:
+        return str(ipaddress.ip_address(host))
+    except ValueError:
+        return "<hostname>"
 
 
 def _reject_request_injection(value: str) -> None:

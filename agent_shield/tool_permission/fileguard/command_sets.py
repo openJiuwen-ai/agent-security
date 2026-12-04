@@ -21,7 +21,7 @@ PATH_AWARE_COMMANDS = frozenset({
     "ren", "rename", "xcopy", "robocopy", "mklink", "replace",
     # PowerShell cmdlets + common aliases
     "get-content", "gc", "get-item", "gi", "get-childitem", "gci",
-    "set-content", "add-content", "clear-content", "clc",
+    "set-content", "add-content", "ac", "clear-content", "clc",
     "out-file", "tee", "tee-object", "sc",
     "remove-item", "ri", "new-item", "ni",
     "copy-item", "cpi", "move-item", "mi", "rename-item", "rni",
@@ -41,7 +41,7 @@ READ_CMDS = frozenset({
 
 WRITE_CMDS = frozenset({
     "mkdir", "touch", "chmod", "chown", "md",
-    "set-content", "add-content", "clear-content", "clc",
+    "set-content", "add-content", "ac", "clear-content", "clc",
     "out-file", "tee", "tee-object", "sc",
     "new-item", "ni", "mklink", "shred", "truncate",
     # Archive cmdlets: named -Path/-DestinationPath order varies; count all as write.
@@ -80,7 +80,7 @@ SYNC_CMDS = frozenset({"xcopy", "robocopy"})
 
 PS_NAMED_PATH_CMDS = frozenset({
     "get-content", "gc", "get-item", "gi", "get-childitem", "gci",
-    "set-content", "add-content", "clear-content", "clc",
+    "set-content", "add-content", "ac", "clear-content", "clc",
     "out-file", "tee-object", "sc",
     "remove-item", "ri", "new-item", "ni",
     "copy-item", "cpi", "move-item", "mi", "rename-item", "rni",

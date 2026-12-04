@@ -1,0 +1,14 @@
+# gitleaks 误报指纹豁免清单（fingerprint = commit:file:rule:line，历史提交 SHA 恒定不变）
+# 注：tests/ 目录已由 .gitleaks.toml 统一放行，此处仅保留非测试目录的误报指纹
+
+# jiuwenbox Windows 防火墙（WFP）GUID 常量：为 Windows SDK 文档化的系统标识符，非凭证
+b5ed7c00ac4e5989292824650ef3ec6c63884b30:jiuwenbox/src/jiuwenbox/supervisor/win_constants.py:generic-api-key:324
+b5ed7c00ac4e5989292824650ef3ec6c63884b30:jiuwenbox/src/jiuwenbox/supervisor/win_constants.py:generic-api-key:325
+b5ed7c00ac4e5989292824650ef3ec6c63884b30:jiuwenbox/src/jiuwenbox/supervisor/win_constants.py:generic-api-key:395
+b5ed7c00ac4e5989292824650ef3ec6c63884b30:jiuwenbox/src/jiuwenbox/supervisor/win_constants.py:generic-api-key:398
+b5ed7c00ac4e5989292824650ef3ec6c63884b30:jiuwenbox/src/jiuwenbox/supervisor/win_constants.py:generic-api-key:399
+b5ed7c00ac4e5989292824650ef3ec6c63884b30:jiuwenbox/src/jiuwenbox/supervisor/win_constants.py:generic-api-key:400
+b5ed7c00ac4e5989292824650ef3ec6c63884b30:jiuwenbox/src/jiuwenbox/supervisor/win_constants.py:generic-api-key:401
+b5ed7c00ac4e5989292824650ef3ec6c63884b30:jiuwenbox/src/jiuwenbox/supervisor/win_constants.py:generic-api-key:404
+b5ed7c00ac4e5989292824650ef3ec6c63884b30:jiuwenbox/src/jiuwenbox/supervisor/win_constants.py:generic-api-key:405
+

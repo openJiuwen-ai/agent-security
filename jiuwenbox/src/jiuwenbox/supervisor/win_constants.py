@@ -440,6 +440,7 @@ REG_VALUE_PREINSTALLED_PATHS = "preinstalled_paths"
 # install 时已预授 WRITE_DAC 的 deny/allow 路径集合 (JSON).
 # ensure_windows_setup 增量检测: runtime policy 新增 deny/allow 路径时自动弹 UAC 补授权.
 REG_VALUE_ACL_POLICY_PATHS = "acl_policy_paths"
+REG_VALUE_APPLIED_ACL_PATHS = "applied_acl_paths"
 
 # UAC 提权子进程的命令行标记.
 INSTALL_SUBCOMMAND = "--install"
