@@ -87,3 +87,7 @@ vendor/node/
 !/foundation/agent-security-dll/src/agent_security_dll/bin/x64/process_guard.exe
 !/foundation/agent-security-dll/src/agent_security_dll/bin/x86/agent_security_guard.dll
 !/foundation/agent-security-dll/src/agent_security_dll/bin/x86/agent_security_guard.manifest.json
+
+# security_skill_scan local LLM configs (secrets)
+security_skill_scan/src/configs/llm/*.yaml
+!security_skill_scan/src/configs/llm/*.example.yaml
