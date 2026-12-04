@@ -23,6 +23,7 @@ by all subsequent forks).
 from __future__ import annotations
 
 import enum
+import errno
 import logging
 import os
 import shutil
@@ -83,6 +84,23 @@ def _v2_controllers_enabled_at(path: Path) -> set[str]:
     except OSError:
         return set()
     return set(text.split())
+
+
+def _subtree_controllers_enabled(path: Path) -> bool:
+    """Whether every required controller is enabled in ``path``'s subtree.
+
+    Reads ``path/cgroup.subtree_control`` back; the file lists the enabled
+    controllers as whitespace-separated names (no ``+`` prefix). Used to tell
+    the two EBUSY readings apart: already-enabled (safe) versus a domain
+    controller that could not be enabled while the cgroup holds internal
+    processes (unsafe to ignore).
+    """
+    try:
+        text = (path / "cgroup.subtree_control").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    enabled = set(text.split())
+    return all(name in enabled for name in _REQUIRED_CONTROLLERS)
 
 
 def _v2_available() -> bool:
@@ -204,14 +222,29 @@ def _ensure_jiuwenbox_root_v2() -> Path:
     try:
         _write_file(jiuwenbox_root / "cgroup.subtree_control", enable_line)
     except OSError as exc:
-        # If the jiuwenbox root already has the controllers enabled, this
-        # write either succeeds or returns EBUSY; treat any other failure
-        # as a real error.
-        if getattr(exc, "errno", None) not in (0, None):
+        # EBUSY has two readings. The benign one: the controllers are already
+        # enabled (the kernel skips redundant enables, so this only fires in
+        # corner cases). The dangerous one: enabling a domain controller
+        # (memory/cpu) on a cgroup that still holds internal processes fails
+        # with EBUSY and the controller stays DISABLED -- proceeding would let
+        # the later limit writes fail with a misleading error. So an EBUSY is
+        # only tolerated after reading cgroup.subtree_control back and seeing
+        # every required controller enabled. Any other failure is a real error.
+        if getattr(exc, "errno", None) != errno.EBUSY:
             raise CgroupSetupError(
                 f"failed to enable controllers in {jiuwenbox_root}: "
                 f"{exc.strerror or exc}"
             ) from exc
+        if not _subtree_controllers_enabled(jiuwenbox_root):
+            raise CgroupSetupError(
+                f"failed to enable controllers in {jiuwenbox_root}: "
+                f"{exc.strerror or exc} (subtree_control readback shows "
+                "required controllers not all enabled)"
+            ) from exc
+        logger.debug(
+            "controllers already enabled in %s (EBUSY tolerated): %s",
+            jiuwenbox_root, exc,
+        )
 
     return jiuwenbox_root
 
