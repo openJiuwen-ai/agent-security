@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import ClassVar
 
 import yaml
-
+from security_skill_scan.core.categories import category_for_rule
 from security_skill_scan.core.logging import get_logger
 from security_skill_scan.core.stages import UpstreamFindings
 from security_skill_scan.core.types import FileChunk, Finding, SkillContext
@@ -234,6 +234,9 @@ class RegexStage:
                         evidence=self._evidence.apply(match),
                         stage=self._stage_name,
                         risk_point=rule.get("message", ""),
+                        category=category_for_rule(
+                            str(rule.get("id", "")), rule.get("category")
+                        ),
                     )
                 )
         return findings
