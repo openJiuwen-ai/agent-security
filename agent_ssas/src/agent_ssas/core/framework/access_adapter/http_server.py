@@ -48,26 +48,6 @@ def _is_loopback_host(host: str) -> bool:
         return False
 
 
-def _normalized_token(token: str | None) -> str | None:
-    """Return the token to enforce, or ``None`` when authentication is off.
-
-    ``None`` disables authentication; an empty or whitespace-only value is a
-    misconfiguration and must fail closed instead of silently disabling the
-    middleware.
-    """
-    if token is None:
-        return None
-    if not isinstance(token, str):
-        raise ValueError("ssas.http_token must be a string or null")
-    normalized = token.strip()
-    if not normalized:
-        raise ValueError(
-            "ssas.http_token is set but empty; remove it to disable authentication "
-            "or configure a non-empty token"
-        )
-    return normalized
-
-
 class TokenAuthMiddleware(BaseHTTPMiddleware):
     """HTTP Bearer token 认证中间件。
 
@@ -154,8 +134,13 @@ def create_app(config: AgentSSASConfig | None = None) -> FastAPI:
     app.state.ssas_backend_lock = asyncio.Lock()
 
     # 空 token 视为配置错误并拒绝启动,避免"配置了认证却静默放行"。
-    token = _normalized_token(config.http_token)
+    token = config.normalized_http_token()
     app.state.ssas_token = token
+    if token is not None and not token:
+        raise ValueError(
+            "ssas.http_token is set but empty; remove it to disable authentication "
+            "or configure a non-empty token"
+        )
 
     # 未启用认证时只允许回环绑定,避免事件上报接口默认暴露到网络。
     if token is None and not _is_loopback_host(config.http_host):

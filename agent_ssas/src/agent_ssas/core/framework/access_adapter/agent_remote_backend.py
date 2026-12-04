@@ -42,8 +42,9 @@ class AgentSSASRemoteBackend:
         """
         self._config = config
         headers: dict[str, str] = {}
-        if config.http_token:
-            headers["Authorization"] = f"Bearer {config.http_token}"
+        token = config.normalized_http_token()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
         self._client = httpx.AsyncClient(
             base_url=config.http_endpoint,
             timeout=config.http_timeout,

@@ -13,6 +13,7 @@ import httpx
 import pytest
 from httpx import ASGITransport
 
+from agent_ssas.core.framework.access_adapter.agent_remote_backend import AgentSSASRemoteBackend
 from agent_ssas.core.framework.access_adapter.http_server import create_app
 from agent_ssas.core.framework.config.settings import AgentSSASConfig
 from agent_ssas.core.modes.http import server as http_mode_server
@@ -345,6 +346,20 @@ class TestHttpExposure:
         monkeypatch.setenv("SSAS_HTTP_HOST", ANY_HOST)
         monkeypatch.setenv("SSAS_HTTP_TOKEN", TEST_TOKEN)
         assert create_app() is not None
+
+    @staticmethod
+    def test_config_normalizes_token():
+        """服务端与客户端共用同一份裁剪后的 token。"""
+        assert AgentSSASConfig(http_token="  tok\n").normalized_http_token() == "tok"
+        assert AgentSSASConfig(http_token="   ").normalized_http_token() == ""
+        assert AgentSSASConfig(http_token=None).normalized_http_token() is None
+
+    @staticmethod
+    def test_remote_backend_uses_normalized_token(tmp_path):
+        """客户端 Authorization 头不能再带环境变量里的换行/空白。"""
+        config = AgentSSASConfig(ssas_home=str(tmp_path), http_token="  tok\n")
+        backend = AgentSSASRemoteBackend(config)
+        assert backend._client.headers["Authorization"] == "Bearer tok"
 
     @staticmethod
     def test_create_app_without_config_rejects_exposed_unauthenticated(monkeypatch):

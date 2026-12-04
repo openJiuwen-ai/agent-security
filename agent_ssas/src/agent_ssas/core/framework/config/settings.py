@@ -116,6 +116,19 @@ class AgentSSASConfig:
         home = self.ssas_home or self._resolve_ssas_home()
         return str(Path(home) / "ssas")
 
+    def normalized_http_token(self) -> str | None:
+        """返回去掉首尾空白的 HTTP token。
+
+        ``None`` 表示关闭认证;配置了但为空串时返回空串,由服务端启动校验
+        负责 fail-closed。客户端与服务端共用该方法,避免一端裁剪、另一端
+        保留换行导致鉴权失败。
+        """
+        if self.http_token is None:
+            return None
+        if not isinstance(self.http_token, str):
+            raise ValueError("ssas.http_token must be a string or null")
+        return self.http_token.strip()
+
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> AgentSSASConfig:
         """从 dict 加载配置。
