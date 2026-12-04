@@ -696,6 +696,24 @@ async def _run_level(
         else:
             outputs[entry.name] = result
 
+    # A timed-out sync stage still has a worker thread.  Wait for it here,
+    # before this level returns and the scan can release its concurrency
+    # slot, so a replacement scan cannot overlap with the abandoned worker.
+    # The timeout event has already been emitted above; the thread's late
+    # output is ignored by the abandoned flag, but its resources are not.
+    if sync_futures:
+        drain = asyncio.ensure_future(
+            asyncio.gather(*sync_futures, return_exceptions=True)
+        )
+        try:
+            await asyncio.shield(drain)
+        except asyncio.CancelledError:
+            # Keep waiting even when the scan itself is cancelled: the worker
+            # thread cannot be stopped, so the caller must not release the
+            # work directory or quota while it is still running.
+            await drain
+            raise
+
 
 class _StageTimeoutError(Exception):
     """Raised when a stage exceeds its per-stage time budget."""
