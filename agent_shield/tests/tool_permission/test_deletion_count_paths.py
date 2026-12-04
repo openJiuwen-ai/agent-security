@@ -102,6 +102,142 @@ def test_trailing_separator_counts_link_target_contents(tmp_path):
     assert del_count.count_deletion_targets("rm -rf link/", "bash", tmp_path) == (3, [str(target)])
 
 
+def test_trailing_separator_on_link_survives_realpath_failure(tmp_path, monkeypatch):
+    """realpath 在链接上抛 OSError（如 junction 的 WinError 448）时不允许丢计数。"""
+    if sys.platform == "win32":
+        import _winapi
+
+        target = tmp_path / "target"
+        target.mkdir()
+        for number in range(3):
+            (target / str(number)).write_text("data", encoding="utf-8")
+        link = tmp_path / "link"
+        try:
+            _winapi.CreateJunction(str(target), str(link))
+        except OSError as exc:
+            pytest.skip(f"junction creation unavailable: {exc}")
+        cleanup = os.rmdir
+    else:
+        target = tmp_path / "target"
+        target.mkdir()
+        for number in range(3):
+            (target / str(number)).write_text("data", encoding="utf-8")
+        link = tmp_path / "link"
+        try:
+            link.symlink_to(target, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"symlink creation unavailable: {exc}")
+        cleanup = os.unlink
+    monkeypatch.setattr(
+        del_count.os.path, "realpath",
+        lambda path, **kwargs: (_ for _ in ()).throw(OSError("simulated realpath failure")),
+    )
+    try:
+        count, paths = del_count.count_deletion_targets("rm -rf link/", "bash", tmp_path)
+        assert count == 3
+        assert paths == [str(target)]
+    finally:
+        cleanup(link)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows 扩展路径前缀")
+def test_volume_guid_readlink_target_keeps_prefix_and_counts(tmp_path, monkeypatch):
+    """readlink 返回 \\\\?\\\\Volume{GUID} 设备路径时不允许误剥前缀。
+
+    剥掉前缀会得到无盘符的相对路径,abspath 拼到链接所在目录后 lstat
+    落空,rm -rf link/ 的目标内容计数归零、绕过批量删除审批阈值。
+    """
+    import _winapi
+
+    target = tmp_path / "target"
+    target.mkdir()
+    for number in range(3):
+        (target / str(number)).write_text("data", encoding="utf-8")
+    link = tmp_path / "link"
+    try:
+        _winapi.CreateJunction(str(target), str(link))
+    except OSError as exc:
+        pytest.skip(f"junction creation unavailable: {exc}")
+
+    # 模拟挂到卷设备上的真实目录:readlink 直接给出 \\?\Volume{...} 路径,
+    # lstat/scandir 对该路径按真实目录响应(3 个文件)。
+    volume_path = os.path.join(
+        "\\\\?\\Volume{5a3f4b2e-1111-2222-3333-444455556666}\\",
+        str(target).replace(":", "", 1),
+    )
+    real_lstat, real_scandir = os.lstat, os.scandir
+
+    def volume_lstat(path, *args, **kwargs):
+        if os.fspath(path) == volume_path:
+            return real_lstat(target)
+        return real_lstat(path, *args, **kwargs)
+
+    def volume_scandir(path, *args, **kwargs):
+        if os.fspath(path) == volume_path:
+            return real_scandir(target, *args, **kwargs)
+        return real_scandir(path, *args, **kwargs)
+
+    monkeypatch.setattr(del_count.os, "lstat", volume_lstat)
+    monkeypatch.setattr(del_count.os, "scandir", volume_scandir)
+    monkeypatch.setattr(
+        del_count.os.path, "realpath",
+        lambda path, **kwargs: (_ for _ in ()).throw(OSError("simulated realpath failure")),
+    )
+    monkeypatch.setattr(del_count.os, "readlink", lambda path: volume_path)
+
+    try:
+        count, paths = del_count.count_deletion_targets("rm -rf link/", "bash", tmp_path)
+        # 路径保持扩展前缀(未被剥成相对路径拼进链接目录),计数按目标内容计
+        assert paths == [volume_path]
+        assert count == 3
+    finally:
+        os.rmdir(link)
+
+
+def test_unreadable_link_target_requests_approval_not_undercount(tmp_path, monkeypatch):
+    """realpath 与首个 readlink 都失败时,不允许退化成按链接本体计 1。
+
+    带尾部分隔符的链接删除按目标目录内容保守计数;链接读不出目标时
+    删除范围无法判定,必须转审批(_DeletionCountIncompleteError),否则
+    达阈值的批量删除会静默放行——正是该分支注释要避免的低估。
+    """
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "file").write_text("data", encoding="utf-8")
+    link = tmp_path / "link"
+    if sys.platform == "win32":
+        import _winapi
+
+        try:
+            _winapi.CreateJunction(str(target), str(link))
+        except OSError as exc:
+            pytest.skip(f"junction creation unavailable: {exc}")
+        cleanup = os.rmdir
+    else:
+        try:
+            link.symlink_to(target, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"symlink creation unavailable: {exc}")
+        cleanup = os.unlink
+    monkeypatch.setattr(
+        del_count.os.path, "realpath",
+        lambda path, **kwargs: (_ for _ in ()).throw(OSError("simulated realpath failure")),
+    )
+    monkeypatch.setattr(
+        del_count.os, "readlink",
+        lambda path: (_ for _ in ()).throw(OSError("unreadable reparse data")),
+    )
+    try:
+        with pytest.raises(ValueError):
+            del_count.count_deletion_targets("rm -rf link/", "bash", tmp_path)
+        result = DeletionGuard(
+            soft_delete_enabled=True, workspace_root=str(tmp_path)
+        ).evaluate("bash", {"command": "rm -rf link/", "shell_type": "bash"})
+        assert result is not None and result.permission is PermissionLevel.ASK
+    finally:
+        cleanup(link)
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows directory junction")
 def test_native_junction_retains_identity_and_trailing_separator_range(tmp_path):
     import _winapi
