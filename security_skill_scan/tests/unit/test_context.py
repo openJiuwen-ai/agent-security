@@ -78,7 +78,7 @@ class TestBuildBasic:
     ) -> None:
         started = threading.Event()
         release = threading.Event()
-        original_build = builder._build_sync
+        original_build = getattr(builder, "_build_sync")
 
         def slow_build(*args: object, **kwargs: object) -> SkillContext:
             started.set()
