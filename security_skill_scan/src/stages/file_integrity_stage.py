@@ -40,6 +40,7 @@ from __future__ import annotations
 
 from typing import Any, ClassVar
 
+from security_skill_scan.core.categories import category_for_rule
 from security_skill_scan.core.logging import get_logger
 from security_skill_scan.core.stages import SyncStage, UpstreamFindings
 from security_skill_scan.core.types import Finding, SkillContext
@@ -121,6 +122,7 @@ class FileIntegrityStage(SyncStage):
                             "Symlink escapes the target directory: the target is "
                             "unaudited and is live at execution time"
                         ),
+                        category=category_for_rule("file_integrity.symlink_escape"),
                         stage=self.name,
                     )
                 )
@@ -145,6 +147,7 @@ class FileIntegrityStage(SyncStage):
                             f"Extension {f.extension!r} is not scanned by any content "
                             f"scanner; a payload here would pass unnoticed"
                         ),
+                        category=category_for_rule("file_integrity.unknown_extension"),
                         stage=self.name,
                     )
                 )
@@ -179,6 +182,7 @@ class FileIntegrityStage(SyncStage):
                             "Archive nested too deeply to unpack: the content "
                             "behind it is never scanned"
                         ),
+                        category=category_for_rule("file_integrity.nested_archive_depth"),
                         stage=self.name,
                     )
                 )
@@ -199,6 +203,7 @@ class FileIntegrityStage(SyncStage):
                             "scanned; a nested archive can force this and hide a "
                             "payload behind it"
                         ),
+                        category=category_for_rule("file_integrity.scan_budget_exceeded"),
                         stage=self.name,
                     )
                 )
