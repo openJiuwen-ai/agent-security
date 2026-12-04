@@ -14,8 +14,10 @@ Covers (§12.1):
 
 from __future__ import annotations
 
+import asyncio
 import os
 import stat
+import threading
 from pathlib import Path
 
 import pytest
@@ -67,6 +69,33 @@ def mini_skill(tmp_path: Path) -> Path:
 
 class TestBuildBasic:
     """Fundamental SkillContextBuilder.build() behaviour."""
+
+    async def test_cancelling_build_waits_for_worker_thread(
+        self,
+        builder: SkillContextBuilder,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        original_build = builder._build_sync
+
+        def slow_build(*args: object, **kwargs: object) -> SkillContext:
+            started.set()
+            release.wait(5)
+            return original_build(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(builder, "_build_sync", slow_build)
+        task = asyncio.create_task(builder.build(tmp_path))
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            task.cancel()
+            await asyncio.sleep(0.1)
+            assert not task.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
 
     async def test_returns_skill_context(self, builder: SkillContextBuilder, mini_skill: Path):
         ctx = await builder.build(mini_skill)

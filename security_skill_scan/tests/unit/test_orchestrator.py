@@ -392,13 +392,13 @@ class TestStageBudget:
         assert timed_out[0].stage_name == "hanging_async"
         assert not [e for e in sub.events if e.event_type == "stage_completed"]
 
-    async def test_a_hung_sync_stage_is_abandoned_without_late_events(self) -> None:
+    async def test_a_timed_out_sync_stage_waits_for_worker_before_return(self) -> None:
         class HangingSync:
             name = "hanging_sync"
 
             @staticmethod
             def run(ctx: Any, upstream: Any, **kw: Any) -> list[Finding]:
-                time.sleep(2)
+                time.sleep(0.5)
                 return []
 
         registry = StageRegistry()
@@ -418,11 +418,12 @@ class TestStageBudget:
                 None,
                 0.05,
             )
-            assert time.monotonic() - start < 1.5
+            # The level must keep its slot until the uncancellable worker
+            # exits, rather than returning while the thread is still running.
+            assert time.monotonic() - start >= 0.4
             assert _stage_outputs.get()["hanging_sync"] == []
         finally:
             _stage_outputs.reset(token)
-            await asyncio.sleep(2.1)
         assert [e for e in sub.events if e.event_type == "stage_timeout"]
         assert not [e for e in sub.events if e.event_type == "stage_completed"]
 
