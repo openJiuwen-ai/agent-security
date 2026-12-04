@@ -355,11 +355,20 @@ class TestHttpExposure:
         assert AgentSSASConfig(http_token=None).normalized_http_token() is None
 
     @staticmethod
-    def test_remote_backend_uses_normalized_token(tmp_path):
+    def test_remote_backend_uses_normalized_token(tmp_path, monkeypatch):
         """客户端 Authorization 头不能再带环境变量里的换行/空白。"""
-        config = AgentSSASConfig(ssas_home=str(tmp_path), http_token="  tok\n")
-        backend = AgentSSASRemoteBackend(config)
-        assert backend._client.headers["Authorization"] == "Bearer tok"
+        captured = {}
+
+        class _FakeClient:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+        monkeypatch.setattr(
+            "agent_ssas.core.framework.access_adapter.agent_remote_backend.httpx.AsyncClient",
+            _FakeClient,
+        )
+        AgentSSASRemoteBackend(AgentSSASConfig(ssas_home=str(tmp_path), http_token="  tok\n"))
+        assert captured["headers"] == {"Authorization": "Bearer tok"}
 
     @staticmethod
     def test_create_app_without_config_rejects_exposed_unauthenticated(monkeypatch):
