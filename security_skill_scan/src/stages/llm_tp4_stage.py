@@ -586,6 +586,7 @@ class LLMTP4Stage:
                 evidence=validated["reasoning"],
                 risk_point="declared purpose mismatch",
                 stage=self.name,
+                category="other",
             )
         )
         return findings

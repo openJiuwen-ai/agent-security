@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import ClassVar
 
 import yaml
-
+from security_skill_scan.core.categories import category_for_rule
 from security_skill_scan.core.logging import get_logger
 from security_skill_scan.core.stages import UpstreamFindings
 from security_skill_scan.core.types import Finding, Severity, SkillContext
@@ -544,10 +544,11 @@ class SemgrepStage:
                                 evidence=evidence,
                                 stage="semgrep",
                                 risk_point=message,
-                                category=(
-                                    rule.get("category")
-                                    if isinstance(rule.get("category"), str)
-                                    else ""
+                                category=category_for_rule(
+                                    rule_id,
+                                    (rule.get("metadata") or {}).get("category")
+                                    if isinstance(rule.get("metadata"), dict)
+                                    else None,
                                 ),
                             )
                         )
@@ -725,7 +726,8 @@ class SemgrepStage:
             evidence=evidence,
             stage="semgrep",
             risk_point=risk_point,
-            category=metadata.get("category")
-            if isinstance(metadata.get("category"), str)
-            else "",
+            category=category_for_rule(
+                rule_id,
+                metadata.get("category") if isinstance(metadata, dict) else None,
+            ),
         )
