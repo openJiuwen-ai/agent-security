@@ -1,0 +1,10 @@
+# When the aggregate wheel is built from the sdist (the default two-stage
+# path of `python -m build`), setup.py's check_member_declarations_synced
+# must read each member pyproject.toml. sdists do not include them by
+# default, and a missing file fails the build outright. Keep them in.
+include agent_shield/pyproject.toml
+include agent_ssas/pyproject.toml
+include jiuwenbox/pyproject.toml
+include security_gateway/pyproject.toml
+include foundation/agent-security-dll/pyproject.toml
+include foundation/security-mask/pyproject.toml

@@ -1,6 +1,6 @@
 # Repository and install
 
-The repository root has no single install entry. Each component has its own `pyproject.toml` and is installed from its own directory. All five components require Python 3.11 or newer, and you can install only the ones you need.
+The repository root is the install entry for the aggregate distribution `openjiuwen-security`: a single wheel containing the modules of all six components, including the Windows native guard binaries. Each component also has its own `pyproject.toml` and can be installed separately from its own directory. All components require Python 3.11 or newer.
 
 ---
 
@@ -9,7 +9,7 @@ The repository root has no single install entry. Each component has its own `pyp
 | What you need | Install | Extra preparation |
 | --- | --- | --- |
 | allow / ask / deny before a tool call | `agent-shield` | None; tree-sitter is installed with the package |
-| Intercept Windows file, process, and network access | `agent-shield` + `agent-security-dll` | Windows x64; DLL guard needs the binary package |
+| Intercept Windows file, process, and network access | `agent-shield` + `agent-security-dll` | Windows x64; the binaries ship inside the aggregate wheel, and only a standalone `agent-shield` install needs the separate binary package |
 | Run commands inside a sandbox | `jiuwenbox` | Linux needs bubblewrap; Windows needs an administrator setup for accounts, WFP, and ACLs |
 | Observe agent runtime behavior and detect threats | `agent-ssas` | HTTP mode also needs `[http]` |
 | Store API keys and tokens encrypted | `security-gateway` | None |
@@ -21,17 +21,29 @@ The repository root has no single install entry. Each component has its own `pyp
 | --- | --- | --- |
 | Agent SSAS | Windows / Linux / macOS | `PyYAML`; HTTP mode also needs `[http]` (fastapi, uvicorn, httpx) |
 | JiuwenBox | Linux; Windows x64 | pydantic, fastapi, uvicorn, httpx, mcp; Linux needs bubblewrap, and network isolation also needs iproute2, iptables, nftables |
-| agent-shield | Cross-platform; native guards are Windows x64 only | `PyYAML` plus four tree-sitter packages (bash / pwsh / batch parsing); DLL guard also needs `[dll-guard]` and `agent-security-dll` |
+| agent-shield | Cross-platform; native guards are Windows x64 only | `PyYAML` plus four tree-sitter packages (bash / pwsh / batch parsing); DLL guard also needs `[dll-guard]` and `agent-security-dll` (the `openjiuwen-security` aggregate bundles the binaries and its `[dll-guard]` extra carries the remaining runtime dependency) |
 | Security Gateway | Cross-platform | `cryptography`, `PyYAML` |
 | Security Mask | Cross-platform | No third-party runtime dependency |
 
 JiuwenBox's Windows runtime needs a one-time administrator setup for accounts, WFP, and ACLs. When the environment is not ready, the service fails to start instead of reporting a successful start that cannot serve traffic. See [JiuwenBox](JiuwenBox.md) and `jiuwenbox/README.md`.
 
-agent-shield's `process_guard.exe` must be built locally or installed from the `agent-security-dll` binary package. DLL guard supports x64 and WOW64 root and child processes on a Windows x64 host.
+agent-shield's `process_guard.exe` must be built locally or installed from the `agent-security-dll` binary package (the `openjiuwen-security` aggregate wheel already bundles that binary package, so no separate fetch is needed). DLL guard supports x64 and WOW64 root and child processes on a Windows x64 host.
 
 ## 3. Local install
 
-From the repository root, enter each component directory.
+### Aggregate package (what the pipeline ships)
+
+The repository root is the aggregate package: one git URL delivers every component, and the Windows native guard binaries (`agent_security_guard.dll` x64/x86, `process_guard.exe`, and the validation manifests) ship inside the wheel, so `agent-security-dll` does not need a separate install:
+
+```bash
+pip install "openjiuwen-security @ git+https://gitcode.com/openJiuwen/agent-security.git@<tag>"
+# Windows DLL guard adds the remaining runtime dependency via the extra:
+pip install "openjiuwen-security[dll-guard] @ git+https://gitcode.com/openJiuwen/agent-security.git@<tag>"
+```
+
+Mutual exclusion: the aggregate bundles all six modules. Do not also install the `agent-shield` / `agent-ssas` / `security-mask` / `jiuwenbox` / `security-gateway` / `agent-security-dll` subpackages, or the modules will be duplicated.
+
+The rest of this section installs components individually. From the repository root, enter each component directory.
 
 ### Agent SSAS
 

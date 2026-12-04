@@ -118,7 +118,7 @@ DLL 防护的典型生命周期：
 4. 命中 ask 时通过 `emit` 交付审批事件，宿主调用 `manager.approvals.resolve(...)` 交回决定；批准可只在本次执行生效，也可持久化。
 5. 前台进程结束后，仍在 Job 内的子进程转为后台任务，由 manager 继续跟踪。
 
-DLL 防护运行在 Windows x64 宿主上，支持 x64 和 WOW64 根进程及子进程。两套防护的二进制都来自 `agent-security-dll` 包，调用 `agent_security_dll.binary_directory()` 可定位二进制目录：DLL 防护使用其中的 `agent_security_guard.dll`，进程守卫使用 `process_guard.exe` 与 `x64/agent_security_guard.dll` / `x86/agent_security_guard.dll`。
+DLL 防护运行在 Windows x64 宿主上，支持 x64 和 WOW64 根进程及子进程。两套防护的二进制都来自 `agent-security-dll` 包，调用 `agent_security_dll.binary_directory()` 可定位二进制目录：DLL 防护使用其中的 `agent_security_guard.dll`，进程守卫使用 `process_guard.exe` 与 `x64/agent_security_guard.dll` / `x86/agent_security_guard.dll`。聚合包 `openjiuwen-security` 已把该二进制包（`agent_security_dll` 模块及其 `bin/` 二进制）随 wheel 内置，装聚合包即得，无需单独安装。
 
 ## 6. 最小使用示例
 
@@ -178,6 +178,8 @@ pip install agent-security-dll
 # 源码检出也可从本地安装：
 # pip install agent-security-dll==0.2.0 --find-links ../foundation/agent-security-dll/build/wheels
 ```
+
+以上按 `agent-shield` 成员单独安装的场景。用聚合包 `openjiuwen-security` 时二进制已内置，装完 `[dll-guard]` extra 即可。
 
 ## 8. 继续阅读
 

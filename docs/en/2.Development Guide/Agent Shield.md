@@ -92,7 +92,7 @@ A typical DLL guard lifecycle:
 4. When an ask is raised, `emit` delivers an approval event and the host answers through `manager.approvals.resolve(...)`. An approval can cover one execution or be persisted.
 5. When the foreground process exits, children still in the Job become background tasks that the manager keeps tracking.
 
-DLL guard runs on a Windows x64 host and protects x64 and WOW64 root and child processes. Both guards take their binaries from the `agent-security-dll` package, and `agent_security_dll.binary_directory()` returns the binary directory: DLL guard uses `agent_security_guard.dll`, while the process guard uses `process_guard.exe` and `x64/agent_security_guard.dll` / `x86/agent_security_guard.dll`.
+DLL guard runs on a Windows x64 host and protects x64 and WOW64 root and child processes. Both guards take their binaries from the `agent-security-dll` package, and `agent_security_dll.binary_directory()` returns the binary directory: DLL guard uses `agent_security_guard.dll`, while the process guard uses `process_guard.exe` and `x64/agent_security_guard.dll` / `x86/agent_security_guard.dll`. The `openjiuwen-security` aggregate wheel bundles that binary package (the `agent_security_dll` module plus its `bin/` artifacts), so installing the aggregate is enough and no separate install is required.
 
 ## 6. Minimal example
 
@@ -152,6 +152,8 @@ pip install agent-security-dll
 # From a source checkout you can also install locally:
 # pip install agent-security-dll==0.2.0 --find-links ../foundation/agent-security-dll/build/wheels
 ```
+
+The above installs the `agent-shield` member on its own. With the `openjiuwen-security` aggregate the binaries are already bundled; installing the `[dll-guard]` extra is all that remains.
 
 ## 8. Continue here
 

@@ -1,6 +1,6 @@
 """openjiuwen-security 聚合包的动态打包配置。
 
-为什么有这个文件：pyproject.toml 的静态 packages 列表无法表达五个异构目录的
+为什么有这个文件：pyproject.toml 的静态 packages 列表无法表达六个异构目录的
 自动发现（agent_shield 是扁平布局，packages.find 拼不出 agent_shield.* 前缀），
 此前显式列 65 个包，新增子包忘了同步会静默缺包。这里改为构建时自动发现：
 
@@ -23,17 +23,20 @@ ROOT_DIR = Path(__file__).parent
 COMPONENTS = {
     "agent_shield": "agent_shield",               # 扁平布局：目录即包
     "agent_ssas": "agent_ssas/src/agent_ssas",   # src 布局
+    "agent_security_dll": "foundation/agent-security-dll/src/agent_security_dll",  # src 布局；Windows 二进制随 wheel 内置
     "security_mask": "foundation/security-mask/src/security_mask",
     "jiuwenbox": "jiuwenbox/src/jiuwenbox",      # src 布局
     "security_gateway": "security_gateway/src",  # src 目录即包（同其成员 pyproject 的 package-dir）
 }
 
-# 与各成员 pyproject 的声明保持一致（只覆盖被聚合进 wheel 的组件；
-# agent-security-dll 是独立分发的可选依赖，不在聚合 wheel 内，无需在此声明）
+# 与各成员 pyproject 的声明保持一致（覆盖被聚合进 wheel 的组件；
+# agent_security_dll 的 bin/* 与其成员 pyproject 的 package-data 同步，
+# check_member_declarations_synced 会强制校验）
 package_data = {
     "agent_shield": ["py.typed"],
     "agent_shield.tool_permission.runtime": ["defaults.yaml"],
     "agent_ssas": ["**/*.yaml"],
+    "agent_security_dll": ["bin/*/*.dll", "bin/*/*.exe", "bin/*/*.manifest.json"],
     "jiuwenbox": ["configs/*.yaml"],
 }
 
@@ -83,6 +86,11 @@ for name, path in COMPONENTS.items():
 setup(
     packages=packages,
     package_dir=package_dir,
-    license_files=["LICENSE"],
+    # LICENSE 之外，还需带上随 wheel 内置的 Windows 二进制（基于 Detours 构建）的声明文件
+    license_files=[
+        "LICENSE",
+        "foundation/agent-security-dll/NOTICE",
+        "foundation/agent-security-dll/third_party/LICENSE.Detours.txt",
+    ],
     package_data=package_data,
 )
