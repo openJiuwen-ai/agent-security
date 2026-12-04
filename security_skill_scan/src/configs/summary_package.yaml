@@ -1,0 +1,60 @@
+# Summary config for packages (DAG sink).
+#
+# Same tunables as configs/summary.yaml.  The package flow declares the same
+# stages as the skill flow, and every finding reaches the score through the
+# same two buckets:
+#
+#   validate  — code_validate + llm_validate verdicts
+#   integrity — file_integrity findings (the coverage gaps)
+#
+# The file stays separate from summary.yaml because the package flow has its
+# own prompt copies, and because a package-specific bucket (the text side) is
+# expected to land here.
+#
+# summary_stage.py loads this when the orchestrator runs the package flow; if
+# it is missing or unparseable, the summary stage uses empty defaults (no
+# buckets → all findings excluded → ScanResult.overall_risk_level = "none").
+#
+# severity_weights:   maps severity -> weight multiplier in risk formula
+#                     (risk = confidence * severity_weight)
+# risk_thresholds:    ordered list of [threshold, severity] pairs, descending.
+#                     First entry whose threshold <= risk_score wins.
+# buckets:            stage_name -> bucket (group findings by source stage).
+#                     Findings with stages not in any bucket go to `fallback`.
+# caps:               bucket_name -> max_risk, keyed by bucket name.
+#                     Buckets not listed here are uncapped (inf).
+# Caps apply to the bucket regardless of which stages
+#                     are mapped into it.
+# fallback:           bucket name for unmapped stages ("" = excluded).
+
+severity_weights:
+  critical: 1.0
+  high: 0.8
+  medium: 0.5
+  low: 0.2
+
+risk_thresholds:
+  - [0.95, critical]
+  - [0.70, high]
+  - [0.35, medium]
+
+buckets:
+  # The package flow runs llm_validate too (the text side is present, see
+  # package_flow.yaml), so llm_tp4 travels through it and lands in this
+  # bucket — the same shape as the skill flow.
+  validate: [code_validate, llm_validate]
+  # §coverage: file_integrity findings are direct verdicts (no validator
+  # suppression) — a coverage gap (symlink escape / unknown extension /
+  # nested archive too deep to unpack) is a fact about what was scanned, so
+  # it flows straight to the risk score via this bucket.
+  integrity: [file_integrity]
+
+# Per-bucket risk caps.  The former ``tp4: 0.30`` cap was removed here too
+# (it was removed from summary.yaml in the same change): the ``tp4`` bucket
+# does not exist in this flow's bucket map either, so ``_ACTIVE_CAPS`` never
+# contained it and the cap never applied to anything.  TP4's findings are
+# scored through the ``validate`` bucket, as the validator-derived findings
+# they are.  Buckets not listed here are uncapped (inf).
+caps: {}
+
+fallback: ""

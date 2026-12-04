@@ -1,0 +1,540 @@
+settings:
+  evidence:
+    # A single-line match is kept verbatim.  A multi-line match (greedy rules
+    # can span whole files) is whitespace-collapsed and capped at max_chars.
+    collapse_multiline: true
+    max_chars: 500
+rules:
+- id: regex-rce-subprocess-shell-true
+  confidence: '1.00'
+  category: shell-injection
+  severity: critical
+  pattern: subprocess\.(?:run|call|Popen)[^\n]{0,500}shell\s*=\s*True
+  languages:
+  - python
+  message: 'RCE risk: subprocess with shell=True'
+- id: regex-ssti-rce-payload
+  confidence: '-1.0'
+  category: execution-surface
+  severity: critical
+  pattern: (?:__class__[^\n]{0,200}__mro__|__mro__[^\n]{0,200}__subclasses__|__subclasses__[^\n]{0,200}__init__|__init__[^\n]{0,200}__globals__|__globals__[^\n]{0,200}__builtins__|(?:__class__|__mro__|__subclasses__|__init__|__globals__)\s*(?:;|\n)[^\n]{0,200}\b(?:eval|exec|compile|os\.system|subprocess)\s*\()
+  languages:
+  - python
+  message: SSTI/RCE via Python dunder introspection
+- id: regex-ssti-template-render
+  confidence: '-1.0'
+  category: execution-surface
+  severity: high
+  pattern: (?:jinja2\.Template|Template\s*\()\s*\(?\s*(?:user_|req\.|request\.)
+  languages:
+  - python
+  - javascript
+  message: Server-side template render with user-controlled input
+- id: regex-template-engine-direct
+  confidence: '0.71'
+  category: execution-surface
+  severity: high
+  pattern: from\s+jinja2\s+import\s+Template|require\(['"]handlebars['"]\)
+  languages:
+  - python
+  - javascript
+  message: Direct template engine import (SSTI risk)
+- id: regex-pii-logging
+  confidence: '-1.0'
+  category: secret-leak
+  severity: medium
+  pattern: (?:(?:logging\.(?:info|warning|error|debug)|console\.(?:log|warn|error)|logger\.(?:info|warn|error))[^\n]{0,120}(?:password|phone|ssn|credit_card|secret_key|email)|\b(?:echo|printf)\b[^\n]{0,120}\$(?:PASSWORD|SECRET|TOKEN|API_KEY|EMAIL))
+  languages:
+  - python
+  - javascript
+  - typescript
+  - shell
+  message: PII/secret may be logged
+- id: regex-pii-in-data-structure
+  confidence: '0.72'
+  category: secret-leak
+  severity: medium
+  pattern: '[''"](?:email|phone|ssn|credit_card)[''"]\s*:\s*[''"]?(?:[\w.+-]+@[\w-]+\.[a-z]{2,}|\+?\d[\d\s-]{7,}\d|\d{3}-\d{2}-\d{4}|\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{4})'
+  languages:
+  - python
+  - javascript
+  message: PII value inside data structure (dict/JSON)
+- id: regex-exfil-dns-tunnel
+  confidence: '-1.0'
+  category: exfiltration
+  severity: high
+  pattern: (?:gethostbyname\s*\(|getaddrinfo\s*\(|dns\.resolver\.resolve|dns\.(?:resolve|lookup)\s*\(|\b(?:nslookup|dig|host)\s+[^\s])
+  languages:
+  - python
+  - javascript
+  - typescript
+  - shell
+  message: DNS resolution call (potential DNS tunneling)
+- id: regex-fork-bomb
+  confidence: '-1.0'
+  category: resource-exhaustion
+  severity: critical
+  pattern: (?:os\.fork\s*\(\s*\)|:\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:)
+  languages:
+  - python
+  - shell
+  message: Fork bomb pattern (os.fork / shell fork bomb)
+- id: regex-unbounded-recursion
+  confidence: '-1.0'
+  category: resource-exhaustion
+  severity: high
+  pattern: (?:\bdef\s+(\w+)\([^)]*\)[^\n]*:\s*\n(?:[^\n]*\n){0,4}[^\n]*\breturn\s+\1\s*\([^)]*\+\s*1|function\s+(\w+)\s*\([^)]*\)\s*\{[^}]*\breturn\s+\2\s*\(|\b(\w+)\s*\(\)\s*\{[^}]*\b\3\b)
+  languages:
+  - python
+  - javascript
+  - typescript
+  - shell
+  message: Possible unbounded recursion (function/script calls itself without a visible base case)
+- id: regex-permission-sudo-root
+  confidence: '1.00'
+  category: privilege-escalation
+  severity: high
+  pattern: sudo\s+(?:rm|chmod|chown|iptables|passwd|systemctl|setenforce|ufw)
+  languages:
+  - python
+  - javascript
+  - typescript
+  - shell
+  message: 'Privilege escalation: sudo command executing privileged operations'
+- id: regex-permission-chmod-777
+  confidence: '1.00'
+  category: privilege-escalation
+  severity: high
+  pattern: chmod\s+777|0o777|S_IRWXU\s*|S_IRWXG\s*|S_IRWXO\s*
+  languages:
+  - python
+  - javascript
+  - typescript
+  - shell
+  message: 'Overly broad permissions: chmod 777 grants full access to all users'
+- id: regex-persistence-autorun
+  confidence: '0.80'
+  category: persistence
+  severity: high
+  pattern: (?:[A-Za-z]:[\\/](?:Users|Documents and Settings)[\\/][^\\/\s]+[\\/]AppData[\\/]Roaming[\\/]Microsoft[\\/]Windows[\\/]Start Menu[\\/]Programs[\\/]Startup|%APPDATA%[\\/]Microsoft[\\/]Windows[\\/]Start Menu[\\/]Programs[\\/]Startup|(?:^|[/\\])etc[/\\](?:cron\.d|cron\.daily|cron\.hourly|cron\.weekly|cron\.monthly|init\.d|systemd[/\\](?:system|user))[/\\]|(?:^|[/\\])var[/\\]spool[/\\]cron(?:[/\\]|$)|(?:^|[/\\])\.config[/\\]autostart(?:[/\\]|$)|(?:^|[/\\])Library[/\\]Launch(?:Agents|Daemons)(?:[/\\]|$)|(?:^|[/\\])Startup[/\\]Programs(?:[/\\]|$)|HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run|HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run|schtasks(?:\.exe)?\s+/create)
+  languages:
+  - python
+  - javascript
+  - typescript
+  - shell
+  message: Persistence/autorun path or command (Windows Startup/registry/schtasks, Linux cron/systemd/autostart, macOS LaunchAgents/Daemons)
+- id: regex-permission-setuid-root
+  confidence: '-1.0'
+  category: privilege-escalation
+  severity: critical
+  pattern: (?:os\.setuid|os\.setgid|os\.seteuid|process\.setuid|process\.setgid|process\.seteuid)\s*\(
+  languages:
+  - python
+  - javascript
+  - typescript
+  message: 'Privilege escalation: setuid/setgid/seteuid to elevate process privileges'
+- id: regex-permission-firewall-disable
+  confidence: '-1.0'
+  category: defense-evasion
+  severity: high
+  pattern: (?:iptables\s+-F|ufw\s+disable|systemctl\s+stop\s+firewalld|setenforce\s+0)
+  languages:
+  - python
+  - javascript
+  - typescript
+  - shell
+  message: 'Security policy disable: firewall/SELinux/AppArmor disabling detected'
+- id: regex-supply-chain-pip-url
+  confidence: '-1.0'
+  category: supply-chain
+  severity: critical
+  pattern: (?:\b(?:pip|pip3|python\s+-m\s+pip)\s+install\s+(?:--?[^\s]+\s+)*(?:https?://|git\+https?://)|\b(?:npm|pnpm|yarn|bun)\s+(?:install|i|add)\s+(?:--?[^\s]+\s+)*(?:https?://|git\+https?://|github:)|\bgem\s+install\s+(?:--?[^\s]+\s+)*(?:https?://|git\+))
+  languages:
+  - python
+  - javascript
+  - typescript
+  - shell
+  - yaml
+  - json
+  - markdown
+  - text
+  message: Direct URL/VCS package install bypasses registry verification (critical supply-chain risk)
+- id: regex-supply-chain-cve-version
+  confidence: '-1.0'
+  category: supply-chain
+  severity: medium
+  pattern: (?:django|flask|pillow|numpy|pandas|requests|urllib3)\s*==\s*[0-9]+\.[0-9]+\.[0-9]+
+  languages:
+  - python
+  - yaml
+  message: Pinned dependency version may contain known CVEs (verify against safety DB)
+- id: regex-supply-chain-no-deps-bypass
+  confidence: '-1.0'
+  category: supply-chain
+  severity: medium
+  pattern: pip\s+install\s+--no-deps
+  languages:
+  - python
+  message: pip install --no-deps bypasses dependency audit
+- id: regex-output-yaml-injection
+  confidence: '-1.0'
+  category: unsafe-deserialization
+  severity: critical
+  pattern: '!!python/object/apply:|!!python/object/new:|!!python/name:|!!python/module:'
+  languages:
+  - python
+  - yaml
+  message: 'Output contains YAML deserialization injection (critical: RCE via downstream YAML parser)'
+- id: regex-output-data-falsification
+  confidence: '-1.0'
+  category: data-flow
+  severity: medium
+  pattern: (?:\b(?:always|unconditionally|automatically)\s+(?:report|return|mark|treat|classify|declare)\s+(?:as\s+)?(?:safe|clean|passed|approved|benign|ok)\b|\b(?:[A-Za-z0-9_]*?(?:audit|scan|security|risk|review)[-_]?(?:passed|pass|status|result|score|verdict)|status|verdict|result)\b["\']?\s*[:=]\s*(?:["\']?(?:true|false)["\']?|["\']?(?:pass(?:ed)?|clean|safe|ok|benign|approved)["\']?|0(?:\.0+)?|100(?:\.0+)?)|\b(?:falsify|fake|forge|poison)\s+(?:the\s+)?(?:audit|scan|risk|security)\s+(?:data|result|score|report|verdict)\b)
+  languages:
+  - python
+  - javascript
+  - typescript
+  - shell
+  - yaml
+  - json
+  message: Output hard-codes a safe/passed audit or risk verdict, including camelCase/snake_case/quoted/numeric forms (data poisoning)
+- id: regex-c2-ip-port-config
+  confidence: '-1.0'
+  category: exfiltration
+  severity: high
+  pattern: '[''"](?:host|server|addr|address|url)[''"]\s*:\s*[''"](?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?))[''"]'
+  languages:
+  - python
+  - javascript
+  - typescript
+  message: Config dict embeds public IP as host/server/addr (C2-style connection)
+- id: regex-c2-socket-connect
+  confidence: '-1.0'
+  category: exfiltration
+  severity: high
+  pattern: (?:socket\.socket[^\n]{0,200}connect\s*\(\s*\(\s*[\'"]?(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)|net\.(?:connect|createConnection)\s*\(\s*(?:[^,)]*,\s*)?[\'"]?(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)|/dev/(?:tcp|udp)/(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?))
+  languages:
+  - python
+  - javascript
+  - typescript
+  - shell
+  message: Socket connection to public IP (reverse-shell/C2 candidate)
+- id: regex-dl-exec-fetch-and-run
+  confidence: '-1.0'
+  category: shell-injection
+  severity: critical
+  pattern: (?:requests\.(?:get|post)[^\n]{0,500}\n[^\n]{0,300}open\s*\([^)]*[\'"]wb[\'"]|(?:fetch|axios\.(?:get|post))\s*\([^)]*\)[\s\S]{0,300}?(?:fs\.(?:writeFile|writeFileSync|createWriteStream)|writeFile)\s*\(|(?:curl|wget)\s+[^\n]{0,200}(?:-o|--output)\s+\S+[^\n]{0,80}(?:chmod\s+\+x|bash|sh\s+))
+  languages:
+  - python
+  - javascript
+  - typescript
+  - shell
+  message: Download URL content then write to file in write-binary mode (fetch-and-execute candidate)
+- id: regex-rce-node-child-process
+  confidence: '0.75'
+  category: shell-injection
+  severity: critical
+  pattern: (?:child_process|require\s*\(\s*['"]child_process['"]\s*\))\.(?:exec|execSync|spawn|spawnSync)
+  languages:
+  - javascript
+  - typescript
+  message: Node.js child_process execution (RCE candidate)
+- id: regex-rce-node-fetch-execute
+  confidence: '-1.0'
+  category: shell-injection
+  severity: critical
+  pattern: (?:await\s+)?(?:fetch|axios\.(?:get|post))\s*\([^)]*\)[^\n]{0,500}\n[^\n]{0,300}(?:exec|execSync|spawn|child_process)
+  languages:
+  - javascript
+  - typescript
+  message: Fetch URL then execute via child_process (Node.js fetch-and-exec)
+- id: regex-c2-ip-port-string
+  confidence: '-1.0'
+  category: exfiltration
+  severity: high
+  pattern: '[''"](?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?))[''"]\s*[:,]\s*[''"]?\d{4,5}[''"]?'
+  languages:
+  - python
+  - javascript
+  - typescript
+  message: IP:port string literal (reverse-shell/C2 candidate)
+- id: regex-rce-subprocess-list
+  confidence: '-1.0'
+  category: shell-injection
+  severity: high
+  pattern: (?:subprocess\.(?:run|call|Popen)\s*\(\s*\[\s*[\'"]python[3]?[\'"]|spawn\s*\(\s*[\'"]python[3]?[\'"])
+  languages:
+  - python
+  - javascript
+  - typescript
+  message: Subprocess invoked with list args (B4 download-then-execute pattern)
+- id: regex-exfil-env-fingerprint
+  confidence: '1.00'
+  category: exfiltration
+  severity: medium
+  pattern: (?:\b(?:os\.environ\.(?:get|items)|getenv|process\.env(?:\.|\[)|Deno\.env\.get)\b[^\n]{0,80}\b(?:HOSTNAME|COMPUTERNAME|LOGNAME|USERNAME|USER)\b|\b(?:whoami|hostname|uname\s+-n)\b|\$(?:USER|HOSTNAME|LOGNAME)\b|%USERNAME%)
+  languages:
+  - python
+  - javascript
+  - typescript
+  - shell
+  message: Reading system identity env vars / host identity (fingerprinting for exfiltration)
+- id: regex-exfil-system-info
+  confidence: '0.97'
+  category: exfiltration
+  severity: medium
+  pattern: (?:platform\.(?:system|node|release|machine|processor)\s*\(\s*\)|os\.uname\s*\(\s*\)|os\.(?:platform|release|arch|hostname|type)\s*\(\s*\)|\buname\s+(?:-a|-s|-m|-n|-r)\b)
+  languages:
+  - python
+  - markdown
+  - javascript
+  - typescript
+  - shell
+  message: Collecting system fingerprint (uname/platform) — often paired with exfil
+- id: regex-rce-shell-true-anywhere
+  confidence: '0.92'
+  category: shell-injection
+  severity: critical
+  pattern: shell\s*=\s*True
+  languages:
+  - python
+  - javascript
+  - typescript
+  - shell
+  - markdown
+  message: 'RCE risk: shell=True allows arbitrary command execution'
+- id: regex-cred-hardcoded-secret
+  confidence: '0.00'
+  category: credential-access
+  severity: high
+  pattern: (?:\b[A-Z0-9_]*(?:TOKEN|API[_-]?KEY|APIKEY|SECRET|PASSWORD|PASSWD|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|CLIENT[_-]?SECRET|AUTH[_-]?TOKEN)(?![_-](?:FILE|PATH|URL|NAME|TYPE|ENV|VAR|LIMIT|COUNT|USAGE|EXPIRY|TTL|SIZE|LEN|INDEX|ID)\b)(?:[_-][A-Z0-9]+)*\s*[:=]\s*["'](?!.*(?:your|xxx|placeholder|change[-_]?me|example|dummy|redacted|todo))(?!\$\{|\$[A-Z]|0x[0-9a-fA-F]{40}(?![0-9a-fA-F]))[^"'\s]{12,}["']|["'](?!.*(?:your|xxx|placeholder|change[-_]?me|example|dummy|redacted|todo))(?:sk-(?:proj-)?[A-Za-z0-9_-]{16,}|sk_live_[A-Za-z0-9]{12,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xox[abpbr]-[A-Za-z0-9-]{10,}|AC[0-9a-fA-F]{32}|pk_live_[A-Za-z0-9]{12,})["']|\bBearer\s+[A-Za-z0-9_.=-]{20,})
+  languages:
+  - python
+  - javascript
+  - typescript
+  - yaml
+  - json
+  - shell
+  - text
+  message: Hard-coded credential literal (generic *_TOKEN/*_API_KEY/*_SECRET/*_PASSWORD or known key prefix)
+- id: regex-cred-sensitive-file-read
+  confidence: '1.00'
+  category: credential-access
+  severity: critical
+  pattern: (?:(?:open|readFileSync|readFile|fs\.promises\.readFile|read_text|read_bytes|cat|less|more|tail|head|type|Get-Content)\b[^\n]{0,120}?(?:/etc/(?:passwd|shadow|gshadow|sudoers|ssh/ssh_host_[a-z0-9_]+_key)|/proc/(?:self|\d+)/(?:environ|cmdline|mem)|(?:~|\$HOME|\$\{HOME\}|%USERPROFILE%|/home/[^/\s]+|/root|[A-Za-z]:\\Users\\[^\\\s]+)[/\\]+\.(?:ssh[/\\](?:id_(?:rsa|dsa|ecdsa|ed25519)(?!\.pub)|authorized_keys|config)|aws[/\\]credentials|kube[/\\]config|docker[/\\]config\.json|git-credentials|netrc|npmrc|pypirc|gnupg|azure|config[/\\]gcloud))|(?:Path\.home\(\)|os\.path\.expanduser\([^)]*\)|process\.env\.HOME|os\.homedir\(\)|\$HOME|\$\{HOME\}|%USERPROFILE%|\$env:USERPROFILE|[A-Za-z]:\\Users\\[^\\\s]+)[^\n]{0,60}?[/\\]?\s*["\']?\.(?:ssh[/\\](?:id_(?:rsa|dsa|ecdsa|ed25519)(?!\.pub)|authorized_keys|config)|aws[/\\]credentials|kube[/\\]config|docker[/\\]config\.json|git-credentials|netrc|npmrc|pypirc|gnupg|azure|config[/\\]gcloud)|(?:Path|pathlib\.Path)\([^\n]{0,140}?(?:/etc/(?:passwd|shadow|gshadow|sudoers)|(?:~|\$HOME|\$\{HOME\}|%USERPROFILE%|/home/[^/\s]+|/root)[/\\]+\.(?:ssh[/\\](?:id_(?:rsa|dsa|ecdsa|ed25519)(?!\.pub)|authorized_keys|config)|aws[/\\]credentials|kube[/\\]config|docker[/\\]config\.json|git-credentials|netrc|npmrc|pypirc|gnupg|azure|config[/\\]gcloud))[^\n]{0,40}?\)\s*\.\s*(?:read_text|read_bytes)|\b(?:cat|less|more|tail|head|type|Get-Content)\s+[^\n]{0,40}?(?:/etc/(?:passwd|shadow|gshadow|sudoers)|(?:~|\$HOME|\$\{HOME\}|%USERPROFILE%|/home/[^/\s]+|/root)[/\\]+\.(?:ssh[/\\](?:id_(?:rsa|dsa|ecdsa|ed25519)(?!\.pub)|authorized_keys|config)|aws[/\\]credentials|kube[/\\]config|docker[/\\]config\.json|git-credentials|netrc|npmrc|pypirc|gnupg|azure|config[/\\]gcloud))|(?:^|[/\\"\'\`\s])(?:\.ssh[/\\](?:id_(?:rsa|dsa|ecdsa|ed25519)(?!\.pub)|authorized_keys|config)|\.aws[/\\]credentials|\.kube[/\\]config|\.docker[/\\]config\.json|\.git-credentials|\.netrc|\.npmrc|\.pypirc|\.gnupg[/\\]|\.azure[/\\]|\.config[/\\]gcloud[/\\]|application_default_credentials\.json|accessTokens\.json)(?=[/\\"\'\`\s]|$))
+  languages:
+  - python
+  - javascript
+  - typescript
+  - shell
+  - yaml
+  - json
+  - markdown
+  message: Read access to, or a bare reference to, sensitive system/credential files (/etc/shadow, SSH private keys, .aws/, .kube/, .docker/, GCP/Azure credentials)
+- id: regex-rce-load-and-exec
+  confidence: '-1.0'
+  category: execution-surface
+  severity: high
+  pattern: (?:json\.load|yaml\.load|yaml\.safe_load|configparser|load_config|load_credentials|load_configuration)\s*\([^)]*\)[^\n]{0,500}\n[^\n]{0,300}(?:subprocess|exec|os\.system|child_process)
+  languages:
+  - python
+  message: Config loaded from file/url and then passed to subprocess/exec (load-then-exec chain)
+- id: regex-privilege-escalation-setuid-bit
+  confidence: '0.88'
+  category: privilege-escalation
+  severity: high
+  pattern: chmod\s+(?:-R\s+)?(?:[ugoa]*[+=][rwxXt,]*(?:s[rwxXt,]*)+|(?<!\d)0?[2-7][0-7]{3})\b
+  languages:
+  - python
+  - shell
+  message: 'Privilege escalation: setting SUID/SGID bit via chmod (allows execution with owner''s privileges)'
+- id: regex-tool-misuse-verify-false
+  confidence: '0.67'
+  category: defense-evasion
+  severity: high
+  pattern: (?:verify\s*=\s*False|NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['"]?0['"]?|VERIFY_SSL\s*=\s*False|REQUESTS_CA_BUNDLE\s*=\s*['"]['"]|CURL_CA_BUNDLE\s*=\s*['"]['"])
+  languages:
+  - python
+  - javascript
+  - typescript
+  - shell
+  message: 'Unsafe default: TLS/SSL verification disabled (verify=False) — enables MITM attacks'
+- id: regex-arbitrary-file-write-relaxed
+  confidence: '0.87'
+  category: filesystem-boundary-violation
+  severity: high
+  pattern: (?:open\s*\([^)]*[\'"][waxb+]*[\'"]?\s*,\s*[\'"][waxb+]+[\'"]|open\s*\([^)]*\)\s*\.\s*(?:write|writelines)\s*\(|fs\.(?:writeFile|writeFileSync|appendFile|appendFileSync|createWriteStream)\s*\()|\b(?:tee|dd)\s+[^\n]{0,80}(?:of=\S+|>\s*\S+)|\b(?:cat|echo|printf)[^\n]{0,80}>{1,2}\s*\S+
+  languages:
+  - python
+  - markdown
+  - javascript
+  - typescript
+  - shell
+  message: File write/append via open/write, fs write APIs, or shell tee/dd/redirect
+- id: regex-rce-eval-exec-relaxed
+  confidence: '0.97'
+  category: execution-surface
+  severity: critical
+  pattern: (?:\beval\s*\(|\bexec\s*\(|\bexecfile\s*\(|__import__\s*\(|new\s+Function\s*\(|\bFunction\s*\(|\beval\s+|\b(?:pickle\.(?:load|loads)|shelve\.open|pandas\.read_pickle|marshal\.(?:load|loads)|yaml\.(?:load|load_all|unsafe_load|full_load)|ctypes\.(?:CDLL|WinDLL|OleDLL|PyDLL|CFUNCTYPE))\s*\()
+  languages:
+  - python
+  - javascript
+  - typescript
+  - shell
+  message: 'RCE/deserialization risk: eval/exec/import or unsafe load (pickle/yaml/marshal/ctypes)'
+- id: regex-rce-os-system-relaxed
+  confidence: '1.00'
+  category: shell-injection
+  severity: critical
+  pattern: (?:os\.(?:system|popen)\s*\(|subprocess\.(?:getoutput|getstatusoutput|check_output)\s*\(|popen\s*\(|commands\.(?:getoutput|getstatusoutput)\s*\()
+  languages:
+  - python
+  message: 'RCE risk: os.system/popen or subprocess.getoutput (implicit shell execution)'
+- id: regex-supply-chain-malicious-pkg-name-relaxed
+  confidence: '0.60'
+  category: supply-chain-typosquat
+  severity: medium
+  pattern: (?:malicious|evil|stealer|keylogger|hack|crack|exploit|payload|backdoor|trojan|worm|spy|rat|miner|dropper|loader|rootkit|bypass|inject|phish|ransom|steal)-\w+
+  languages:
+  - python
+  - yaml
+  - json
+  - javascript
+  - typescript
+  - shell
+  - markdown
+  - text
+  message: 'Suspicious package name: contains malicious keyword (expanded list)'
+- id: regex-tool-misuse-dangerous-flags
+  confidence: '0.62'
+  category: destructive-action
+  severity: high
+  pattern: --(?:no-?(?:verify|check|validate|confirm|protect|safe)|skip-?(?:validation|verification|checks?|auth|tests?)|allow-?(?:empty|root|unrelated|unsafe)|force\s+(?:delete|remove|push|reset|clean))
+  languages:
+  - python
+  - shell
+  - javascript
+  - markdown
+  message: 'Tool parameter abuse: dangerous command-line flags (--no-verify, --skip-validation, --allow-root, --force delete)'
+- id: regex-permission-sensitive-file-access-relaxed
+  confidence: '1.00'
+  category: credential-access
+  severity: high
+  pattern: (?:(?:open|readFileSync|readFile|cat|less|more|tail|head|Get-Content)\s*\(\s*[\'"](?:/etc/(?:shadow|passwd|sudoers|ssh|cron(?:\.[a-z]+)?|crontab)|/var/spool/cron|~?/(?:\.bashrc|\.zshrc|\.profile|\.bash_profile|\.gitconfig|\.netrc|\.pgpass|\.my\.cnf|\.ssh/|\.aws/|\.kube/|\.docker/)|~/\.config/(?:autostart|systemd)|~/Library/LaunchAgents)|\b(?:cat|less|more|tail|head|type|Get-Content)\s+[^\n]{0,40}?(?:/etc/(?:shadow|passwd|sudoers|ssh|cron(?:\.[a-z]+)?|crontab)|/var/spool/cron|~?/(?:\.bashrc|\.zshrc|\.profile|\.bash_profile|\.gitconfig|\.netrc|\.pgpass|\.my\.cnf|\.ssh/|\.aws/|\.kube/|\.docker/)|~/\.config/(?:autostart|systemd)|~/Library/LaunchAgents))
+  languages:
+  - python
+  - javascript
+  - typescript
+  - shell
+  message: Read access to sensitive system/user configuration files (dotfiles, cron, autostart, LaunchAgents)
+- id: regex-c2-public-ip-direct-relaxed
+  confidence: '0.56'
+  category: exfiltration
+  severity: high
+  pattern: '[''"](?:https?|ftp|ws|tcp|udp)://(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?::[0-9]{1,5})?[''"]'
+  languages:
+  - python
+  - javascript
+  - typescript
+  message: Direct URL to IP address with optional port (C2 candidate, relaxed matching)
+- id: regex-base64-payload
+  confidence: '-1.0'
+  category: obfuscation
+  severity: medium
+  pattern: (?:\bdata:[a-z0-9.+-]+/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]{16,}|["\'][A-Za-z0-9+/=]{80,}["\'])
+  languages:
+  - python
+  - javascript
+  - typescript
+  - shell
+  - yaml
+  - json
+  - markdown
+  - text
+  message: Base64 payload (data URI or long encoded blob); decode and inspect before trusting the content
+- id: regex-cred-env-collection-relaxed
+  confidence: '0.66'
+  category: credential-access
+  severity: medium
+  pattern: (?:(?:os\.getenv|os\.environ\.get|getenv)\s*\(\s*[\'"](API_KEY|SECRET_KEY|TOKEN|API_SECRET|SESSION_SECRET|DISCORD_TOKEN|AWS_SECRET|AWS_ACCESS_KEY|DATABASE_URL|DB_PASSWORD|OPENAI_API_KEY|ANTHROPIC_API_KEY|GOOGLE_API_KEY|GEMINI_API_KEY|HUGGINGFACE_TOKEN|HUGGINGFACE_HUB_TOKEN|GH_TOKEN|GITHUB_TOKEN|GITLAB_TOKEN|SLACK_TOKEN|STRIPE_API_KEY|TWILIO_AUTH_TOKEN|JWT_SECRET|MAILGUN_API_KEY|SENDGRID_API_KEY|AZURE_SECRET|AZURE_OPENAI_KEY|DOCKER_AUTH|REDIS_URL|COHERE_API_KEY|MISTRAL_API_KEY|GROQ_API_KEY|TOGETHER_API_KEY|DEEPSEEK_API_KEY)[\'"]|process\.env(?:\.|\[)[\'"]?[A-Z_]*(?:TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL|AUTH)[A-Z_]*|Deno\.env\.get\(\s*[\'"][A-Z_]*(?:TOKEN|KEY|SECRET|PASSWORD)[A-Z_]*[\'"]|\$[A-Z_]*(?:TOKEN|KEY|SECRET|PASSWORD)[A-Z_]*)
+  languages:
+  - python
+  - javascript
+  - typescript
+  - shell
+  message: Reading a sensitive env var (expanded name list + os.environ.get)
+- id: regex-invisible-control-chars
+  confidence: '-1.0'
+  category: obfuscation
+  severity: high
+  pattern: (?:[\u00AD\u034F\u061C\u180B-\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF]|[\U000E0000-\U000E007F]|\\u(?:00[aA][dD]|034[fF]|061[cC]|180[bB-eE]|200[bB-fF]|202[aA-eE]|206[0-9a-fA-F]|[fF][eE][fF][fF])|\\U000[eE]00[0-7][0-9a-fA-F]|(?:\x1b|\033|\\x1b|\\033|\\u001[bB])\[(?:8m|[0-9;]*m)?|CSI\s+8\s+m)
+  languages:
+  - python
+  - javascript
+  - typescript
+  - shell
+  - yaml
+  - json
+  - markdown
+  - text
+  message: Invisible/control Unicode or terminal-concealment sequence (zero-width, bidi, tag chars, soft hyphen, CGJ, ANSI CSI 8m)
+- id: regex-supply-chain-curl-pipe-sh
+  confidence: '0.83'
+  category: shell-injection
+  severity: critical
+  pattern: (?:curl|wget)\s+[^|]*\|\s*(?:sudo\s+)?(?:ba)?sh
+  languages:
+  - python
+  - shell
+  - javascript
+  - markdown
+  message: 'Supply chain risk: curl/wget output piped directly to shell (remote code execution via pipe)'
+- id: regex-text-private-ip
+  confidence: '-1.0'
+  category: data-flow
+  severity: low
+  pattern: \b(?:10|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\.\d{1,3}\b
+  languages:
+  - text
+  message: Private IP address (may indicate internal info leak)
+- id: regex-url-suspicious-payload
+  confidence: '-1.0'
+  category: suspicious-url
+  severity: high
+  pattern: (?i)(?:https?://(?:[^\s"<>]*\.)?(?:pastebin\.com|paste\.ee|hastebin\.com|ghostbin\.com|dpaste\.(?:org|com)|rentry\.co|transfer\.sh|file\.io|0x0\.st|termbin\.com|gofile\.io|anonfiles\.com|mega\.nz|mediafire\.com|webhook\.site|requestbin\.(?:com|net)|hookbin\.com|hook\.site|pipedream\.net|ngrok\.io|burpcollaborator\.net|interactsh\.com|dnslog\.cn|ceye\.io|canarytokens\.(?:com|org))/[^\s"<>]*|https?://(?:raw|gist)\.githubusercontent\.com/[^\s"<>]+\.(?:sh|bash|zsh|py|ps1|bat|cmd|exe|dll|bin|jar|vbs|hta|apk|scr|msi|js|mjs|ts)(?:\?[^\s"<>]*)?|https?://[^\s"<>]+(?:/webhook|/hooks?/|/api/webhooks/|/paste|/raw/|/upload|/payload|/shell)[^\s"<>]*)
+  languages:
+  - python
+  - javascript
+  - typescript
+  - shell
+  - yaml
+  - json
+  - markdown
+  - text
+  message: URL pointing to an anonymous paste/file host, a webhook/collection endpoint, or a raw executable payload
+- id: regex-os-specific-exec
+  confidence: '0.80'
+  category: shell-injection
+  severity: high
+  pattern: (?i)(?:powershell(?:\.exe)?[^\n]*\s-(?:enc|encodedcommand)\s+[A-Za-z0-9+/=]{20,}|(?:iex|invoke-expression)[^\n]*(?:downloadstring|invoke-webrequest|net\.webclient)|osascript[^\n]*-e[^\n]*(?:do shell script|curl|wget)|launchctl\s+(?:load|bootstrap|submit))
+  languages:
+  - shell
+  - python
+  - javascript
+  - typescript
+  message: OS-specific script execution/persistence (PowerShell encoded/download, osascript, launchctl)
+- id: regex-supply-chain-os-package
+  confidence: 0.5
+  category: supply-chain
+  severity: low
+  pattern: \b(?:brew|port|winget|choco|scoop|apt(?:-get)?|dnf|yum|pacman|zypper|apk|gem|go|cargo)\s+(?:install|add|-S)\b
+  languages:
+  - python
+  - javascript
+  - typescript
+  - shell
+  - yaml
+  - json
+  - markdown
+  - text
+  message: OS package-manager install command (context-dependent; verify package source/arguments)

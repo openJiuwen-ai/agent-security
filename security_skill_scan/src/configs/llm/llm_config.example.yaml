@@ -1,0 +1,17 @@
+# LLM client configuration — TEMPLATE.
+#
+# Copy to configs/llm/llm_config.yaml and point it at your endpoint, or
+# export the variable and leave the placeholder as-is.  The loader expands
+# ${VAR:-default} against the environment (see stages/llm_client.py).
+#
+# base_url may be a bare API base — the loader appends /chat/completions
+# when it is missing.
+#
+# NOTE: configs/llm/*.yaml is gitignored.  The real llm_config.yaml holds a
+# credential and must never be committed; this template is the tracked form.
+
+base_url: https://api.minimaxi.com/v1/chat/completions
+api_key: ${MINIMAX_API_KEY:-}
+model: MiniMax-M3
+max_concurrency: 1
+timeout_seconds: 180

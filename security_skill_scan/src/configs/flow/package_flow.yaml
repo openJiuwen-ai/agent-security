@@ -1,0 +1,73 @@
+# configs/flow/package_flow.yaml
+#
+# Default DAG for a package target — a directory that carries no SKILL.md.
+# Its declaration document is README.md, which never enters a model's context.
+# Selected automatically by ``scan_package()`` for a target with no
+# ``SKILL.md``.
+#
+# This file is version-controlled and must not be modified.
+#
+#   Level 0: regex_code / regex_txt / semgrep / llm_discovery_code
+#            / llm_discovery_text / llm_tp4 / file_integrity
+#            (7 parallel source stages)
+#   Level 1: code_validate(← regex_code, semgrep, llm_discovery_code)
+#            llm_validate(← llm_tp4, regex_txt, llm_discovery_text)
+#   Level 2: summary(← code_validate, llm_validate, file_integrity)
+#
+# The package flow declares the SAME stages as the skill flow.  It differs
+# only in the params it passes:
+#
+#   llm_discovery_code → prompt=code_discovery_package.txt
+#   llm_discovery_text → prompt=text_discovery_package.txt
+#   llm_tp4            → prompt=tp4_package.txt
+#
+# The text-side stages are present because MCP tool descriptions and
+# mcpServers configuration live in JSON/YAML, not code.  llm_validate then
+# validates the text-side findings against the declaration document, the
+# same shape the skill flow uses.  The MCP declaration surface itself is
+# detected by the package-specific discovery prompts
+# (prompts/text_discovery_package.txt, prompts/code_discovery_package.txt),
+# never by the skill flow's prompts.
+#
+# The MCP-specific declaration checks — a plaintext credential in a server's
+# env, a wildcard scope, an unpinned server package, an inline shell
+# command, a plaintext transport, a poisoned tool description, two tools
+# sharing a name — live in the MCP section of those package prompts, so they
+# run only in the package flow.  The skill flow never names them, so a
+# skill scan carries no MCP semantics.
+
+schema_version: 1
+extends: null
+stages:
+  # ─── Source stages (Level 0, no dependencies) ───
+  - name: regex_code
+    type: sync
+  - name: regex_txt
+    type: sync
+  - name: semgrep
+    type: sync
+    params: { backend: auto }
+  - name: llm_discovery_code
+    type: async
+    params: { prompt: "code_discovery_package.txt" }
+  - name: llm_discovery_text
+    type: async
+    params: { prompt: "text_discovery_package.txt" }
+  - name: llm_tp4
+    type: async
+    params: { prompt: "tp4_package.txt" }
+  - name: file_integrity
+    type: sync
+
+  # ─── Validator stages (Level 1) ───
+  - name: code_validate
+    type: async
+    depends_on: [regex_code, semgrep, llm_discovery_code]
+  - name: llm_validate
+    type: async
+    depends_on: [llm_tp4, regex_txt, llm_discovery_text]
+
+  # ─── Aggregator stage (Level 2) ───
+  - name: summary
+    type: sync
+    depends_on: [code_validate, llm_validate, file_integrity]

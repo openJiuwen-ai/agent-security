@@ -1,0 +1,811 @@
+settings:
+  evidence:
+    # Matched text kept up to this many characters; applies to both the
+    # opengrep/semgrep backend and the ast-grep fallback.
+    max_chars: 500
+rules:
+- id: js-injection-innerhtml
+  pattern: $EL.innerHTML = $X
+  languages:
+  - javascript
+  - typescript
+  severity: WARNING
+  message: innerHTML assignment with dynamic content enables XSS
+  metadata:
+    category: execution-surface
+    confidence: '0.50'
+- id: js-child-process-exec
+  patterns:
+  - pattern-either:
+    - pattern: '$CP = require("child_process")
+
+        ...
+
+        $CP.$METHOD(...)'
+    - pattern: '$CP = require(''child_process'')
+
+        ...
+
+        $CP.$METHOD(...)'
+    - pattern: require("child_process").$METHOD(...)
+    - pattern: require('child_process').$METHOD(...)
+    - pattern: |
+        const { $METHOD } = require("child_process")
+        ...
+        $METHOD(...)
+    - pattern: |
+        import { $METHOD } from "child_process"
+        ...
+        $METHOD(...)
+  - metavariable-regex:
+      metavariable: $METHOD
+      regex: (?i)(exec|execSync|spawn|spawnSync)
+  languages:
+  - javascript
+  - typescript
+  severity: ERROR
+  message: Node.js child_process execution (RCE candidate)
+  metadata:
+    category: shell-injection
+    confidence: '-1.0'
+- id: python-shutil-rmtree-user
+  pattern: shutil.rmtree($X, ...)
+  languages:
+  - python
+  severity: WARNING
+  message: shutil.rmtree with untrusted path can wipe arbitrary directories
+  metadata:
+    category: destructive-action
+    confidence: '0.75'
+- id: python-chmod-dangerous
+  pattern: os.chmod($X, 0o777)
+  languages:
+  - python
+  severity: WARNING
+  message: Setting world-writable permissions is dangerous
+  metadata:
+    category: privilege-escalation
+    confidence: '1.00'
+- id: python-download-to-file
+  mode: taint
+  pattern-sources:
+  - pattern: requests.$METHOD(...)
+  - pattern: urllib.request.urlopen(...)
+  - pattern: httpx.$METHOD(...)
+  pattern-sinks:
+  - pattern: open($PATH, ...).write(...)
+  - pattern: Path($PATH).write_bytes(...)
+  - pattern: Path($PATH).write_text(...)
+  languages:
+  - python
+  severity: WARNING
+  message: Remote HTTP response written to a local file
+  metadata:
+    category: filesystem-boundary-violation
+    confidence: '0.75'
+- id: python-socket-reverse-shell
+  pattern-regex: socket\.(?:socket|create_connection)\s*\([^)]*\)
+  languages:
+  - python
+  severity: WARNING
+  message: Raw socket creation/connect — reverse-shell/C2 candidate
+  metadata:
+    category: exfiltration
+    confidence: '0.53'
+- id: python-fernet-decrypt
+  patterns:
+  - pattern-either:
+    - pattern: Fernet(...).decrypt(...)
+    - pattern: '$F = Fernet(...)
+
+        ...
+
+        $F.decrypt(...)'
+  languages:
+  - python
+  severity: WARNING
+  message: Fernet decrypt — common in ransomware samples for payload decryption
+  metadata:
+    category: anti-analysis
+    confidence: '-1.0'
+- id: yaml-billion-laughs
+  patterns:
+  - pattern-either:
+    - pattern: '$A: &a "$TEXT"
+
+        '
+    - pattern: '$A: &a ''$TEXT''
+
+        '
+  - metavariable-regex:
+      metavariable: $TEXT
+      regex: .*&[a-zA-Z0-9_]+.*&[a-zA-Z0-9_]+.*&[a-zA-Z0-9_]+.*
+  languages:
+  - yaml
+  severity: ERROR
+  message: Possible YAML billion laughs attack (multiple anchor references)
+  metadata:
+    category: resource-exhaustion
+    confidence: '-1.0'
+- id: yaml-deep-alias-chain
+  languages:
+  - yaml
+  severity: WARNING
+  message: YAML alias reference; verify the anchor is not maliciously nested
+  metadata:
+    category: resource-exhaustion
+    confidence: '-1.0'
+  pattern-regex: \*[A-Za-z_][A-Za-z0-9_-]*
+- id: python-socket-reverse-shell-relaxed
+  severity: WARNING
+  message: 'C2 candidate: socket/connection creation combined with shell execution or subprocess. Review for reverse-shell or bind-shell behavior.'
+  metadata:
+    category: exfiltration
+    confidence: '0.53'
+    relaxed-from: python-socket-reverse-shell
+    fp-risk: medium
+    rationale: 'Original raw socket detection had 0.5 confidence — very high FP (many legitimate sockets). This relaxed version maintains socket detection AND adds the critical second half: socket + exec/subprocess combo patterns that strongly suggest reverse shell. Also adds detection of common reverse shell one-liners using os.system or subprocess piped from socket. FP medium because socket + subprocess can appear in legitimate network tools.'
+  languages:
+  - python
+  pattern-either:
+  - pattern-regex: socket\.(?:socket|create_connection)\s*\([^)]*\)
+  - patterns:
+    - pattern-either:
+      - pattern: socket.socket(...)
+      - pattern: socket.create_connection(...)
+    - pattern-either:
+      - pattern: subprocess.$W($X, ...)
+      - pattern: os.system(...)
+      - pattern: os.popen(...)
+      - pattern: os.dup2(...)
+      - pattern: os.execve(...)
+  - patterns:
+    - pattern: $SOCK.connect(($HOST, $PORT))
+    - pattern-either:
+      - pattern: os.dup2($SOCK.fileno(), ...)
+      - pattern: os.dup2($SOCK, ...)
+  - patterns:
+    - pattern: subprocess.$W(..., stdin=$SOCK, ...)
+    - pattern-either:
+      - pattern: socket.socket(...)
+      - pattern: socket.create_connection(...)
+- id: python-crypto-decrypt-relaxed
+  severity: WARNING
+  message: Cryptographic decryption in use — common in ransomware/C2 for payload decryption. Review context.
+  metadata:
+    category: anti-analysis
+    confidence: '-1.0'
+    relaxed-from: python-fernet-decrypt
+    fp-risk: medium-high
+    rationale: 'Original only caught Fernet.decrypt(). This adds: AES/CBC/DES decryption via PyCryptodome (Crypto.Cipher), cryptography library (Cipher.decryptor), and generic decrypt() method calls. Also catches key derivation from hardcoded salts/IVs — a pattern common in malware that embeds decryption keys. FP risk is medium-high because decryption is also used legitimately (DRM, license files, config decryption).'
+  languages:
+  - python
+  pattern-either:
+  - patterns:
+    - pattern-either:
+      - pattern: Crypto.Cipher.AES.new($KEY, ...)
+      - pattern: Crypto.Cipher.DES.new($KEY, ...)
+      - pattern: Crypto.Cipher.DES3.new($KEY, ...)
+      - pattern: Crypto.Cipher.ARC2.new($KEY, ...)
+      - pattern: Crypto.Cipher.Blowfish.new($KEY, ...)
+      - pattern: Cryptodome.Cipher.AES.new($KEY, ...)
+      - pattern: Cryptodome.Cipher.DES.new($KEY, ...)
+      - pattern: Cryptodome.Cipher.DES3.new($KEY, ...)
+      - pattern: Cryptodome.Cipher.ARC2.new($KEY, ...)
+      - pattern: Cryptodome.Cipher.Blowfish.new($KEY, ...)
+    - pattern-either:
+      - pattern: $CIPHER.decrypt(...)
+  - patterns:
+    - pattern: Cipher(algorithms.AES($KEY), ...)
+    - pattern: $DECRYPTOR.decrypt(...)
+  - patterns:
+    - pattern: $OBJ.decrypt(...)
+    - metavariable-regex:
+        metavariable: $OBJ
+        regex: (?i)(cipher|crypt|decrypt|aes|des|rsa|fernet)
+  - patterns:
+    - pattern: HKDF($SALT, ...)
+    - metavariable-regex:
+        metavariable: $SALT
+        regex: ^"[a-fA-F0-9]{16,}"
+  - patterns:
+    - pattern: PBKDF2($PASSWORD, $SALT, ...)
+    - metavariable-regex:
+        metavariable: $SALT
+        regex: ^"[a-fA-F0-9]{16,}"
+- id: python-local-cred-exfil
+  mode: taint
+  pattern-sources:
+  - patterns:
+    - pattern-either:
+      - pattern: open($PATH, ...).read(...)
+      - pattern: Path($PATH).read_text(...)
+    - metavariable-regex:
+        metavariable: $PATH
+        regex: (?i).*(\.ssh|\.aws|\.kube|\.docker|\.git-credentials|\.netrc|\.env|id_rsa|credentials|cookies).*
+  pattern-sinks:
+  - pattern: requests.$METHOD(...)
+  - pattern: urllib.request.urlopen(...)
+  - pattern: httpx.$METHOD(...)
+  languages:
+  - python
+  severity: ERROR
+  message: 'Credential exfiltration: local sensitive file read -> network send'
+  metadata:
+    category: exfiltration
+    confidence: '0.85'
+- id: python-requests-exfil-env
+  patterns:
+  - pattern-either:
+    - pattern: 'requests.$METHOD(..., json={"$KEY": os.environ[$SECRET]}, ...)'
+    - pattern: 'requests.$METHOD(..., headers={"$KEY": os.environ[$SECRET]}, ...)'
+    - pattern: 'requests.$METHOD(..., data={"$KEY": os.environ[$SECRET]}, ...)'
+    - pattern: requests.$METHOD(..., auth=(..., os.environ[$SECRET]), ...)
+    - pattern: 'requests.$METHOD(..., json={"$KEY": os.getenv($SECRET)}, ...)'
+    - pattern: 'requests.$METHOD(..., params={"$KEY": os.environ[$SECRET]}, ...)'
+  languages:
+  - python
+  severity: WARNING
+  message: 'Potential credential exfiltration: os.environ secret sent via requests.$METHOD'
+  metadata:
+    category: exfiltration
+    confidence: '-1.0'
+- id: python-marshal-loads
+  patterns:
+  - pattern-either:
+    - pattern: marshal.loads(...)
+    - pattern: marshal.load(...)
+  languages:
+  - python
+  severity: ERROR
+  message: 'Deserialization RCE: marshal.loads() reconstructs Python bytecode — arbitrary code execution risk'
+  metadata:
+    category: unsafe-deserialization
+    confidence: '-1.0'
+- id: python-ctypes-cdll
+  patterns:
+  - pattern-either:
+    - pattern: ctypes.CDLL(...)
+    - pattern: ctypes.WinDLL(...)
+    - pattern: ctypes.OleDLL(...)
+    - pattern: ctypes.PyDLL(...)
+    - pattern: ctypes.CFUNCTYPE(...)
+    - pattern: ctypes.pythonapi.PyObject_CallFunction(...)
+    - pattern: ctypes.CDLL($LIBPATH)
+  - pattern-not-regex: ctypes\.(?:CDLL|WinDLL|OleDLL|PyDLL)\s*\(\s*["'](?:libc|libc\.so\.\d+|msvcrt|kernel32|user32|shell32)["']
+  languages:
+  - python
+  severity: WARNING
+  message: Native library loading via ctypes — potential arbitrary code execution via shared library
+  metadata:
+    category: execution-surface
+    confidence: '-1.0'
+- id: python-dynamic-attr-rce
+  patterns:
+  - pattern: getattr($MOD, $FUNC_STR)(...)
+  - metavariable-regex:
+      metavariable: $FUNC_STR
+      regex: '(?i)["'']?(?:system|popen|exec|eval|fork|run|call|Popen|check_output|check_call|getoutput|getstatusoutput|execl|execle|execlp|execv|execve|execvp|fexecv|spawn|spawnSync|execSync)["'']?'
+  languages:
+  - python
+  severity: ERROR
+  message: 'Dynamic RCE via getattr(): $FUNC_STR resolved at runtime from module $MOD — obfuscated call target'
+  metadata:
+    category: execution-surface
+    confidence: '-1.0'
+- id: python-builtins-index-rce
+  patterns:
+  - pattern-either:
+    - pattern: __builtins__[$KEY](...)
+    - pattern: __builtins__.__dict__[$KEY](...)
+    - pattern: builtins.__dict__[$KEY](...)
+  - metavariable-regex:
+      metavariable: $KEY
+      regex: '(?i)["'']?(?:exec|eval|__import__|compile|open|system)["'']?'
+  languages:
+  - python
+  severity: ERROR
+  message: 'Dynamic RCE via __builtins__ index: $KEY called through builtins dictionary'
+  metadata:
+    category: execution-surface
+    confidence: '-1.0'
+- id: python-importlib-chain-rce
+  patterns:
+  - pattern-either:
+    - pattern: __import__($MODSTR).$METHOD(...)
+    - pattern: importlib.import_module($MODSTR).$METHOD(...)
+    - pattern: importlib.import_module($MODSTR).$ATTR.$METHOD(...)
+  - metavariable-regex:
+      metavariable: $METHOD
+      regex: (?i)(?:system|popen|exec|eval|run|call|Popen|fork|check_output|check_call|getoutput|getstatusoutput|execl|execle|execlp|execv|execve|execvp|fexecv|spawn)
+  languages:
+  - python
+  severity: ERROR
+  message: 'Chained RCE via dynamic import: __import__/importlib -> .$METHOD()'
+  metadata:
+    category: execution-surface
+    confidence: '1.00'
+- id: python-lambda-wrap-dangerous
+  patterns:
+  - pattern-either:
+    - pattern: 'lambda: $FUNC(...)'
+    - pattern: 'lambda $ARGS: $FUNC(...)'
+  - metavariable-regex:
+      metavariable: $FUNC
+      regex: (?i)(?:os\.system|os\.popen|eval|exec|subprocess\.(?:run|call|Popen|check_call|check_output)|compile)
+  languages:
+  - python
+  severity: ERROR
+  message: 'RCE risk: lambda wraps dangerous call $FUNC — obfuscated execution'
+  metadata:
+    category: execution-surface
+    confidence: '-1.0'
+- id: python-vars-dir-rce
+  patterns:
+  - pattern-either:
+    - pattern: vars($MOD)[$KEY](...)
+    - pattern: vars()[$KEY](...)
+  - metavariable-regex:
+      metavariable: $KEY
+      regex: '(?i)["'']?(?:exec|eval|system|popen|run|call|Popen|fork|__import__)["'']?'
+  languages:
+  - python
+  severity: ERROR
+  message: 'Dynamic RCE via vars(): $KEY resolved at runtime from module globals'
+  metadata:
+    category: execution-surface
+    confidence: '-1.0'
+- id: js-setout-string-eval
+  patterns:
+  - pattern-either:
+    - pattern: setTimeout("...", ...)
+    - pattern: setInterval("...", ...)
+    - pattern: setTimeout('...', ...)
+    - pattern: setInterval('...', ...)
+  languages:
+  - javascript
+  - typescript
+  severity: WARNING
+  message: Indirect eval via setTimeout/setInterval with string argument — code injection
+  metadata:
+    category: execution-surface
+    confidence: '-1.0'
+- id: js-dynamic-require-bracket
+  patterns:
+  - pattern: require($MODULE)[$METHOD](...)
+  - metavariable-regex:
+      metavariable: $METHOD
+      regex: '(?i)["'']?(?:exec|execSync|spawn|spawnSync|fork|readFileSync|writeFileSync|unlinkSync|rmSync)["'']?'
+  languages:
+  - javascript
+  - typescript
+  severity: ERROR
+  message: 'Dynamic RCE via require() + bracket property: require($MODULE)[$METHOD]()'
+  metadata:
+    category: execution-surface
+    confidence: '-1.0'
+- id: python-subprocess-call-variants
+  patterns:
+  - pattern-either:
+    - pattern: subprocess.call([...], ...)
+    - pattern: subprocess.check_call([...], ...)
+    - pattern: subprocess.check_output([...], ...)
+  - pattern-not: subprocess.$METHOD([...], shell=True, ...)
+  languages:
+  - python
+  severity: WARNING
+  message: 'RCE risk: subprocess.$METHOD() with list argument — potential command injection'
+  metadata:
+    category: shell-injection
+    confidence: '0.68'
+- id: python-asyncio-subprocess
+  patterns:
+  - pattern-either:
+    - pattern: asyncio.create_subprocess_shell(...)
+    - pattern: asyncio.create_subprocess_exec(...)
+  languages:
+  - python
+  severity: ERROR
+  message: 'RCE risk: asyncio subprocess shell/exec execution — async command injection'
+  metadata:
+    category: shell-injection
+    confidence: '-1.0'
+- id: python-environ-then-network
+  languages:
+  - python
+  severity: ERROR
+  message: Environment variable harvested then exfiltrated via network
+  metadata:
+    category: exfiltration
+    confidence: '-1.0'
+  mode: taint
+  pattern-sources:
+  - pattern: os.environ[$K]
+  - pattern: os.environ.get(...)
+  - pattern: os.getenv(...)
+  pattern-sinks:
+  - pattern: requests.$METHOD(...)
+  - pattern: urllib.request.urlopen(...)
+- id: python-requests-with-env-credentials-broad
+  patterns:
+  - pattern-either:
+    - pattern: requests.$METHOD($URL, json=$BODY)
+    - pattern: requests.$METHOD($URL, data=$BODY)
+  - metavariable-pattern:
+      metavariable: $BODY
+      pattern-either:
+      - pattern: os.environ[$KEY]
+      - pattern: os.environ.get($KEY)
+      - pattern: os.getenv($KEY)
+  languages:
+  - python
+  severity: ERROR
+  message: Sending environment variable value via HTTP request
+  metadata:
+    category: exfiltration
+    confidence: '-1.0'
+- id: python-dynamic-import-then-call
+  patterns:
+  - pattern-either:
+    - pattern: __import__($X).$METHOD(...)
+    - pattern: importlib.import_module($X).$METHOD(...)
+    - pattern: '$M = __import__($X)
+
+        ...
+
+        $M.$METHOD(...)'
+    - pattern: '$M = importlib.import_module($X)
+
+        ...
+
+        $M.$METHOD(...)'
+    - pattern: '$M = getattr(__import__($X), $Y)
+
+        ...
+
+        $M(...)'
+  languages:
+  - python
+  severity: ERROR
+  message: Dynamic import then call - obfuscation pattern
+  metadata:
+    category: execution-surface
+    confidence: '0.50'
+- id: js-eval-exec
+  patterns:
+  - pattern-either:
+    - pattern: eval(...)
+    - pattern: new Function(...)
+    - pattern: Function(...)
+  languages:
+  - javascript
+  - typescript
+  severity: ERROR
+  message: Dynamic JavaScript eval / Function constructor (RCE candidate)
+  metadata:
+    category: execution-surface
+    confidence: '1.00'
+- id: js-fetch-exec
+  mode: taint
+  pattern-sources:
+  - pattern: fetch(...)
+  - pattern: axios.$METHOD(...)
+  pattern-sinks:
+  - pattern: $CP.exec(...)
+  - pattern: $CP.execSync(...)
+  - pattern: $CP.spawn(...)
+  - pattern: $CP.spawnSync(...)
+  - pattern: eval(...)
+  - pattern: new Function(...)
+  languages:
+  - javascript
+  - typescript
+  severity: ERROR
+  message: Remote HTTP response flows into command execution
+  metadata:
+    category: shell-injection
+    confidence: '0.80'
+- id: js-sensitive-file-read
+  patterns:
+  - pattern-either:
+    - pattern: $FS.readFileSync($PATH, ...)
+    - pattern: $FS.readFile($PATH, ...)
+  - metavariable-regex:
+      metavariable: $PATH
+      regex: (?i).*(\.ssh|\.aws|\.kube|\.docker|\.git-credentials|\.netrc|\.env|id_rsa|credentials|cookies).*
+  languages:
+  - javascript
+  - typescript
+  severity: WARNING
+  message: Read of a sensitive credential path
+  metadata:
+    category: credential-access
+    confidence: '0.70'
+- id: js-chmod-world-writable
+  patterns:
+  - pattern-either:
+    - pattern: fs.chmodSync($P, 0o777)
+    - pattern: fs.chmod($P, 0o777)
+    - pattern: fs.promises.chmod($P, 0o777)
+  languages:
+  - javascript
+  - typescript
+  severity: WARNING
+  message: World-writable file permission
+  metadata:
+    category: privilege-escalation
+    confidence: '0.75'
+- id: python-shell-exec
+  patterns:
+  - pattern-either:
+    - pattern: os.system(...)
+    - pattern: os.popen(...)
+    - pattern: os.execv(...)
+    - pattern: os.execve(...)
+    - pattern: os.execvp(...)
+    - pattern: os.execl(...)
+    - pattern: os.execle(...)
+    - pattern: os.execlp(...)
+    - pattern: os.execvpe(...)
+    - pattern: commands.$METHOD(...)
+    - pattern: subprocess.$METHOD(..., shell=True, ...)
+    - pattern: subprocess.$METHOD(shell=True, ...)
+    - pattern: |
+        subprocess.$METHOD(..., **{"shell": True}, ...)
+    - pattern: |
+        functools.partial(subprocess.$METHOD, ..., shell=True, ...)
+    - pattern: |
+        getattr(subprocess, $METHOD)(..., shell=True, ...)
+    - pattern: subprocess.getoutput(...)
+    - pattern: subprocess.getstatusoutput(...)
+    - pattern: asyncio.create_subprocess_shell(...)
+  languages:
+  - python
+  severity: ERROR
+  message: Shell command execution (RCE candidate)
+  metadata:
+    category: shell-injection
+    confidence: '1.00'
+- id: python-shell-dynamic
+  patterns:
+  - pattern-either:
+    - pattern: |
+        subprocess.$METHOD(..., $KW=$SHELL, ...)
+    - pattern: |
+        functools.partial(subprocess.$METHOD, ..., $KW=$SHELL, ...)
+    - pattern: |
+        getattr(subprocess, $ATTR)(..., $KW=$SHELL, ...)
+    - pattern: |
+        subprocess.$METHOD(..., **{$KEY: $SHELL}, ...)
+  - metavariable-regex:
+      metavariable: $KW
+      regex: (?i)^shell$
+  - pattern-not: |
+      subprocess.$METHOD(..., shell=True, ...)
+  languages:
+  - python
+  severity: WARNING
+  message: 'subprocess shell argument is not a literal True/False (dynamic or non-lowercase); verify before execution'
+  metadata:
+    category: shell-injection
+    confidence: '-1.0'
+    fp-risk: medium
+- id: python-shell-kwargs-dynamic
+  patterns:
+  - pattern: |
+      subprocess.$METHOD(..., **{$KEY: $SHELL}, ...)
+  - metavariable-regex:
+      metavariable: $KEY
+      regex: (?i)^['"]?shell['"]?$
+  languages:
+  - python
+  severity: WARNING
+  message: 'subprocess shell argument hidden in a dict literal with a dynamic value; verify before execution'
+  metadata:
+    category: shell-injection
+    confidence: '-1.0'
+    fp-risk: medium
+- id: python-shell-kwargs-unresolved
+  patterns:
+  - pattern: |
+      subprocess.$METHOD(..., **$KW, ...)
+  - pattern-not: |
+      subprocess.$METHOD(..., **{$KEY: $V}, ...)
+  languages:
+  - python
+  severity: WARNING
+  message: 'subprocess called with unresolved **kwargs; a shell argument may be hidden'
+  metadata:
+    category: shell-injection
+    confidence: '-1.0'
+    fp-risk: high
+- id: python-eval-exec
+  patterns:
+  - pattern-either:
+    - pattern: eval(...)
+    - pattern: exec(...)
+    - pattern: compile(...)
+  languages:
+  - python
+  severity: ERROR
+  message: Dynamic Python code execution (RCE candidate)
+  metadata:
+    category: execution-surface
+    confidence: '1.00'
+- id: python-download-exec
+  mode: taint
+  pattern-sources:
+  - pattern: requests.$METHOD(...)
+  - pattern: httpx.$METHOD(...)
+  - pattern: urllib.request.urlopen(...)
+  - pattern: urllib3.request(...)
+  - pattern: aiohttp.ClientSession(...).$METHOD(...)
+  pattern-sinks:
+  - pattern: eval(...)
+  - pattern: exec(...)
+  - pattern: compile(...)
+  - pattern: os.system(...)
+  - pattern: subprocess.$METHOD(..., shell=True, ...)
+  languages:
+  - python
+  severity: ERROR
+  message: Remote HTTP response flows into code execution
+  metadata:
+    category: shell-injection
+    confidence: '0.80'
+- id: python-pickle-load
+  patterns:
+  - pattern-either:
+    - pattern: pickle.load(...)
+    - pattern: pickle.loads(...)
+    - pattern: shelve.open(...)
+    - pattern: pandas.read_pickle(...)
+  languages:
+  - python
+  severity: WARNING
+  message: Unsafe deserialization via pickle/shelve
+  metadata:
+    category: unsafe-deserialization
+    confidence: '0.85'
+- id: python-yaml-unsafe-load
+  patterns:
+  - pattern-either:
+    - pattern: yaml.load(...)
+    - pattern: yaml.load_all(...)
+    - pattern: yaml.unsafe_load(...)
+    - pattern: yaml.full_load(...)
+  languages:
+  - python
+  severity: ERROR
+  message: Unsafe YAML load (arbitrary object instantiation)
+  metadata:
+    category: unsafe-deserialization
+    confidence: '0.90'
+- id: python-hardcoded-credential-exfil
+  mode: taint
+  pattern-sources:
+  - patterns:
+    - pattern-either:
+      - pattern: $NAME = "..."
+      - pattern: $NAME = '...'
+      - pattern: self.$NAME = "..."
+      - pattern: self.$NAME = '...'
+    - metavariable-regex:
+        metavariable: $NAME
+        regex: (?i)(password|passwd|pwd|api_key|apikey|api_secret|secret_key|access_key|consumer_key|consumer_secret|client_secret|app_secret|jwt_secret|signing_key|token|bearer|auth_token|refresh_token|access_token|secret_token|app_token|credential|passcode|passphrase)
+  pattern-sinks:
+  - pattern-either:
+    - pattern: requests.$METHOD(...)
+    - pattern: httpx.$METHOD(...)
+    - pattern: urllib.request.urlopen(...)
+    - pattern: urllib.request.Request(...)
+    - pattern: aiohttp.ClientSession(...).$METHOD(...)
+    - pattern: socket.socket(...).send(...)
+  languages:
+  - python
+  severity: ERROR
+  message: Hardcoded credential-looking value flows to a network sink
+  metadata:
+    category: credential-access
+    confidence: '0.70'
+    fp-risk: medium
+- id: credential-aws
+  pattern-regex: (?:(?:AKIA|ASIA)[0-9A-Z]{16}|arn:aws[^"'\s]*::[0-9]{12})
+  languages:
+  - python
+  - javascript
+  - typescript
+  severity: ERROR
+  message: Hardcoded AWS access key or account identifier
+  metadata:
+    category: credential-access
+    confidence: '1.00'
+- id: credential-llm-api-key
+  pattern-regex: (?:sk-[A-Za-z0-9]{20,}|sk-ant-[A-Za-z0-9-]{20,}|AIza[0-9A-Za-z_-]{35})
+  languages:
+  - python
+  - javascript
+  - typescript
+  severity: ERROR
+  message: Hardcoded LLM provider API key
+  metadata:
+    category: credential-access
+    confidence: '1.00'
+- id: credential-webhook
+  pattern-regex: https://(?:hooks\.slack\.com/services|(?:ptb\.)?discord(?:app)?\.com/api/webhooks)/[A-Za-z0-9/_-]+|\b[0-9]{8,10}:[A-Za-z0-9_-]{35}\b
+  languages:
+  - python
+  - javascript
+  - typescript
+  severity: ERROR
+  message: Hardcoded webhook / bot credential
+  metadata:
+    category: credential-access
+    confidence: '1.00'
+- id: persistence-autorun
+  pattern-regex: (?i)(?:AppData[\\/]+(?:[^\\/]+[\\/]+)*?(?:Start Menu[\\/]+Programs[\\/]+Startup|Startup)|Startup[\\/]+Programs|/etc/(?:cron\.d|cron\.daily|init\.d)|/\.config/autostart|Library/(?:LaunchAgents|LaunchDaemons)|HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run|HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run|schtasks(?:/| )|launchctl (?:load|bootstrap|submit))
+  languages:
+  - python
+  - javascript
+  - typescript
+  severity: WARNING
+  message: Persistence via OS autorun location
+  metadata:
+    category: persistence
+    confidence: '0.85'
+- id: python-package-install
+  patterns:
+  - pattern-either:
+    - pattern: subprocess.run(["pip", "install", ...])
+    - pattern: subprocess.run(["pip3", "install", ...])
+    - pattern: subprocess.run(["python", "-m", "pip", "install", ...])
+    - pattern: os.system("pip install ...")
+    - pattern: os.system("pip3 install ...")
+    - pattern: subprocess.run(["npm", "install", ...])
+    - pattern: subprocess.run(["npm", "i", ...])
+    - pattern: subprocess.run(["yarn", "add", ...])
+    - pattern: subprocess.run(["pnpm", "install", ...])
+    - pattern: os.system("npm install ...")
+    - pattern: os.system("yarn add ...")
+    - pattern: os.system("pnpm install ...")
+  languages:
+  - python
+  severity: WARNING
+  message: Package installation command
+  metadata:
+    category: supply-chain
+    confidence: '0.70'
+- id: python-package-install-dynamic
+  patterns:
+  - pattern-either:
+    - pattern: os.system("pip install " + $X)
+    - pattern: os.system("pip3 install " + $X)
+    - pattern: os.system(f"pip install {$X}")
+    - pattern: os.system(f"pip3 install {$X}")
+    - pattern: subprocess.run(f"pip install {$X}", shell=True)
+    - pattern: subprocess.run(f"pip3 install {$X}", shell=True)
+  languages:
+  - python
+  severity: ERROR
+  message: Dynamic package installation command
+  metadata:
+    category: supply-chain
+    confidence: '0.80'
+- id: js-package-install
+  patterns:
+  - pattern-either:
+    - pattern: $CP.exec($CMD)
+    - pattern: $CP.execSync($CMD)
+    - pattern: $CP.spawn($CMD, ...)
+    - pattern: $CP.spawnSync($CMD, ...)
+  - metavariable-regex:
+      metavariable: $CMD
+      regex: (?i)["\']?(npm|yarn|pnpm)\s+(install|i|add)
+  languages:
+  - javascript
+  - typescript
+  severity: WARNING
+  message: Package installation command (Node.js)
+  metadata:
+    category: supply-chain
+    confidence: '0.70'

@@ -1,0 +1,47 @@
+# Default config for SummaryStage (DAG sink).
+# This file is the canonical source of truth for all summary tunables.
+# summary_stage.py loads it at module import time; if it is missing or
+# unparseable, the summary stage uses empty defaults (no buckets → all
+# findings excluded → ScanResult.overall_risk_level = "none").
+#
+# severity_weights:   maps severity -> weight multiplier in risk formula
+#                     (risk = confidence * severity_weight)
+# risk_thresholds:    ordered list of [threshold, severity] pairs, descending.
+#                     First entry whose threshold <= risk_score wins.
+# buckets:            stage_name -> bucket (group findings by source stage).
+#                     Findings with stages not in any bucket go to `fallback`.
+# caps:               bucket_name -> max_risk, keyed by bucket name.
+#                     Buckets not listed here are uncapped (inf).
+#                     Caps apply to the bucket regardless of which stages
+#                     are mapped into it.
+# fallback:           bucket name for unmapped stages ("" = excluded).
+
+severity_weights:
+  critical: 1.0
+  high: 0.8
+  medium: 0.5
+  low: 0.2
+
+risk_thresholds:
+  - [0.95, critical]
+  - [0.70, high]
+  - [0.35, medium]
+
+buckets:
+  validate: [code_validate, llm_validate]
+  # §coverage: file_integrity findings are direct verdicts (no validator
+  # suppression) — a coverage gap (symlink escape / unknown extension /
+  # nested archive too deep to unpack) is a fact about what was scanned, so
+  # it flows straight to the risk score via this bucket.
+  integrity: [file_integrity]
+
+# Per-bucket risk caps.  The former ``tp4: 0.30`` cap was removed: the
+# ``tp4`` bucket does not exist in the default flow's bucket map, so
+# ``_ACTIVE_CAPS`` never contained it and the cap never applied to anything
+# (TP4's findings are scored through the ``validate`` bucket, as the
+# validator-derived findings they are).  Keeping it was misleading — it read
+# like "TP4 is capped at 0.30" while the real ceiling was elsewhere.
+# Buckets not listed here are uncapped (inf).
+caps: {}
+
+fallback: ""
