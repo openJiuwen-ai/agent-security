@@ -69,6 +69,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, ClassVar
 
+from security_skill_scan.core.categories import normalize_category
 from security_skill_scan.core.logging import get_logger
 from security_skill_scan.core.stages import UpstreamFindings
 from security_skill_scan.core.types import FileChunk, Finding, SkillContext
@@ -145,9 +146,9 @@ def _validate_entry(  # noqa: PLR0911
 
     Schema:
         - ``rule_id`` (non-empty str)
-        - ``category`` (str, any value — kept open so new categories land
-          without a code change; subclasses use a closed vocabulary
-          enforced by the prompt)
+        - ``category`` (non-empty str; normalised to the canonical
+          :mod:`security_skill_scan.core.categories` vocabulary, unknown
+          values become ``other``)
         - ``severity`` (one of critical / high / medium / low)
         - ``confidence`` (float in [0.0, 1.0])
         - ``file_path`` (str)
@@ -201,7 +202,7 @@ def _validate_entry(  # noqa: PLR0911
 
     return {
         "rule_id": rid,
-        "category": category,
+        "category": normalize_category(category),
         "severity": severity,
         "confidence": confidence,
         "file_path": file_path,
