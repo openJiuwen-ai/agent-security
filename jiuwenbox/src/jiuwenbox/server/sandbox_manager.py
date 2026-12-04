@@ -1505,6 +1505,32 @@ class SandboxManager:
             f"Failed to upload file to '{sandbox_path}': {detail}"
         )
 
+    def record_upload_rejected(
+        self,
+        sandbox_id: str,
+        sandbox_path: str,
+        *,
+        reason: str,
+        size: int,
+    ) -> None:
+        """Emit a ``FILE_TRANSFER`` audit row for an upload rejected up front.
+
+        The HTTP route short-circuits oversized uploads before they reach
+        :meth:`upload_file_to_sandbox`, so the transfer never gets its
+        success/failure row from the normal path. Recording the rejection
+        here keeps the audit log complete for forensic purposes.
+        """
+        self.audit.log(
+            AuditEventType.FILE_TRANSFER,
+            sandbox_id,
+            direction="upload",
+            sandbox_path=sandbox_path,
+            size=size,
+            ok=False,
+            error=reason,
+            path="http",
+        )
+
     async def _upload_via_exec_fallback(
         self,
         sandbox_id: str,

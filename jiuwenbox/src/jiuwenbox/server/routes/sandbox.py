@@ -248,7 +248,35 @@ async def upload_file(
 
     In process mode, this writes to the bind-mounted host path.
     """
-    content = await file.read()
+    # Reject oversized uploads before reading the body: the daemon IPC layer
+    # caps a frame at MAX_FILE_BYTES anyway, so buffering the whole file first
+    # would only waste memory (N concurrent oversized uploads -> N x limit).
+    declared_size = file.size
+    if declared_size is not None and declared_size > MAX_FILE_BYTES:
+        _mgr().record_upload_rejected(
+            sandbox_id,
+            sandbox_path,
+            reason="too_large",
+            size=declared_size,
+        )
+        return JSONResponse(
+            status_code=413,
+            content={"error": "too_large", "limit_bytes": MAX_FILE_BYTES},
+        )
+    # The declared size may be absent (chunked upload), so the bounded read
+    # remains as a fallback and reads one byte past the limit to detect it.
+    content = await file.read(MAX_FILE_BYTES + 1)
+    if len(content) > MAX_FILE_BYTES:
+        _mgr().record_upload_rejected(
+            sandbox_id,
+            sandbox_path,
+            reason="too_large",
+            size=len(content),
+        )
+        return JSONResponse(
+            status_code=413,
+            content={"error": "too_large", "limit_bytes": MAX_FILE_BYTES},
+        )
     await _mgr().upload_file_to_sandbox(sandbox_id, sandbox_path, content)
     return Response(status_code=204)
 
