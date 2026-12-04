@@ -20,6 +20,7 @@ are supplied by the caller.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 from pathlib import Path
@@ -79,12 +80,23 @@ class SkillContextBuilder:
         declaration_doc: str = "SKILL.md",
     ) -> SkillContext:
         """Build a context off the event loop, then optionally compress it."""
-        context = await asyncio.to_thread(
-            self._build_sync,
-            skill_path,
-            config,
-            declaration_doc,
+        worker = asyncio.ensure_future(
+            asyncio.to_thread(
+                self._build_sync,
+                skill_path,
+                config,
+                declaration_doc,
+            )
         )
+        try:
+            context = await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            # ``to_thread`` cannot stop the worker.  Wait for it to exit before
+            # propagating cancellation so the caller keeps the work directory
+            # and scan quota until the build is really finished.
+            with contextlib.suppress(BaseException):
+                await worker
+            raise
         if llm_client is not None:
             for _rel_path, chunks in context.chunks.items():
                 for chunk in chunks:
