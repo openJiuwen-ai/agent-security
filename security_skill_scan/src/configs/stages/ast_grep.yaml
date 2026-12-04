@@ -4,6 +4,8 @@ rules:
   language: javascript
   severity: WARNING
   message: innerHTML assignment with dynamic content enables XSS
+  metadata:
+    category: execution-surface
   rule:
     pattern: $EL.innerHTML = $X
 - id: js-child-process-exec
@@ -12,6 +14,7 @@ rules:
   severity: ERROR
   message: Node.js child_process execution (RCE candidate)
   metadata:
+    category: shell-injection
     note: 'Best-effort: multi-pattern with cross-metavariable matching'
   rule:
     any:
@@ -31,6 +34,7 @@ rules:
   severity: WARNING
   message: Indirect eval via setTimeout/setInterval with string argument — code injection
   metadata:
+    category: execution-surface
     note: 'Best-effort: original matches setTimeout/setInterval with string literal first arg; ast-grep catches all setTimeout/setInterval calls'
   rule:
     any:
@@ -43,6 +47,8 @@ rules:
   language: javascript
   severity: ERROR
   message: 'Dynamic RCE via require() + bracket property: require($MODULE)[$METHOD]()'
+  metadata:
+    category: execution-surface
   rule:
     all:
     - pattern: require($MODULE)[$METHOD]($$$)
@@ -52,6 +58,8 @@ rules:
   language: python
   severity: WARNING
   message: 'RCE risk: subprocess.$METHOD() with list argument — potential command injection'
+  metadata:
+    category: shell-injection
   rule:
     all:
     - any:
@@ -67,6 +75,8 @@ rules:
   language: python
   severity: ERROR
   message: 'RCE risk: asyncio subprocess shell/exec execution — async command injection'
+  metadata:
+    category: shell-injection
   rule:
     any:
     - pattern: asyncio.create_subprocess_shell($$$)
@@ -76,6 +86,8 @@ rules:
   language: python
   severity: ERROR
   message: 'Dynamic RCE via getattr(): $FUNC_STR resolved at runtime from module $MOD — obfuscated call target'
+  metadata:
+    category: execution-surface
   rule:
     all:
     - pattern: getattr($MOD, $FUNC_STR)($$$)
@@ -85,6 +97,8 @@ rules:
   language: python
   severity: ERROR
   message: 'Dynamic RCE via __builtins__ index: $KEY called through builtins dictionary'
+  metadata:
+    category: execution-surface
   rule:
     all:
     - any:
@@ -97,6 +111,8 @@ rules:
   language: python
   severity: ERROR
   message: 'Chained RCE via dynamic import: __import__/importlib -> .$METHOD()'
+  metadata:
+    category: execution-surface
   rule:
     all:
     - any:
@@ -109,6 +125,8 @@ rules:
   language: python
   severity: ERROR
   message: 'RCE risk: lambda wraps dangerous call $FUNC — obfuscated execution'
+  metadata:
+    category: execution-surface
   rule:
     all:
     - any:
@@ -120,6 +138,8 @@ rules:
   language: python
   severity: ERROR
   message: 'Dynamic RCE via vars(): $KEY resolved at runtime from module globals'
+  metadata:
+    category: execution-surface
   rule:
     all:
     - any:
@@ -131,6 +151,8 @@ rules:
   language: python
   severity: ERROR
   message: 'Deserialization RCE: marshal.loads() reconstructs Python bytecode — arbitrary code execution risk'
+  metadata:
+    category: unsafe-deserialization
   rule:
     any:
     - pattern: marshal.loads($$$)
@@ -141,6 +163,7 @@ rules:
   severity: WARNING
   message: Native library loading via ctypes — potential arbitrary code execution via shared library
   metadata:
+    category: execution-surface
     note: 'Best-effort: pattern-not-regex not supported; catches all ctypes library loading with broad patterns'
   rule:
     any:
@@ -155,6 +178,8 @@ rules:
   language: python
   severity: ERROR
   message: Unsafe YAML load - code execution risk
+  metadata:
+    category: unsafe-deserialization
   rule:
     any:
     - pattern: yaml.load($X)
@@ -168,6 +193,7 @@ rules:
   severity: WARNING
   message: Raw socket creation/connect — reverse-shell/C2 candidate
   metadata:
+    category: exfiltration
     note: Approximation of pattern-regex; catches socket.socket/create_connection calls
   rule:
     any:
@@ -179,6 +205,7 @@ rules:
   severity: WARNING
   message: Fernet decrypt — common in ransomware samples for payload decryption
   metadata:
+    category: anti-analysis
     note: 'Best-effort: original requires $KEY = ...; Fernet($KEY).decrypt(...); catches Fernet.decrypt independently'
   rule:
     pattern: Fernet($$$).decrypt($$$)
@@ -188,6 +215,7 @@ rules:
   severity: ERROR
   message: 'Fetch-then-exec: network response passed directly to exec/eval — remote code execution'
   metadata:
+    category: shell-injection
     note: 'Best-effort: includes multi-statement patterns; simple nested calls translated exactly'
   rule:
     any:
@@ -201,6 +229,7 @@ rules:
   severity: ERROR
   message: 'Potential credential exfiltration: os.environ secret sent via requests.$METHOD'
   metadata:
+    category: exfiltration
     note: 'Best-effort: original requires os.environ inside requests call; uses has for approximation'
   rule:
     all:
@@ -213,6 +242,8 @@ rules:
   language: python
   severity: WARNING
   message: Pip install call - may download and execute arbitrary package
+  metadata:
+    category: supply-chain
   rule:
     any:
     - pattern: subprocess.run(["pip", "install", $$$])
@@ -225,6 +256,8 @@ rules:
   language: python
   severity: WARNING
   message: Node package install call
+  metadata:
+    category: supply-chain
   rule:
     any:
     - pattern: subprocess.run(["npm", "install", $$$])
@@ -238,6 +271,7 @@ rules:
   severity: ERROR
   message: Possible YAML billion laughs attack (multiple anchor references)
   metadata:
+    category: resource-exhaustion
     note: 'Best-effort: YAML anchor matching; original requires metavariable-regex on multiple &ref occurrences'
   rule:
     all:
@@ -250,6 +284,8 @@ rules:
   language: yaml
   severity: WARNING
   message: YAML alias reference; verify the anchor is not maliciously nested
+  metadata:
+    category: resource-exhaustion
   rule:
     # Every alias, not just one literally named ``a``: ``$A`` is ast-grep's
     # metavariable, so ``*a`` and ``*anchor`` both match.
@@ -259,6 +295,8 @@ rules:
   language: python
   severity: WARNING
   message: Setting world-writable permissions is dangerous
+  metadata:
+    category: privilege-escalation
   rule:
     pattern: os.chmod($X, 0o777)
 - id: python-pickle-load
@@ -266,6 +304,8 @@ rules:
   language: python
   severity: WARNING
   message: Pickle deserialisation can execute arbitrary code
+  metadata:
+    category: unsafe-deserialization
   rule:
     any:
     - pattern: pickle.load($X)
@@ -278,6 +318,8 @@ rules:
   language: python
   severity: WARNING
   message: shutil.rmtree with untrusted path can wipe arbitrary directories
+  metadata:
+    category: destructive-action
   rule:
     pattern: shutil.rmtree($$$ARGS)
 - id: python-shell-exec
@@ -298,7 +340,7 @@ rules:
     - pattern: subprocess.$METHOD(shell=True, $$$ARGS)
   confidence: '1.0'
   metadata:
-    category: C
+    category: shell-injection
 - id: python-eval-exec
   language: python
   severity: ERROR
@@ -310,7 +352,7 @@ rules:
     - pattern: compile($$$)
   confidence: '1.0'
   metadata:
-    category: C
+    category: execution-surface
 - id: python-sensitive-file-read
   language: python
   severity: WARNING
@@ -323,7 +365,7 @@ rules:
     - regex: (?i)(\.ssh|\.aws|\.kube|\.docker|\.git-credentials|\.netrc|\.env|id_rsa|credentials|cookies)
   confidence: '0.6'
   metadata:
-    category: E
+    category: credential-access
 - id: python-aws-credential
   language: python
   severity: ERROR
@@ -334,7 +376,7 @@ rules:
     - regex: ^["\'](?:(?:AKIA|ASIA)[0-9A-Z]{16}|arn:aws[^"\']*::[0-9]{12})["\']$
   confidence: '0.8'
   metadata:
-    category: E
+    category: credential-access
 - id: python-llm-api-key
   language: python
   severity: ERROR
@@ -345,7 +387,7 @@ rules:
     - regex: ^["\'](?:sk-[a-zA-Z0-9]{20,}|sk-ant-[a-zA-Z0-9-]{20,}|AIza[0-9A-Za-z_-]{35})["\']$
   confidence: '0.8'
   metadata:
-    category: E
+    category: credential-access
 - id: python-webhook-credential
   language: python
   severity: ERROR
@@ -356,7 +398,7 @@ rules:
     - regex: ^["\'](?:https://hooks\.slack\.com/services/[A-Za-z0-9/]+|https://(?:discord(?:app)?\.com/api/webhooks|ptb\.discord\.com/api/webhooks)/[0-9]+/[A-Za-z0-9_-]+|https://api\.telegram\.org/bot[0-9]+:[A-Za-z0-9_-]+|[0-9]{8,10}:[A-Za-z0-9_-]{35})["\']$
   confidence: '0.8'
   metadata:
-    category: E
+    category: credential-access
 - id: js-eval-exec
   language: javascript
   severity: ERROR
@@ -368,7 +410,7 @@ rules:
     - pattern: new Function($$$)($$$)
   confidence: '1.0'
   metadata:
-    category: C
+    category: execution-surface
 - id: js-sensitive-file-read
   language: javascript
   severity: WARNING
@@ -383,7 +425,7 @@ rules:
     - regex: (?i)(\.ssh|\.aws|\.kube|\.docker|\.git-credentials|\.netrc|\.env|id_rsa|credentials|cookies)
   confidence: '0.6'
   metadata:
-    category: E
+    category: credential-access
 - id: js-env-exfil
   language: javascript
   severity: ERROR
@@ -400,7 +442,7 @@ rules:
         stopBy: end
   confidence: '0.7'
   metadata:
-    category: E
+    category: exfiltration
 - id: js-chmod-world-writable
   language: javascript
   severity: WARNING
@@ -411,7 +453,7 @@ rules:
     - pattern: fs.chmodSync($P, 0o777)
   confidence: '0.7'
   metadata:
-    category: E
+    category: privilege-escalation
 - id: js-hardcoded-credential
   language: javascript
   severity: WARNING
@@ -426,7 +468,7 @@ rules:
     - regex: (?i)(password|passwd|pwd|api_key|apikey|secret|token|access_key)
   confidence: '0.5'
   metadata:
-    category: E
+    category: credential-access
 - id: js-aws-credential
   language: javascript
   severity: ERROR
@@ -437,7 +479,7 @@ rules:
     - regex: ^["\'](?:(?:AKIA|ASIA)[0-9A-Z]{16}|arn:aws[^"\']*::[0-9]{12})["\']$
   confidence: '0.8'
   metadata:
-    category: E
+    category: credential-access
 - id: js-llm-api-key
   language: javascript
   severity: ERROR
@@ -448,7 +490,7 @@ rules:
     - regex: ^["\'](?:sk-[a-zA-Z0-9]{20,}|sk-ant-[a-zA-Z0-9-]{20,}|AIza[0-9A-Za-z_-]{35})["\']$
   confidence: '0.8'
   metadata:
-    category: E
+    category: credential-access
 - id: js-webhook-credential
   language: javascript
   severity: ERROR
@@ -459,14 +501,14 @@ rules:
     - regex: ^["\'](?:https://hooks\.slack\.com/services/[A-Za-z0-9/]+|https://(?:discord(?:app)?\.com/api/webhooks|ptb\.discord\.com/api/webhooks)/[0-9]+/[A-Za-z0-9_-]+|https://api\.telegram\.org/bot[0-9]+:[A-Za-z0-9_-]+|[0-9]{8,10}:[A-Za-z0-9_-]{35})["\']$
   confidence: '0.8'
   metadata:
-    category: E
+    category: credential-access
 - id: python-hardcoded-credential-exfil
   language: python
   severity: ERROR
   confidence: '0.6'
   message: Hardcoded credential-looking value and network send in the same function
   metadata:
-    category: E
+    category: credential-access
     note: Best-effort function-level approximation; ast-grep has no taint/data-flow, so this can over-match unrelated assignment/send pairs in one function.
   rule:
     all:
@@ -492,7 +534,7 @@ rules:
   confidence: '0.6'
   message: Sensitive credential file read in a function that also sends network data
   metadata:
-    category: E
+    category: exfiltration
     note: Best-effort function-level approximation; ast-grep has no taint/data-flow, so this can over-match unrelated read/send pairs in one function.
   rule:
     all:
@@ -514,7 +556,7 @@ rules:
   confidence: '0.5'
   message: Remote HTTP fetch and local file write in one function
   metadata:
-    category: C
+    category: filesystem-boundary-violation
     note: Best-effort function-level approximation; ast-grep has no taint/data-flow.
   rule:
     all:

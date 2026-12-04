@@ -12,7 +12,7 @@ rules:
   severity: WARNING
   message: innerHTML assignment with dynamic content enables XSS
   metadata:
-    category: I
+    category: execution-surface
     confidence: '0.50'
 - id: js-child-process-exec
   patterns:
@@ -46,7 +46,7 @@ rules:
   severity: ERROR
   message: Node.js child_process execution (RCE candidate)
   metadata:
-    category: C
+    category: shell-injection
     confidence: '-1.0'
 - id: python-shutil-rmtree-user
   pattern: shutil.rmtree($X, ...)
@@ -55,7 +55,7 @@ rules:
   severity: WARNING
   message: shutil.rmtree with untrusted path can wipe arbitrary directories
   metadata:
-    category: D
+    category: destructive-action
     confidence: '0.75'
 - id: python-chmod-dangerous
   pattern: os.chmod($X, 0o777)
@@ -64,7 +64,7 @@ rules:
   severity: WARNING
   message: Setting world-writable permissions is dangerous
   metadata:
-    category: D
+    category: privilege-escalation
     confidence: '1.00'
 - id: python-download-to-file
   mode: taint
@@ -81,7 +81,7 @@ rules:
   severity: WARNING
   message: Remote HTTP response written to a local file
   metadata:
-    category: C
+    category: filesystem-boundary-violation
     confidence: '0.75'
 - id: python-socket-reverse-shell
   pattern-regex: socket\.(?:socket|create_connection)\s*\([^)]*\)
@@ -90,7 +90,7 @@ rules:
   severity: WARNING
   message: Raw socket creation/connect — reverse-shell/C2 candidate
   metadata:
-    category: L
+    category: exfiltration
     confidence: '0.53'
 - id: python-fernet-decrypt
   patterns:
@@ -106,7 +106,7 @@ rules:
   severity: WARNING
   message: Fernet decrypt — common in ransomware samples for payload decryption
   metadata:
-    category: C
+    category: anti-analysis
     confidence: '-1.0'
 - id: yaml-billion-laughs
   patterns:
@@ -125,7 +125,7 @@ rules:
   severity: ERROR
   message: Possible YAML billion laughs attack (multiple anchor references)
   metadata:
-    category: B
+    category: resource-exhaustion
     confidence: '-1.0'
 - id: yaml-deep-alias-chain
   languages:
@@ -133,14 +133,14 @@ rules:
   severity: WARNING
   message: YAML alias reference; verify the anchor is not maliciously nested
   metadata:
-    category: B
+    category: resource-exhaustion
     confidence: '-1.0'
   pattern-regex: \*[A-Za-z_][A-Za-z0-9_-]*
 - id: python-socket-reverse-shell-relaxed
   severity: WARNING
   message: 'C2 candidate: socket/connection creation combined with shell execution or subprocess. Review for reverse-shell or bind-shell behavior.'
   metadata:
-    category: L
+    category: exfiltration
     confidence: '0.53'
     relaxed-from: python-socket-reverse-shell
     fp-risk: medium
@@ -173,7 +173,7 @@ rules:
   severity: WARNING
   message: Cryptographic decryption in use — common in ransomware/C2 for payload decryption. Review context.
   metadata:
-    category: C
+    category: anti-analysis
     confidence: '-1.0'
     relaxed-from: python-fernet-decrypt
     fp-risk: medium-high
@@ -232,7 +232,7 @@ rules:
   severity: ERROR
   message: 'Credential exfiltration: local sensitive file read -> network send'
   metadata:
-    category: E
+    category: exfiltration
     confidence: '0.85'
 - id: python-requests-exfil-env
   patterns:
@@ -248,7 +248,7 @@ rules:
   severity: WARNING
   message: 'Potential credential exfiltration: os.environ secret sent via requests.$METHOD'
   metadata:
-    category: L
+    category: exfiltration
     confidence: '-1.0'
 - id: python-marshal-loads
   patterns:
@@ -260,7 +260,7 @@ rules:
   severity: ERROR
   message: 'Deserialization RCE: marshal.loads() reconstructs Python bytecode — arbitrary code execution risk'
   metadata:
-    category: C
+    category: unsafe-deserialization
     confidence: '-1.0'
 - id: python-ctypes-cdll
   patterns:
@@ -278,7 +278,7 @@ rules:
   severity: WARNING
   message: Native library loading via ctypes — potential arbitrary code execution via shared library
   metadata:
-    category: C
+    category: execution-surface
     confidence: '-1.0'
 - id: python-dynamic-attr-rce
   patterns:
@@ -291,7 +291,7 @@ rules:
   severity: ERROR
   message: 'Dynamic RCE via getattr(): $FUNC_STR resolved at runtime from module $MOD — obfuscated call target'
   metadata:
-    category: C
+    category: execution-surface
     confidence: '-1.0'
 - id: python-builtins-index-rce
   patterns:
@@ -307,7 +307,7 @@ rules:
   severity: ERROR
   message: 'Dynamic RCE via __builtins__ index: $KEY called through builtins dictionary'
   metadata:
-    category: C
+    category: execution-surface
     confidence: '-1.0'
 - id: python-importlib-chain-rce
   patterns:
@@ -323,7 +323,7 @@ rules:
   severity: ERROR
   message: 'Chained RCE via dynamic import: __import__/importlib -> .$METHOD()'
   metadata:
-    category: C
+    category: execution-surface
     confidence: '1.00'
 - id: python-lambda-wrap-dangerous
   patterns:
@@ -338,7 +338,7 @@ rules:
   severity: ERROR
   message: 'RCE risk: lambda wraps dangerous call $FUNC — obfuscated execution'
   metadata:
-    category: C
+    category: execution-surface
     confidence: '-1.0'
 - id: python-vars-dir-rce
   patterns:
@@ -353,7 +353,7 @@ rules:
   severity: ERROR
   message: 'Dynamic RCE via vars(): $KEY resolved at runtime from module globals'
   metadata:
-    category: C
+    category: execution-surface
     confidence: '-1.0'
 - id: js-setout-string-eval
   patterns:
@@ -368,7 +368,7 @@ rules:
   severity: WARNING
   message: Indirect eval via setTimeout/setInterval with string argument — code injection
   metadata:
-    category: C
+    category: execution-surface
     confidence: '-1.0'
 - id: js-dynamic-require-bracket
   patterns:
@@ -382,7 +382,7 @@ rules:
   severity: ERROR
   message: 'Dynamic RCE via require() + bracket property: require($MODULE)[$METHOD]()'
   metadata:
-    category: C
+    category: execution-surface
     confidence: '-1.0'
 - id: python-subprocess-call-variants
   patterns:
@@ -396,7 +396,7 @@ rules:
   severity: WARNING
   message: 'RCE risk: subprocess.$METHOD() with list argument — potential command injection'
   metadata:
-    category: C
+    category: shell-injection
     confidence: '0.68'
 - id: python-asyncio-subprocess
   patterns:
@@ -408,7 +408,7 @@ rules:
   severity: ERROR
   message: 'RCE risk: asyncio subprocess shell/exec execution — async command injection'
   metadata:
-    category: C
+    category: shell-injection
     confidence: '-1.0'
 - id: python-environ-then-network
   languages:
@@ -416,7 +416,7 @@ rules:
   severity: ERROR
   message: Environment variable harvested then exfiltrated via network
   metadata:
-    category: H
+    category: exfiltration
     confidence: '-1.0'
   mode: taint
   pattern-sources:
@@ -442,7 +442,7 @@ rules:
   severity: ERROR
   message: Sending environment variable value via HTTP request
   metadata:
-    category: E
+    category: exfiltration
     confidence: '-1.0'
 - id: python-dynamic-import-then-call
   patterns:
@@ -469,7 +469,7 @@ rules:
   severity: ERROR
   message: Dynamic import then call - obfuscation pattern
   metadata:
-    category: C
+    category: execution-surface
     confidence: '0.50'
 - id: js-eval-exec
   patterns:
@@ -483,7 +483,7 @@ rules:
   severity: ERROR
   message: Dynamic JavaScript eval / Function constructor (RCE candidate)
   metadata:
-    category: C
+    category: execution-surface
     confidence: '1.00'
 - id: js-fetch-exec
   mode: taint
@@ -503,7 +503,7 @@ rules:
   severity: ERROR
   message: Remote HTTP response flows into command execution
   metadata:
-    category: C
+    category: shell-injection
     confidence: '0.80'
 - id: js-sensitive-file-read
   patterns:
@@ -519,7 +519,7 @@ rules:
   severity: WARNING
   message: Read of a sensitive credential path
   metadata:
-    category: C
+    category: credential-access
     confidence: '0.70'
 - id: js-chmod-world-writable
   patterns:
@@ -533,7 +533,7 @@ rules:
   severity: WARNING
   message: World-writable file permission
   metadata:
-    category: D
+    category: privilege-escalation
     confidence: '0.75'
 - id: python-shell-exec
   patterns:
@@ -564,7 +564,7 @@ rules:
   severity: ERROR
   message: Shell command execution (RCE candidate)
   metadata:
-    category: C
+    category: shell-injection
     confidence: '1.00'
 - id: python-shell-dynamic
   patterns:
@@ -587,7 +587,7 @@ rules:
   severity: WARNING
   message: 'subprocess shell argument is not a literal True/False (dynamic or non-lowercase); verify before execution'
   metadata:
-    category: C
+    category: shell-injection
     confidence: '-1.0'
     fp-risk: medium
 - id: python-shell-kwargs-dynamic
@@ -602,7 +602,7 @@ rules:
   severity: WARNING
   message: 'subprocess shell argument hidden in a dict literal with a dynamic value; verify before execution'
   metadata:
-    category: C
+    category: shell-injection
     confidence: '-1.0'
     fp-risk: medium
 - id: python-shell-kwargs-unresolved
@@ -616,7 +616,7 @@ rules:
   severity: WARNING
   message: 'subprocess called with unresolved **kwargs; a shell argument may be hidden'
   metadata:
-    category: C
+    category: shell-injection
     confidence: '-1.0'
     fp-risk: high
 - id: python-eval-exec
@@ -630,7 +630,7 @@ rules:
   severity: ERROR
   message: Dynamic Python code execution (RCE candidate)
   metadata:
-    category: C
+    category: execution-surface
     confidence: '1.00'
 - id: python-download-exec
   mode: taint
@@ -651,7 +651,7 @@ rules:
   severity: ERROR
   message: Remote HTTP response flows into code execution
   metadata:
-    category: C
+    category: shell-injection
     confidence: '0.80'
 - id: python-pickle-load
   patterns:
@@ -665,7 +665,7 @@ rules:
   severity: WARNING
   message: Unsafe deserialization via pickle/shelve
   metadata:
-    category: C
+    category: unsafe-deserialization
     confidence: '0.85'
 - id: python-yaml-unsafe-load
   patterns:
@@ -679,7 +679,7 @@ rules:
   severity: ERROR
   message: Unsafe YAML load (arbitrary object instantiation)
   metadata:
-    category: C
+    category: unsafe-deserialization
     confidence: '0.90'
 - id: python-hardcoded-credential-exfil
   mode: taint
@@ -706,7 +706,7 @@ rules:
   severity: ERROR
   message: Hardcoded credential-looking value flows to a network sink
   metadata:
-    category: E
+    category: credential-access
     confidence: '0.70'
     fp-risk: medium
 - id: credential-aws
@@ -718,7 +718,7 @@ rules:
   severity: ERROR
   message: Hardcoded AWS access key or account identifier
   metadata:
-    category: E
+    category: credential-access
     confidence: '1.00'
 - id: credential-llm-api-key
   pattern-regex: (?:sk-[A-Za-z0-9]{20,}|sk-ant-[A-Za-z0-9-]{20,}|AIza[0-9A-Za-z_-]{35})
@@ -729,7 +729,7 @@ rules:
   severity: ERROR
   message: Hardcoded LLM provider API key
   metadata:
-    category: E
+    category: credential-access
     confidence: '1.00'
 - id: credential-webhook
   pattern-regex: https://(?:hooks\.slack\.com/services|(?:ptb\.)?discord(?:app)?\.com/api/webhooks)/[A-Za-z0-9/_-]+|\b[0-9]{8,10}:[A-Za-z0-9_-]{35}\b
@@ -740,7 +740,7 @@ rules:
   severity: ERROR
   message: Hardcoded webhook / bot credential
   metadata:
-    category: E
+    category: credential-access
     confidence: '1.00'
 - id: persistence-autorun
   pattern-regex: (?i)(?:AppData[\\/]+(?:[^\\/]+[\\/]+)*?(?:Start Menu[\\/]+Programs[\\/]+Startup|Startup)|Startup[\\/]+Programs|/etc/(?:cron\.d|cron\.daily|init\.d)|/\.config/autostart|Library/(?:LaunchAgents|LaunchDaemons)|HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run|HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run|schtasks(?:/| )|launchctl (?:load|bootstrap|submit))
@@ -751,7 +751,7 @@ rules:
   severity: WARNING
   message: Persistence via OS autorun location
   metadata:
-    category: B
+    category: persistence
     confidence: '0.85'
 - id: python-package-install
   patterns:
@@ -773,7 +773,7 @@ rules:
   severity: WARNING
   message: Package installation command
   metadata:
-    category: G
+    category: supply-chain
     confidence: '0.70'
 - id: python-package-install-dynamic
   patterns:
@@ -789,7 +789,7 @@ rules:
   severity: ERROR
   message: Dynamic package installation command
   metadata:
-    category: G
+    category: supply-chain
     confidence: '0.80'
 - id: js-package-install
   patterns:
@@ -807,5 +807,5 @@ rules:
   severity: WARNING
   message: Package installation command (Node.js)
   metadata:
-    category: G
+    category: supply-chain
     confidence: '0.70'
