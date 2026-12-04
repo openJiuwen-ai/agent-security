@@ -258,7 +258,7 @@ class TestHappyPath:
         assert findings[0].category == "data-flow"
         assert findings[1].rule_id == "llm-D2"
         assert findings[1].stage == "llm_discovery_code"
-        assert findings[1].category == "evasion"
+        assert findings[1].category == "other"
         # No warnings on clean success.
         assert ctx.warnings == []
 
@@ -293,7 +293,7 @@ class TestHappyPath:
         assert len(findings) == 1
         assert findings[0].stage == "llm_discovery_text"
         assert findings[0].file_path == "docs.md"
-        assert findings[0].category == "social-engineering"
+        assert findings[0].category == "other"
 
     @pytest.mark.asyncio
     async def test_empty_array_is_clean(self, make_chunk: Any) -> None:

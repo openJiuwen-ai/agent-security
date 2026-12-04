@@ -10,7 +10,6 @@ from pathlib import Path
 
 import pytest
 import yaml
-
 from security_skill_scan.core.types import FileChunk, Finding, SkillContext
 from security_skill_scan.stages.regex_stage import RegexStage
 
@@ -1073,3 +1072,20 @@ class TestCaseInsensitiveDangerousApi:
         assert "regex.regex-rce-subprocess-shell-true" in by_line.get(3, set())
         for line in (4, 5, 6, 7):
             assert "regex.regex-rce-eval-exec-relaxed" in by_line.get(line, set())
+
+
+def test_bundled_rules_emit_canonical_categories() -> None:
+    ctx = _make_context(
+        {
+            "evil.py": [
+                _make_chunk(
+                    "evil.py",
+                    "subprocess.run(user_cmd, shell=True)\n",
+                )
+            ]
+        }
+    )
+    findings = RegexStage().run(ctx, {})
+    assert findings
+    assert all(f.category for f in findings)
+    assert any(f.category == "shell-injection" for f in findings)
