@@ -38,7 +38,6 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 import yaml
-
 from security_skill_scan.core.stages import UpstreamFindings
 from security_skill_scan.core.types import Finding, Severity, SkillContext
 from security_skill_scan.paths import CONFIG_DIR
@@ -589,5 +588,6 @@ class SummaryStage:
                 confidence=avg_confidence,
                 evidence=evidence,
                 stage="summary",
+                category="other",
             )
         ]
