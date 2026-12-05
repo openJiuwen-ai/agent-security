@@ -13,11 +13,24 @@ from pydantic import BaseModel, Field, ValidationError
 from jiuwenbox.logging_config import configure_logging
 from jiuwenbox.models.policy import TimeoutPolicy
 from jiuwenbox.models.sandbox import PolicyMode
+from jiuwenbox.proxy.inference_privacy_proxy_manager import mask_api_key
 
 router = APIRouter(tags=["policies"])
 
 configure_logging()
 logger = logging.getLogger(__name__)
+
+
+def _mask_policy_secrets(policy_dict: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of a serialized policy dict with proxy upstream API keys masked."""
+    proxy_cfg = policy_dict.get("inference_privacy_proxies")
+    if isinstance(proxy_cfg, dict):
+        routes = proxy_cfg.get("routes")
+        if isinstance(routes, list):
+            for route in routes:
+                if isinstance(route, dict) and isinstance(route.get("api_key"), str):
+                    route["api_key"] = mask_api_key(route["api_key"])
+    return policy_dict
 
 
 def _mgr():
@@ -35,7 +48,7 @@ async def get_default_policy():
     Sandboxes created without a ``policy`` body (or with ``policy_mode: append``)
     are resolved against it.
     """
-    return _mgr().policy.model_dump(mode="json")
+    return _mask_policy_secrets(_mgr().policy.model_dump(mode="json"))
 
 
 @router.get("/policies/{sandbox_id}")
@@ -48,7 +61,7 @@ async def get_policy(sandbox_id: str):
             status_code=404,
             content={"error": f"No policy found for sandbox '{sandbox_id}'"},
         )
-    return policy.model_dump(mode="json")
+    return _mask_policy_secrets(policy.model_dump(mode="json"))
 
 
 class UpdatePolicyRequest(BaseModel):
@@ -117,6 +130,8 @@ async def update_all_policies(request: UpdateAllPoliciesRequest):
         result["default_updated"],
         request.update_existing_sandboxes,
     )
+    if isinstance(result.get("default_policy"), dict):
+        _mask_policy_secrets(result["default_policy"])
     return result
 
 
@@ -134,7 +149,7 @@ async def update_policy(sandbox_id: str, request: UpdatePolicyRequest):
         sandbox_id,
         request.policy_mode.value,
     )
-    return applied.model_dump(mode="json")
+    return _mask_policy_secrets(applied.model_dump(mode="json"))
 
 
 class UpdateTimeoutRequest(BaseModel):
