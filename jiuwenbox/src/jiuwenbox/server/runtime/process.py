@@ -2868,7 +2868,8 @@ class ProcessRuntime(RuntimeAdapter):
             output = RuntimeOutput(stdout or None, stderr or None)
             startup_log_file = output.startup_log
             with perf_trace.span("create.popen", sandbox_id):
-                proc = subprocess.Popen(
+                proc = await asyncio.to_thread(
+                    subprocess.Popen,
                     daemon_cmd,
                     stdout=output.stdout,
                     stderr=output.stderr,
