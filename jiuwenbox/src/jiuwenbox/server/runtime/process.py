@@ -364,6 +364,10 @@ DAEMON_SHUTDOWN_TIMEOUT_SECONDS = 3.0
 DAEMON_READY_MARKER = "JIUWENBOX_DAEMON_READY"
 DAEMON_READY_TIMEOUT_SECONDS = 5.0
 DAEMON_READY_POLL_SECONDS = 0.002
+# Upper bound on how long a cancelled ``create`` waits for the spawn thread it
+# shielded. ``atexit`` joins the default executor, so an abandoned thread would
+# otherwise hold up interpreter shutdown.
+SPAWN_JOIN_TIMEOUT_SECONDS = 10.0
 DAEMON_MAX_RESPONSE_BYTES = 256 * 1024 * 1024
 # Upper bound on how much of the daemon's spawn-time stdout/stderr we
 # include in the ``RuntimeError`` raised when the supervisor exits before
@@ -2863,22 +2867,48 @@ class ProcessRuntime(RuntimeAdapter):
         # Open optional host logs before namespaces/privilege drop. Unspecified
         # streams retain anonymous startup capture. The view reads only this
         # launch's stderr, so old ready markers cannot admit an unready daemon.
+        #
+        # ``Popen`` runs on a worker thread and cannot be interrupted: once it
+        # has forked, the daemon exists whether or not this coroutine is still
+        # waiting. ``shield`` keeps the spawn running when a cancellation
+        # arrives, so the child is never left half-adopted; the handler below
+        # then joins that spawn and reaps whatever it started. The descriptors
+        # must stay open until that join finishes, otherwise the child
+        # inherits a closed listener.
         output = None
+        proc = None
+        spawn_task = None
         try:
             output = RuntimeOutput(stdout or None, stderr or None)
             startup_log_file = output.startup_log
             with perf_trace.span("create.popen", sandbox_id):
-                proc = await asyncio.to_thread(
-                    subprocess.Popen,
-                    daemon_cmd,
-                    stdout=output.stdout,
-                    stderr=output.stderr,
-                    env=process_env,
-                    pass_fds=pass_fds,
-                    start_new_session=True,
-                    preexec_fn=preexec,
+                spawn_task = asyncio.ensure_future(
+                    asyncio.to_thread(
+                        subprocess.Popen,
+                        daemon_cmd,
+                        stdout=output.stdout,
+                        stderr=output.stderr,
+                        env=process_env,
+                        pass_fds=pass_fds,
+                        start_new_session=True,
+                        preexec_fn=preexec,
+                    ),
                 )
-        except Exception:
+                proc = await asyncio.shield(spawn_task)
+        except BaseException:
+            # ``CancelledError`` is a ``BaseException``, so the previous
+            # ``except Exception`` never ran on cancellation and every
+            # descriptor, the cgroup and the netns survived the unwind.
+            if proc is None:
+                proc = await self._settle_shielded_spawn(spawn_task, sandbox_id)
+            # Unblock bwrap before killing it: ``install=False`` closes the
+            # ``--userns-block-fd`` write end, so a child that did get forked
+            # either aborts on its own or is killable in a known state.
+            _close_identity_map_pipes(info_r, info_w, block_r, block_w, install=False)
+            if proc is not None:
+                # Spawned but never entered into ``self._processes``, so
+                # ``stop``/``shutdown_all_sandboxes`` would never find it.
+                self._reap_daemon_outside_lifecycle(sandbox_id, proc)
             if output is not None:
                 output.close()
             if seccomp_fd is not None:
@@ -2900,8 +2930,10 @@ class ProcessRuntime(RuntimeAdapter):
                         sandbox_id,
                         exc_info=True,
                     )
+            # Last: ``_cleanup_sandbox_artifacts`` shells out to ``ip netns
+            # delete`` with ``check=True`` and can raise, which must not skip
+            # any of the descriptor cleanup above.
             self._cleanup_sandbox_artifacts(sandbox_id, netns_name)
-            _close_identity_map_pipes(info_r, info_w, block_r, block_w, install=False)
             raise
 
         if seccomp_fd is not None:
@@ -2931,6 +2963,16 @@ class ProcessRuntime(RuntimeAdapter):
                 await self._wait_daemon_ready(
                     sandbox_id, proc, netns_name, startup_log_file,
                 )
+        except asyncio.CancelledError:
+            # Readiness failures handle themselves (``_abandon_unready_daemon``
+            # kills and unregisters the daemon). A cancellation does not: it
+            # also skips the manager's ``except Exception`` bookkeeping, so the
+            # ref would stay in ``CREATING`` while this daemon kept running and
+            # stayed registered under a sandbox nobody would ever stop. Reuse
+            # the readiness-failure teardown, which also drops the cgroup and
+            # the netns.
+            self._abandon_unready_daemon(sandbox_id, proc, netns_name)
+            raise
         finally:
             # Descendants keep their descriptors after the parent closes its copies.
             try:
@@ -2939,6 +2981,109 @@ class ProcessRuntime(RuntimeAdapter):
                 pass
         logger.info("Sandbox daemon started for %s (pid=%d)", sandbox_id, proc.pid)
         return proc.pid
+
+    async def _settle_shielded_spawn(
+        self,
+        spawn_task: asyncio.Future | None,
+        sandbox_id: str,
+    ) -> subprocess.Popen | None:
+        """Join a shielded spawn after the caller was cancelled.
+
+        Returns the process if the fork completed before the cancellation, so
+        the caller can reap it, and ``None`` when the spawn failed or could not
+        be joined. A pending spawn is not abandoned outright: ``atexit`` joins
+        the default executor, so leaving a worker behind would stall
+        interpreter shutdown.
+
+        This deliberately does not re-raise ``CancelledError``. It runs inside
+        the cleanup handler of a task that is already being cancelled, and a
+        second cancellation there would skip the descriptor and cgroup
+        teardown the whole handler exists to perform. Callers re-raise the
+        original cancellation once cleanup finishes.
+        """
+        if spawn_task is None:
+            return None
+        try:
+            return await asyncio.wait_for(
+                asyncio.shield(spawn_task), SPAWN_JOIN_TIMEOUT_SECONDS,
+            )
+        except asyncio.CancelledError:
+            # The outer task is already unwinding; treat a repeat cancellation
+            # as "the spawn outlived us" rather than aborting the cleanup.
+            logger.warning(
+                "Sandbox %s: cancelled again while joining the spawn; "
+                "the child may outlive create",
+                sandbox_id,
+            )
+            return None
+        except asyncio.TimeoutError:
+            logger.error(
+                "Sandbox %s: spawn did not finish within %.1fs after cancellation; "
+                "its child, if any, cannot be tracked",
+                sandbox_id,
+                SPAWN_JOIN_TIMEOUT_SECONDS,
+            )
+            return None
+        except Exception as exc:
+            logger.warning(
+                "Sandbox %s: spawn failed after the caller was cancelled: %s",
+                sandbox_id,
+                exc,
+            )
+            return None
+
+    def _reap_daemon_outside_lifecycle(
+        self,
+        sandbox_id: str,
+        proc: subprocess.Popen,
+    ) -> None:
+        """Kill a daemon that a cancelled ``create`` left outside the lifecycle.
+
+        Only the spawn window reaches here: the child was forked but never
+        entered into ``_processes``, so ``stop`` and ``shutdown_all_sandboxes``
+        cannot find it and nothing else would ever reap it. The daemon runs as
+        a session leader, so the whole process group has to go -- a plain
+        ``kill`` on the launcher would strand the grandchildren bwrap spawned.
+        """
+        if proc.poll() is not None:
+            return
+        logger.warning(
+            "Sandbox %s: killing daemon pid=%d that cancellation left untracked",
+            sandbox_id,
+            proc.pid,
+        )
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        except (OSError, AttributeError) as exc:
+            # ``AttributeError`` means the host has no ``killpg``; the plain
+            # kill below still reaps the launcher even though it misses any
+            # grandchildren the daemon already spawned.
+            logger.warning(
+                "Sandbox %s: killpg on untracked daemon failed (%s), falling back to kill",
+                sandbox_id,
+                exc,
+                exc_info=True,
+            )
+            try:
+                proc.kill()
+            except OSError:
+                logger.warning(
+                    "Sandbox %s: could not kill untracked daemon pid=%d",
+                    sandbox_id,
+                    proc.pid,
+                    exc_info=True,
+                )
+                return
+        try:
+            proc.wait(timeout=DAEMON_SHUTDOWN_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            logger.warning(
+                "Sandbox %s: untracked daemon pid=%d did not exit after SIGKILL",
+                sandbox_id,
+                proc.pid,
+            )
 
     async def _wait_daemon_ready(
         self,
