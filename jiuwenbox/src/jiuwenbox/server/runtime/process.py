@@ -28,6 +28,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -359,6 +360,11 @@ def _python_fastpath_candidate(command: list[str]) -> bool:
 # children either).
 DAEMON_CONNECT_TIMEOUT_SECONDS = 2.0
 DAEMON_SHUTDOWN_TIMEOUT_SECONDS = 3.0
+
+# Upper bound on how long one cancellation-path cleanup may spend off-loop.
+# ``create`` runs its teardown off the event loop, and a second cancellation
+# during that teardown would otherwise abort it with the daemon still alive.
+CLEANUP_THREAD_JOIN_TIMEOUT_SECONDS = 15.0
 # Printed by the daemon once the control socket is in accept(). Create
 # waits for this instead of a fixed grace sleep.
 DAEMON_READY_MARKER = "JIUWENBOX_DAEMON_READY"
@@ -2269,7 +2275,7 @@ class ProcessRuntime(RuntimeAdapter):
                 pass
         netns_name = self._netns_names.get(slot_id)
         self._teardown_cgroup(slot_id)
-        self._cleanup_sandbox_artifacts(slot_id, netns_name)
+        self._cleanup_sandbox_artifacts_sync(slot_id, netns_name)
 
     def attach_warm_pool(self, pool: Any) -> None:
         """Install ``pool`` without parking real sandboxes. Tests use this."""
@@ -2503,7 +2509,9 @@ class ProcessRuntime(RuntimeAdapter):
         deadline = time.monotonic() + DAEMON_READY_TIMEOUT_SECONDS
         while True:
             if proc.poll() is not None:
-                self._verify_daemon_alive(
+                # Warm-pool preparation is a synchronous helper, so it uses the
+                # blocking variant that the async wrapper offloads to anyway.
+                self._verify_daemon_alive_sync(
                     sandbox_id,
                     proc,
                     self._netns_names.get(sandbox_id),
@@ -2736,7 +2744,7 @@ class ProcessRuntime(RuntimeAdapter):
             with perf_trace.span("create.listener", sandbox_id):
                 listener = self._create_daemon_listener(sandbox_id, policy)
         except OSError as exc:
-            self._cleanup_sandbox_artifacts(sandbox_id, netns_name)
+            await self._cleanup_sandbox_artifacts(sandbox_id, netns_name)
             raise RuntimeError(
                 f"Failed to bind daemon control listener for sandbox "
                 f"{sandbox_id}: {exc}",
@@ -2754,7 +2762,7 @@ class ProcessRuntime(RuntimeAdapter):
                 listener.close()
             except OSError:
                 pass
-            self._cleanup_sandbox_artifacts(sandbox_id, netns_name)
+            await self._cleanup_sandbox_artifacts(sandbox_id, netns_name)
             raise RuntimeError(
                 f"Failed to prepare seccomp filter for sandbox {sandbox_id}: {exc}"
             ) from exc
@@ -2847,7 +2855,7 @@ class ProcessRuntime(RuntimeAdapter):
                 _close_identity_map_pipes(
                     info_r, info_w, block_r, block_w, install=False,
                 )
-                self._cleanup_sandbox_artifacts(sandbox_id, netns_name)
+                await self._cleanup_sandbox_artifacts(sandbox_id, netns_name)
                 public_message = "Failed to apply Supervisor cgroup limits"
                 raise runtime_errors.SandboxCreateError(public_message, diagnostic=str(exc)) from exc
             cgroup_procs_paths = [
@@ -2908,7 +2916,7 @@ class ProcessRuntime(RuntimeAdapter):
             if proc is not None:
                 # Spawned but never entered into ``self._processes``, so
                 # ``stop``/``shutdown_all_sandboxes`` would never find it.
-                self._reap_daemon_outside_lifecycle(sandbox_id, proc)
+                await self._reap_daemon_outside_lifecycle(sandbox_id, proc)
             if output is not None:
                 output.close()
             if seccomp_fd is not None:
@@ -2933,7 +2941,7 @@ class ProcessRuntime(RuntimeAdapter):
             # Last: ``_cleanup_sandbox_artifacts`` shells out to ``ip netns
             # delete`` with ``check=True`` and can raise, which must not skip
             # any of the descriptor cleanup above.
-            self._cleanup_sandbox_artifacts(sandbox_id, netns_name)
+            await self._cleanup_sandbox_artifacts(sandbox_id, netns_name)
             raise
 
         if seccomp_fd is not None:
@@ -2951,7 +2959,7 @@ class ProcessRuntime(RuntimeAdapter):
         except Exception:
             proc.kill()
             output.close()
-            self._cleanup_sandbox_artifacts(sandbox_id, netns_name)
+            await self._cleanup_sandbox_artifacts(sandbox_id, netns_name)
             raise
 
         self._processes[sandbox_id] = proc
@@ -2971,7 +2979,7 @@ class ProcessRuntime(RuntimeAdapter):
             # stayed registered under a sandbox nobody would ever stop. Reuse
             # the readiness-failure teardown, which also drops the cgroup and
             # the netns.
-            self._abandon_unready_daemon(sandbox_id, proc, netns_name)
+            await self._abandon_unready_daemon(sandbox_id, proc, netns_name)
             raise
         finally:
             # Descendants keep their descriptors after the parent closes its copies.
@@ -3032,7 +3040,7 @@ class ProcessRuntime(RuntimeAdapter):
             )
             return None
 
-    def _reap_daemon_outside_lifecycle(
+    async def _reap_daemon_outside_lifecycle(
         self,
         sandbox_id: str,
         proc: subprocess.Popen,
@@ -3044,6 +3052,10 @@ class ProcessRuntime(RuntimeAdapter):
         cannot find it and nothing else would ever reap it. The daemon runs as
         a session leader, so the whole process group has to go -- a plain
         ``kill`` on the launcher would strand the grandchildren bwrap spawned.
+
+        ``killpg`` and the bounded ``wait`` both block, so they run on a worker
+        thread: this is the cancellation path, and joining a dying daemon on
+        the loop would freeze every other sandbox's readiness polling.
         """
         if proc.poll() is not None:
             return
@@ -3052,37 +3064,86 @@ class ProcessRuntime(RuntimeAdapter):
             sandbox_id,
             proc.pid,
         )
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            return
-        except (OSError, AttributeError) as exc:
-            # ``AttributeError`` means the host has no ``killpg``; the plain
-            # kill below still reaps the launcher even though it misses any
-            # grandchildren the daemon already spawned.
-            logger.warning(
-                "Sandbox %s: killpg on untracked daemon failed (%s), falling back to kill",
-                sandbox_id,
-                exc,
-                exc_info=True,
-            )
+
+        def _terminate() -> None:
             try:
-                proc.kill()
-            except OSError:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                return
+            except (OSError, AttributeError) as exc:
+                # ``AttributeError`` means the host has no ``killpg``; the plain
+                # kill below still reaps the launcher even though it misses any
+                # grandchildren the daemon already spawned.
                 logger.warning(
-                    "Sandbox %s: could not kill untracked daemon pid=%d",
+                    "Sandbox %s: killpg on untracked daemon failed (%s), "
+                    "falling back to kill",
                     sandbox_id,
-                    proc.pid,
+                    exc,
                     exc_info=True,
                 )
-                return
+                try:
+                    proc.kill()
+                except OSError:
+                    logger.warning(
+                        "Sandbox %s: could not kill untracked daemon pid=%d",
+                        sandbox_id,
+                        proc.pid,
+                        exc_info=True,
+                    )
+                    return
+            try:
+                proc.wait(timeout=DAEMON_SHUTDOWN_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                logger.warning(
+                    "Sandbox %s: untracked daemon pid=%d did not exit after SIGKILL",
+                    sandbox_id,
+                    proc.pid,
+                )
+
+        await self._offload_cleanup(_terminate, sandbox_id, "reap untracked daemon")
+
+    async def _offload_cleanup(
+        self,
+        work: Callable[[], None],
+        sandbox_id: str,
+        what: str,
+    ) -> None:
+        """Run blocking teardown work on a worker thread.
+
+        Every caller of this is a ``create`` cleanup path: the task is already
+        unwinding a cancellation or a readiness failure, so a synchronous join
+        here would freeze the event loop while other sandboxes keep polling.
+        The work is not abandoned when the outer task is cancelled again --
+        killing a daemon and deleting its netns is not something to leave half
+        done -- but the join is bounded, because an abandoned worker would be
+        rejoined by ``atexit``.
+        """
         try:
-            proc.wait(timeout=DAEMON_SHUTDOWN_TIMEOUT_SECONDS)
-        except subprocess.TimeoutExpired:
-            logger.warning(
-                "Sandbox %s: untracked daemon pid=%d did not exit after SIGKILL",
+            await asyncio.wait_for(
+                asyncio.shield(asyncio.ensure_future(asyncio.to_thread(work))),
+                CLEANUP_THREAD_JOIN_TIMEOUT_SECONDS,
+            )
+        except TimeoutError:
+            logger.error(
+                "Sandbox %s: %s did not finish within %.1fs",
                 sandbox_id,
-                proc.pid,
+                what,
+                CLEANUP_THREAD_JOIN_TIMEOUT_SECONDS,
+            )
+        except asyncio.CancelledError:
+            logger.warning(
+                "Sandbox %s: cancelled again while trying to %s; "
+                "cleanup continues on its worker thread",
+                sandbox_id,
+                what,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Sandbox %s: %s failed: %s",
+                sandbox_id,
+                what,
+                exc,
+                exc_info=True,
             )
 
     async def _wait_daemon_ready(
@@ -3103,12 +3164,14 @@ class ProcessRuntime(RuntimeAdapter):
         deadline = time.monotonic() + DAEMON_READY_TIMEOUT_SECONDS
         with perf_trace.span("daemon.wait_marker", sandbox_id):
             while True:
-                self._verify_daemon_alive(sandbox_id, proc, netns_name, startup_log_file)
+                await self._verify_daemon_alive(
+                    sandbox_id, proc, netns_name, startup_log_file,
+                )
                 if self._startup_log_has_marker(startup_log_file):
                     _record_child_perf(sandbox_id, startup_log_file)
                     break
                 if time.monotonic() >= deadline:
-                    self._abandon_unready_daemon(sandbox_id, proc, netns_name)
+                    await self._abandon_unready_daemon(sandbox_id, proc, netns_name)
                     raise runtime_errors.SandboxCreateError(
                         "Sandbox daemon did not become ready in time",
                         diagnostic=f"Sandbox daemon for {sandbox_id} did not become ready "
@@ -3118,25 +3181,35 @@ class ProcessRuntime(RuntimeAdapter):
         with perf_trace.span("daemon.join_firewall", sandbox_id):
             firewall_error = await asyncio.to_thread(self._reap_firewall_setup, sandbox_id)
         if firewall_error is not None:
-            self._abandon_unready_daemon(sandbox_id, proc, netns_name)
+            await self._abandon_unready_daemon(sandbox_id, proc, netns_name)
             raise firewall_error
         self._daemon_socket_ready[sandbox_id] = True
 
-    def _abandon_unready_daemon(
+    async def _abandon_unready_daemon(
         self,
         sandbox_id: str,
         proc: subprocess.Popen,
         netns_name: str | None,
     ) -> None:
-        """Kill a daemon that must not outlive a failed create."""
+        """Kill a daemon that must not outlive a failed create.
+
+        The kill, the bounded ``wait`` and the artifact teardown all block, so
+        they run off the loop. ``_wait_daemon_ready``'s failure path is already
+        a coroutine, and the cancellation path must not stall every other
+        sandbox while it rejoins a daemon it is killing anyway.
+        """
         self._processes.pop(sandbox_id, None)
-        if proc.poll() is None:
-            proc.kill()
-            try:
-                proc.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                pass
-        self._cleanup_sandbox_artifacts(sandbox_id, netns_name)
+
+        def _terminate() -> None:
+            if proc.poll() is None:
+                proc.kill()
+                try:
+                    proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+
+        await self._offload_cleanup(_terminate, sandbox_id, "kill unready daemon")
+        await self._cleanup_sandbox_artifacts(sandbox_id, netns_name)
 
     @staticmethod
     def _startup_log_has_marker(startup_log_file: Any | None) -> bool:
@@ -3151,7 +3224,22 @@ class ProcessRuntime(RuntimeAdapter):
             return False
         return DAEMON_READY_MARKER.encode() in data
 
-    def _verify_daemon_alive(
+    async def _verify_daemon_alive(
+        self,
+        sandbox_id: str,
+        proc: subprocess.Popen,
+        netns_name: str | None,
+        startup_log_file: Any | None = None,
+    ) -> None:
+        await self._offload_cleanup(
+            lambda: self._verify_daemon_alive_sync(
+                sandbox_id, proc, netns_name, startup_log_file,
+            ),
+            sandbox_id,
+            "verify daemon liveness",
+        )
+
+    def _verify_daemon_alive_sync(
         self,
         sandbox_id: str,
         proc: subprocess.Popen,
@@ -3161,7 +3249,7 @@ class ProcessRuntime(RuntimeAdapter):
         if proc.poll() is None:
             return
         self._processes.pop(sandbox_id, None)
-        self._cleanup_sandbox_artifacts(sandbox_id, netns_name)
+        self._cleanup_sandbox_artifacts_sync(sandbox_id, netns_name)
         log_excerpt = self._read_daemon_startup_log(startup_log_file)
         message = (
             f"Sandbox daemon exited during startup with code {proc.returncode}."
@@ -3227,12 +3315,29 @@ class ProcessRuntime(RuntimeAdapter):
                     exc_info=True,
                 )
 
-    def _cleanup_sandbox_artifacts(
+    async def _cleanup_sandbox_artifacts(
         self,
         sandbox_id: str,
         netns_name: str | None,
     ) -> None:
-        """Drop every cache that was populated during a failed ``create``."""
+        """Drop every cache that was populated during a failed ``create``.
+
+        The body shells out to ``ip netns delete``/iptables and rmtree's the
+        per-sandbox trees, so it runs on a worker thread: ``create`` only calls
+        this from its failure and cancellation paths, where blocking the loop
+        would stall every other sandbox in the process.
+        """
+        await self._offload_cleanup(
+            lambda: self._cleanup_sandbox_artifacts_sync(sandbox_id, netns_name),
+            sandbox_id,
+            "clean up sandbox artifacts",
+        )
+
+    def _cleanup_sandbox_artifacts_sync(
+        self,
+        sandbox_id: str,
+        netns_name: str | None,
+    ) -> None:
         directory_root = self._directory_roots.pop(sandbox_id, None)
         if directory_root is not None:
             shutil.rmtree(directory_root, ignore_errors=True)

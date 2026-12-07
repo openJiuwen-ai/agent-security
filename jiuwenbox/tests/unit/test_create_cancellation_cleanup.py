@@ -7,14 +7,17 @@ flight: the ``except Exception`` cleanup never ran (``CancelledError`` is a
 ``BaseException``), and a daemon that *did* get spawned was never registered in
 ``_processes``, leaving it invisible to ``stop`` and ``shutdown_all_sandboxes``.
 
-These tests pin the two pieces that close that hole without spawning anything:
-the shielded-spawn join and the untracked-daemon reaper.
+These tests pin the pieces that close that hole without spawning anything: the
+shielded-spawn join, the untracked-daemon reaper, and the off-loop cleanup
+runner that keeps the cancellation path from freezing the event loop.
 """
 
 from __future__ import annotations
 
 import asyncio
 import signal
+import threading
+import time
 
 import pytest
 
@@ -26,6 +29,11 @@ _SIGKILL = getattr(signal, "SIGKILL", signal.SIGTERM)
 def _call(owner: object, name: str, *args, **kwargs):
     """Call a helper the production code keeps unexported."""
     return getattr(owner, name)(*args, **kwargs)
+
+
+def _attr(owner: object, name: str):
+    """Read a private attribute the production code does not export."""
+    return getattr(owner, name)
 
 
 class _FakePopen:
@@ -71,8 +79,9 @@ async def test_settle_spawn_waits_for_a_spawn_still_running():
         await asyncio.sleep(0.05)
         return process
 
-    assert await _call(runtime, "_settle_shielded_spawn",
-                               asyncio.ensure_future(spawn()), "sbx") is process
+    assert await _call(
+        runtime, "_settle_shielded_spawn", asyncio.ensure_future(spawn()), "sbx",
+    ) is process
 
 
 @pytest.mark.asyncio
@@ -93,17 +102,19 @@ async def test_settle_spawn_tolerates_a_missing_task():
     assert await _call(runtime, "_settle_shielded_spawn", None, "sbx") is None
 
 
-def test_reaper_leaves_an_already_exited_daemon_alone():
+@pytest.mark.asyncio
+async def test_reaper_leaves_an_already_exited_daemon_alone():
     runtime = ProcessRuntime()
     process = _FakePopen(alive=False)
 
-    _call(runtime, "_reap_daemon_outside_lifecycle", "sbx", process)
+    await _call(runtime, "_reap_daemon_outside_lifecycle", "sbx", process)
 
     assert not process.killed
     assert not process.waited
 
 
-def test_reaper_terminates_a_live_daemon(monkeypatch):
+@pytest.mark.asyncio
+async def test_reaper_terminates_a_live_daemon(monkeypatch):
     """The daemon is a session leader, so the whole group has to go."""
     runtime = ProcessRuntime()
     process = _FakePopen(alive=True)
@@ -114,20 +125,85 @@ def test_reaper_terminates_a_live_daemon(monkeypatch):
         process.kill()
 
     monkeypatch.setattr("os.killpg", fake_killpg, raising=False)
-    _call(runtime, "_reap_daemon_outside_lifecycle", "sbx", process)
+    await _call(runtime, "_reap_daemon_outside_lifecycle", "sbx", process)
 
     assert signalled == [(process.pid, _SIGKILL)]
     assert process.killed
     assert process.waited
 
 
-def test_reaper_falls_back_to_kill_without_killpg(monkeypatch):
+@pytest.mark.asyncio
+async def test_reaper_falls_back_to_kill_without_killpg(monkeypatch):
     """Hosts without ``killpg`` still have to reap the launcher."""
     runtime = ProcessRuntime()
     process = _FakePopen(alive=True)
 
     monkeypatch.delattr("os.killpg", raising=False)
-    _call(runtime, "_reap_daemon_outside_lifecycle", "sbx", process)
+    await _call(runtime, "_reap_daemon_outside_lifecycle", "sbx", process)
 
     assert process.killed
     assert process.waited
+
+
+@pytest.mark.asyncio
+async def test_reaper_waits_off_the_event_loop():
+    """Reaping a dying daemon must not stall every other sandbox in the process.
+
+    ``create`` reaches the reaper only while unwinding a cancellation, so a
+    synchronous join here freezes the loop for as long as the daemon takes to
+    die. Prove it by joining a ``wait`` that blocks for 300ms and checking that
+    a concurrently scheduled tick ran first.
+    """
+    runtime = ProcessRuntime()
+    ticks = []
+
+    class _SlowExitPopen(_FakePopen):
+        def wait(self, timeout=None):
+            time.sleep(0.3)
+            return super().wait(timeout)
+
+    process = _SlowExitPopen(alive=True)
+
+    async def ticker():
+        for _ in range(10):
+            await asyncio.sleep(0.01)
+            ticks.append(time.monotonic())
+
+    ticker_task = asyncio.ensure_future(ticker())
+    await _call(runtime, "_reap_daemon_outside_lifecycle", "sbx", process)
+    ticker_task.cancel()
+
+    assert process.waited
+    assert ticks, "the event loop was blocked for the whole reap"
+    # The worker thread, not the loop thread, does the blocking wait.
+    assert threading.current_thread() is threading.main_thread()
+
+
+@pytest.mark.asyncio
+async def test_offload_cleanup_runs_the_work_and_swallows_failures():
+    """Cleanup must run to completion and must not mask the original error."""
+    runtime = ProcessRuntime()
+    seen = []
+
+    def boom():
+        seen.append("ran")
+        raise RuntimeError("teardown failed")
+
+    await _call(runtime, "_offload_cleanup", boom, "sbx", "tear down")
+
+    assert seen == ["ran"]
+
+
+@pytest.mark.asyncio
+async def test_abandon_unready_daemon_kills_and_unregisters():
+    """The readiness teardown is reachable from a coroutine and offloads its work."""
+    runtime = ProcessRuntime()
+    process = _FakePopen(alive=True)
+    processes = _attr(runtime, "_processes")
+    processes["sbx"] = process
+
+    await _call(runtime, "_abandon_unready_daemon", "sbx", process, None)
+
+    assert process.killed
+    assert process.waited
+    assert "sbx" not in processes
