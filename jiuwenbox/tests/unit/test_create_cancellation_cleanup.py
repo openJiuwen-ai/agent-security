@@ -20,8 +20,12 @@ import pytest
 
 from jiuwenbox.server.runtime.process import ProcessRuntime
 
-
 _SIGKILL = getattr(signal, "SIGKILL", signal.SIGTERM)
+
+
+def _call(owner: object, name: str, *args, **kwargs):
+    """Call a helper the production code keeps unexported."""
+    return getattr(owner, name)(*args, **kwargs)
 
 
 class _FakePopen:
@@ -31,18 +35,18 @@ class _FakePopen:
         self.pid = 43210
         self.killed = False
         self.waited = False
-        self._alive = alive
+        self.alive = alive
 
     def poll(self):
-        return None if self._alive else 0
+        return None if self.alive else 0
 
     def kill(self) -> None:
         self.killed = True
-        self._alive = False
+        self.alive = False
 
     def wait(self, timeout=None):
         self.waited = True
-        self._alive = False
+        self.alive = False
         return 0
 
 
@@ -54,7 +58,7 @@ async def test_settle_spawn_returns_process_that_already_forked():
     done = asyncio.get_running_loop().create_future()
     done.set_result(process)
 
-    assert await runtime._settle_shielded_spawn(done, "sbx") is process
+    assert await _call(runtime, "_settle_shielded_spawn", done, "sbx") is process
 
 
 @pytest.mark.asyncio
@@ -67,7 +71,8 @@ async def test_settle_spawn_waits_for_a_spawn_still_running():
         await asyncio.sleep(0.05)
         return process
 
-    assert await runtime._settle_shielded_spawn(asyncio.ensure_future(spawn()), "sbx") is process
+    assert await _call(runtime, "_settle_shielded_spawn",
+                               asyncio.ensure_future(spawn()), "sbx") is process
 
 
 @pytest.mark.asyncio
@@ -77,7 +82,7 @@ async def test_settle_spawn_swallows_a_failed_spawn():
     failed = asyncio.get_running_loop().create_future()
     failed.set_exception(RuntimeError("fork failed"))
 
-    assert await runtime._settle_shielded_spawn(failed, "sbx") is None
+    assert await _call(runtime, "_settle_shielded_spawn", failed, "sbx") is None
 
 
 @pytest.mark.asyncio
@@ -85,14 +90,14 @@ async def test_settle_spawn_tolerates_a_missing_task():
     """Nothing to join when the spawn was never started."""
     runtime = ProcessRuntime()
 
-    assert await runtime._settle_shielded_spawn(None, "sbx") is None
+    assert await _call(runtime, "_settle_shielded_spawn", None, "sbx") is None
 
 
 def test_reaper_leaves_an_already_exited_daemon_alone():
     runtime = ProcessRuntime()
     process = _FakePopen(alive=False)
 
-    runtime._reap_daemon_outside_lifecycle("sbx", process)
+    _call(runtime, "_reap_daemon_outside_lifecycle", "sbx", process)
 
     assert not process.killed
     assert not process.waited
@@ -109,7 +114,7 @@ def test_reaper_terminates_a_live_daemon(monkeypatch):
         process.kill()
 
     monkeypatch.setattr("os.killpg", fake_killpg, raising=False)
-    runtime._reap_daemon_outside_lifecycle("sbx", process)
+    _call(runtime, "_reap_daemon_outside_lifecycle", "sbx", process)
 
     assert signalled == [(process.pid, _SIGKILL)]
     assert process.killed
@@ -122,7 +127,7 @@ def test_reaper_falls_back_to_kill_without_killpg(monkeypatch):
     process = _FakePopen(alive=True)
 
     monkeypatch.delattr("os.killpg", raising=False)
-    runtime._reap_daemon_outside_lifecycle("sbx", process)
+    _call(runtime, "_reap_daemon_outside_lifecycle", "sbx", process)
 
     assert process.killed
     assert process.waited

@@ -3016,7 +3016,7 @@ class ProcessRuntime(RuntimeAdapter):
                 sandbox_id,
             )
             return None
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.error(
                 "Sandbox %s: spawn did not finish within %.1fs after cancellation; "
                 "its child, if any, cannot be tracked",
@@ -3024,7 +3024,7 @@ class ProcessRuntime(RuntimeAdapter):
                 SPAWN_JOIN_TIMEOUT_SECONDS,
             )
             return None
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - any spawn failure ends the cleanup
             logger.warning(
                 "Sandbox %s: spawn failed after the caller was cancelled: %s",
                 sandbox_id,
