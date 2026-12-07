@@ -5,7 +5,7 @@
 import asyncio
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -43,7 +43,8 @@ def test_seccomp_setup_failure_closes_listener_cleans_state_and_never_spawns(tmp
     monkeypatch.setattr(runtime, '_open_seccomp_fd_from_bytes', Mock(side_effect=OSError('seccomp unavailable')))
     spawn = Mock(side_effect=AssertionError('must not spawn an unfiltered daemon'))
     monkeypatch.setattr(runtime, '_build_sandbox_bwrap_args', spawn)
-    cleanup = Mock()
+    # ``create`` awaits this teardown now that it runs off the event loop.
+    cleanup = AsyncMock()
     monkeypatch.setattr(runtime, '_cleanup_sandbox_artifacts', cleanup)
     with pytest.raises(RuntimeError, match='seccomp'):
         asyncio.run(runtime.create('sandbox', tmp_path / 'policy.yaml'))

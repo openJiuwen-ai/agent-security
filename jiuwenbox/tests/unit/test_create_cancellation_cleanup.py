@@ -146,23 +146,32 @@ async def test_reaper_falls_back_to_kill_without_killpg(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_reaper_waits_off_the_event_loop():
+async def test_reaper_waits_off_the_event_loop(monkeypatch):
     """Reaping a dying daemon must not stall every other sandbox in the process.
 
     ``create`` reaches the reaper only while unwinding a cancellation, so a
     synchronous join here freezes the loop for as long as the daemon takes to
     die. Prove it by joining a ``wait`` that blocks for 300ms and checking that
-    a concurrently scheduled tick ran first.
+    a concurrently scheduled ticker kept running, and that the blocking wait
+    happened on a worker thread rather than on the loop thread.
     """
     runtime = ProcessRuntime()
     ticks = []
 
     class _SlowExitPopen(_FakePopen):
+        def __init__(self, alive: bool = True) -> None:
+            super().__init__(alive)
+            self.wait_thread: threading.Thread | None = None
+
         def wait(self, timeout=None):
+            self.wait_thread = threading.current_thread()
             time.sleep(0.3)
             return super().wait(timeout)
 
     process = _SlowExitPopen(alive=True)
+    # The pid is fake, so the real ``killpg`` would raise ``ProcessLookupError``
+    # and skip the wait this test is about.
+    monkeypatch.setattr("os.killpg", lambda pid, sig: None, raising=False)
 
     async def ticker():
         for _ in range(10):
@@ -170,13 +179,17 @@ async def test_reaper_waits_off_the_event_loop():
             ticks.append(time.monotonic())
 
     ticker_task = asyncio.ensure_future(ticker())
-    await _call(runtime, "_reap_daemon_outside_lifecycle", "sbx", process)
-    ticker_task.cancel()
+    try:
+        await _call(runtime, "_reap_daemon_outside_lifecycle", "sbx", process)
+    finally:
+        ticker_task.cancel()
 
     assert process.waited
-    assert ticks, "the event loop was blocked for the whole reap"
-    # The worker thread, not the loop thread, does the blocking wait.
-    assert threading.current_thread() is threading.main_thread()
+    # A 300ms blocking wait leaves room for ~30 ticks; requiring a handful
+    # tolerates a loaded CI box while still catching a synchronous join.
+    assert len(ticks) >= 5, f"the event loop was blocked for the whole reap: {len(ticks)} ticks"
+    assert process.wait_thread is not None
+    assert process.wait_thread is not threading.main_thread()
 
 
 @pytest.mark.asyncio
