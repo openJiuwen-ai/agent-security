@@ -42,6 +42,7 @@ class _FakePopen:
 
     def __init__(self, alive: bool = True) -> None:
         self.pid = 43210
+        self.returncode = 0
         self.killed = False
         self.waited = False
         self.alive = alive
