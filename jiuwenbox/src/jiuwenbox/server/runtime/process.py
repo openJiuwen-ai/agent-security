@@ -3117,6 +3117,12 @@ class ProcessRuntime(RuntimeAdapter):
         killing a daemon and deleting its netns is not something to leave half
         done -- but the join is bounded, because an abandoned worker would be
         rejoined by ``atexit``.
+
+        Because this swallows both exceptions and cancellations, it is only
+        correct for teardown, where the error that matters is the one already
+        being unwound. It must not be used to run a check whose failure or
+        cancellation has to reach the caller -- ``_verify_daemon_alive`` is the
+        case in point and uses ``asyncio.to_thread`` directly.
         """
         try:
             await asyncio.wait_for(
@@ -3231,12 +3237,34 @@ class ProcessRuntime(RuntimeAdapter):
         netns_name: str | None,
         startup_log_file: Any | None = None,
     ) -> None:
-        await self._offload_cleanup(
-            lambda: self._verify_daemon_alive_sync(
-                sandbox_id, proc, netns_name, startup_log_file,
-            ),
+        """Report a daemon that died during startup, off the event loop.
+
+        This deliberately does *not* go through ``_offload_cleanup``: that
+        helper swallows both exceptions and cancellations because its other
+        callers are teardown paths that must not mask the error being unwound.
+        This call is not a teardown -- ``_verify_daemon_alive_sync`` raises
+        ``SandboxCreateError`` carrying the daemon's captured stdout/stderr, and
+        that has to abort ``create`` immediately. Swallowing it made
+        ``_wait_daemon_ready`` poll a corpse until ``DAEMON_READY_TIMEOUT`` and
+        report a bare "did not become ready in time", losing the 126/landlock
+        diagnostic and re-running the artifact teardown on every 2ms tick. The
+        same swallowing turned a cancellation arriving here into a warning,
+        after which the loop kept running and could hand back a sandbox for a
+        request that had already been abandoned.
+
+        The common case -- the daemon is alive -- stays on the loop: ``poll``
+        is a non-blocking ``waitpid`` and this runs every
+        ``DAEMON_READY_POLL_SECONDS``. Only the terminal path, which shells out
+        to ``iptables``/``ip netns``/``rmtree``, is handed to a thread.
+        """
+        if proc.poll() is None:
+            return
+        await asyncio.to_thread(
+            self._verify_daemon_alive_sync,
             sandbox_id,
-            "verify daemon liveness",
+            proc,
+            netns_name,
+            startup_log_file,
         )
 
     def _verify_daemon_alive_sync(

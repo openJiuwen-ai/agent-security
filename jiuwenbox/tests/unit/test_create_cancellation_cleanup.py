@@ -21,6 +21,7 @@ import time
 
 import pytest
 
+from jiuwenbox.server.runtime import errors as runtime_errors
 from jiuwenbox.server.runtime.process import ProcessRuntime
 
 _SIGKILL = getattr(signal, "SIGKILL", signal.SIGTERM)
@@ -190,6 +191,49 @@ async def test_reaper_waits_off_the_event_loop(monkeypatch):
     assert len(ticks) >= 5, f"the event loop was blocked for the whole reap: {len(ticks)} ticks"
     assert process.wait_thread is not None
     assert process.wait_thread is not threading.main_thread()
+
+
+@pytest.mark.asyncio
+async def test_verify_daemon_alive_propagates_a_dead_daemon():
+    """A daemon that dies during startup must abort ``create``, not be swallowed.
+
+    Routing this through ``_offload_cleanup`` used to eat the
+    ``SandboxCreateError`` it raises, so ``_wait_daemon_ready`` polled a corpse
+    until ``DAEMON_READY_TIMEOUT`` and reported a bare timeout with the
+    daemon's captured stdout/stderr discarded.
+    """
+    runtime = ProcessRuntime()
+    process = _FakePopen(alive=False)
+
+    with pytest.raises(runtime_errors.SandboxCreateError):
+        await _call(runtime, "_verify_daemon_alive", "sbx", process, None, None)
+
+
+@pytest.mark.asyncio
+async def test_verify_daemon_alive_lets_cancellation_through(monkeypatch):
+    """Cancelling while the readiness poll is verifying must unwind ``create``.
+
+    A swallow here left the poll loop running after the caller had gone away,
+    so a sandbox could be returned for an abandoned request.
+    """
+    runtime = ProcessRuntime()
+    process = _FakePopen(alive=False)
+    entered = threading.Event()
+
+    def slow_verify(*_args, **_kwargs):
+        entered.set()
+        time.sleep(0.2)
+
+    monkeypatch.setattr(runtime, "_verify_daemon_alive_sync", slow_verify)
+
+    task = asyncio.ensure_future(
+        _call(runtime, "_verify_daemon_alive", "sbx", process, None, None)
+    )
+    while not entered.is_set():
+        await asyncio.sleep(0.005)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
 
 
 @pytest.mark.asyncio
