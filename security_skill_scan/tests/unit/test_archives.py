@@ -378,6 +378,23 @@ class TestHostileArchives:
         assert "dist/evil-1.0-py3-none-any.whl!/pkg/real.py" in ctx.chunks
         assert any("directory member" in w for w in ctx.warnings)
 
+    async def test_member_path_conflicting_with_directory_is_skipped(
+        self, tmp_path: Path
+    ):
+        builder = SkillContextBuilder()
+        skill = _make_skill(tmp_path)
+        wheel = skill / "dist" / "evil-1.0-py3-none-any.whl"
+        wheel.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(wheel, "w") as zf:
+            zf.writestr("a.js/x.py", "ok = 1\n")
+            zf.writestr("a.js", "conflict = True\n")
+
+        ctx = await builder.build(skill)
+
+        assert "dist/evil-1.0-py3-none-any.whl!/a.js/x.py" in ctx.chunks
+        assert any("path conflicts" in w for w in ctx.warnings)
+        assert not any("archive_member_read_failed" in w for w in ctx.warnings)
+
     async def test_symlink_member_is_skipped_and_never_created(self, tmp_path: Path):
         builder = SkillContextBuilder()
         skill = _make_skill(tmp_path)

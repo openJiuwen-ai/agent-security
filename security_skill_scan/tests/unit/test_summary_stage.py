@@ -455,6 +455,35 @@ class TestYamlDrivenBuckets:
         assert "tp4=" not in evidence
 
 
+class TestSummaryConfidenceUsesScoredFindings:
+    @staticmethod
+    def test_avg_confidence_and_count_only_include_scored(
+        tmp_path, restore_summary_state
+    ):
+        yaml_path = tmp_path / "summary.yaml"
+        yaml_path.write_text(
+            "severity_weights:\n"
+            "  critical: 1.0\n"
+            "risk_thresholds:\n"
+            "  - [0.0, critical]\n"
+            "buckets:\n"
+            "  validate: [code_validate]\n"
+            "fallback: \"\"\n"
+        )
+        configure_summary(yaml_path)
+        upstream = {
+            "code_validate": [
+                _make_finding(confidence=0.9, verdict="agree"),
+                _make_finding(confidence=0.99, verdict="disagree"),
+                _make_finding(confidence=0.99, severity="none"),
+            ],
+            "unmapped": [_make_finding(confidence=0.99, stage="unmapped")],
+        }
+        finding = SummaryStage().run(_dummy_ctx(), upstream)[0]
+        assert finding.confidence == pytest.approx(0.9)
+        assert "1 counted finding(s)" in (finding.evidence or "")
+
+
 class TestYamlDrivenSeverityWeights:
     """Verify that severity weights are read from the YAML config."""
 

@@ -926,6 +926,8 @@ class TestModuleHelpers:
              "confidence": 0.5, "file_path": "a", "line_number": 1, "message": "m"},
             {"rule_id": "r", "category": "x", "severity": "fatal",
              "confidence": 0.5, "file_path": "a", "line_number": 1, "message": "m"},
+            {"rule_id": "r", "category": "x", "severity": ["high"],
+             "confidence": 0.5, "file_path": "a", "line_number": 1, "message": "m"},
             {"rule_id": "r", "category": "x", "severity": "low",
              "confidence": -0.1, "file_path": "a", "line_number": 1, "message": "m"},
             {"rule_id": "r", "category": "x", "severity": "low",

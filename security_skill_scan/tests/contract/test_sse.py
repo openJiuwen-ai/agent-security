@@ -21,13 +21,17 @@ import contextlib
 import io
 import json
 import zipfile
+from dataclasses import asdict
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport
 from security_skill_scan.api import create_app
+from security_skill_scan.api.sse import audit_stream_generator
+from security_skill_scan.core.types import AuditEvent
 
 _EXAMPLES_DIR = Path(__file__).resolve().parent.parent.parent / "examples"
 _CLEAN_SKILL = _EXAMPLES_DIR / "clean_skill"
@@ -195,6 +199,50 @@ class TestAuditStream:
             )
             for event in events:
                 assert event["scan_id"] == scan_id
+
+    async def test_replayed_past_event_is_dropped_but_live_duplicate_kept(
+        self,
+    ) -> None:
+        event = AuditEvent(
+            timestamp=1.0,
+            event_type="finding_emitted",
+            scan_id="s",
+            skill_dir_hash="h",
+            stage_name="regex",
+            payload={"rule_id": "same"},
+            sequence=0,
+        )
+        same_payload = asdict(event)
+        live_duplicate = {**same_payload, "sequence": 1}
+        queue: asyncio.Queue[dict] = asyncio.Queue()
+        queue.put_nowait(same_payload)
+        queue.put_nowait(live_duplicate)
+
+        class _Request:
+            @staticmethod
+            async def is_disconnected() -> bool:
+                return False
+
+        class _Registry:
+            @staticmethod
+            async def get(_scan_id: str) -> SimpleNamespace:
+                return SimpleNamespace(done=True)
+
+        received = [
+            item
+            async for item in audit_stream_generator(
+                bridge=None,
+                request=_Request(),  # type: ignore[arg-type]
+                past_events=[event],
+                queue=queue,
+                registry=_Registry(),  # type: ignore[arg-type]
+                scan_id="s",
+            )
+        ]
+
+        assert len(received) == 2
+        assert json.loads(received[0]["data"])["sequence"] == 0
+        assert json.loads(received[1]["data"])["sequence"] == 1
 
     async def test_past_events_sent_on_connect(
         self, client: httpx.AsyncClient
