@@ -55,8 +55,12 @@ async def audit_stream_generator(
     # a per-emitter sequence number, so a watermark drops exactly the replays
     # without conflating legitimate duplicates (e.g. two identical findings).
     snapshot_sequence = max(
-        (getattr(event, "sequence", 0) for event in (past_events or [])),
-        default=-1,
+        (
+            getattr(event, "sequence", None)
+            for event in (past_events or [])
+            if isinstance(getattr(event, "sequence", None), int)
+        ),
+        default=None,
     )
 
     try:
@@ -104,7 +108,11 @@ async def audit_stream_generator(
                 break
 
             sequence = payload.get("sequence")
-            if isinstance(sequence, int) and sequence <= snapshot_sequence:
+            if (
+                snapshot_sequence is not None
+                and isinstance(sequence, int)
+                and sequence <= snapshot_sequence
+            ):
                 continue
 
             yield {
