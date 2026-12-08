@@ -2782,6 +2782,8 @@ def _iter_search_files(
             continue
         with iterator:
             for entry in iterator:
+                # Do not follow symlinks: ``list_dir`` and the Windows runner
+                # stop at them too, and following one could leave ``root``.
                 try:
                     info = entry.stat(follow_symlinks=False)
                 except OSError:
