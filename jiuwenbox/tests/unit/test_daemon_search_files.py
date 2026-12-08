@@ -108,6 +108,24 @@ def test_search_result_limit_raises(tmp_path: Path) -> None:
 
 
 @linux_only
+def test_search_request_filters_reject_oversized_input() -> None:
+    """Oversized pattern lists and patterns are rejected with bad_request."""
+    _, _, _, too_many = daemon._search_request_filters(
+        {"path": "/tmp", "patterns": ["x"] * 257}
+    )
+    assert too_many is not None
+
+    _, _, _, too_long = daemon._search_request_filters(
+        {"path": "/tmp", "patterns": ["x" * 4097]}
+    )
+    assert too_long is not None
+
+    _, _, _, excludes = daemon._search_request_filters(
+        {"path": "/tmp", "patterns": ["*"], "exclude_patterns": ["x"] * 257}
+    )
+    assert excludes is not None
+
+
 def test_search_does_not_follow_symlinks(tmp_path: Path) -> None:
     """Symlinked files and directories never enter the result."""
     root = tmp_path / "root"

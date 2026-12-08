@@ -111,6 +111,8 @@ MAX_STDOUT_BYTES = 64 * 1024 * 1024
 MAX_FILE_BYTES = 256 * 1024 * 1024
 MAX_SEARCH_RESULTS = 10_000
 MAX_SEARCH_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_SEARCH_PATTERNS = 256
+MAX_SEARCH_PATTERN_CHARS = 4096
 
 ACCEPT_TIMEOUT_SECONDS = 1.0
 SHUTDOWN_DRAIN_TIMEOUT_SECONDS = 30.0
@@ -2849,9 +2851,9 @@ def _search_request_filters(
     if (
         not isinstance(raw_patterns, list)
         or not raw_patterns
-        or len(raw_patterns) > 256
+        or len(raw_patterns) > MAX_SEARCH_PATTERNS
         or any(not isinstance(item, str) for item in raw_patterns)
-        or any(len(item) > 4096 for item in raw_patterns)
+        or any(len(item) > MAX_SEARCH_PATTERN_CHARS for item in raw_patterns)
     ):
         return (
             path,
@@ -2864,9 +2866,9 @@ def _search_request_filters(
     raw_excludes = header.get("exclude_patterns") or []
     if (
         not isinstance(raw_excludes, list)
-        or len(raw_excludes) > 256
+        or len(raw_excludes) > MAX_SEARCH_PATTERNS
         or any(not isinstance(item, str) for item in raw_excludes)
-        or any(len(item) > 4096 for item in raw_excludes)
+        or any(len(item) > MAX_SEARCH_PATTERN_CHARS for item in raw_excludes)
     ):
         return (
             path,
