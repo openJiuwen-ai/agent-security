@@ -157,6 +157,8 @@ def _parse_bucket_value(value: Any) -> tuple[list[str], float | None]:
     Returns:
         ``(stages, cap)`` where ``cap`` is ``None`` for uncapped buckets.
     """
+    if isinstance(value, str):
+        return [value], None
     if isinstance(value, list):
         return [s for s in value if isinstance(s, str)], None
     if isinstance(value, dict):
