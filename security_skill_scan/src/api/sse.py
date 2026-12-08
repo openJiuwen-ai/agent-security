@@ -1,0 +1,131 @@
+"""SSE (Server-Sent Events) handler for real-time audit streaming.
+
+Spec §8.2 — ``GET /scans/{scan_id}/audit/stream`` returns a
+``text/event-stream`` that pushes ``AuditEvent`` instances as they
+are emitted by the scan orchestrator.
+
+The bridge uses ``sse_starlette.EventSourceResponse`` and the
+``SSEBridge`` subscriber from the audit subsystem.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections import Counter
+from dataclasses import asdict
+from typing import TYPE_CHECKING, AsyncGenerator
+
+if TYPE_CHECKING:
+    from starlette.requests import Request
+
+    from security_skill_scan.api.registry import ScanRegistry
+    from security_skill_scan.audit.subscribers import SSEBridge
+    from security_skill_scan.core.types import AuditEvent
+
+
+def _event_key(payload: dict) -> str:
+    """Content key for de-duplicating replayed events.
+
+    Two events are considered the same when their full payloads match —
+    ``event_type:timestamp`` alone can collide (``time.time()`` resolution
+    is not guaranteed to advance between two consecutive emissions) and
+    would silently drop a distinct event.
+    """
+    return json.dumps(payload, sort_keys=True, default=str)
+
+
+async def audit_stream_generator(
+    bridge: SSEBridge | None,
+    request: Request,
+    past_events: list[AuditEvent] | None = None,
+    *,
+    scan_done: bool = False,
+    queue: asyncio.Queue[dict] | None = None,
+    sse_callback: object = None,
+    registry: ScanRegistry | None = None,
+    scan_id: str | None = None,
+) -> AsyncGenerator[dict[str, str], None]:
+    """Yield SSE-formatted audit events, past events first.
+
+    Args:
+        bridge: The ``SSEBridge`` subscriber (``None`` if not available).
+        request: The Starlette ``Request`` (for disconnect detection).
+        past_events: Events emitted before the SSE client connected.
+        scan_done: Whether the scan has already completed.
+        queue: A pre-subscribed queue receiving events from the bridge.
+        sse_callback: The callback registered on the bridge (for cleanup).
+        registry: Scan registry (for polling scan completion).
+        scan_id: Scan ID (for polling the registry).
+
+    Yields:
+        Dicts with ``event`` and ``data`` keys for
+        ``EventSourceResponse``.
+    """
+    # The queue is subscribed *before* the past-events snapshot is taken, so
+    # the queue can replay events that the snapshot already contains.  A
+    # multiset of the snapshot's keys lets us drop exactly those replays
+    # while keeping legitimate duplicates (e.g. two identical findings).
+    sent = Counter(
+        _event_key(asdict(event)) for event in (past_events or [])
+    )
+
+    try:
+        # Send past events
+        if past_events:
+            for event in past_events:
+                if await request.is_disconnected():
+                    return
+                yield {
+                    "event": event.event_type,
+                    "data": json.dumps(asdict(event), default=str),
+                }
+
+        if scan_done or queue is None:
+            return
+
+        # Stream events from the queue, then drain whatever is still queued
+        # once the scan is reported done.
+        drain_remaining = False
+        while True:
+            if drain_remaining:
+                try:
+                    payload = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+            else:
+                try:
+                    payload = await asyncio.wait_for(
+                        queue.get(), timeout=0.5
+                    )
+                except asyncio.TimeoutError:
+                    if await request.is_disconnected():
+                        break
+                    # Check if scan has completed
+                    if registry is not None and scan_id is not None:
+                        entry = await registry.get(scan_id)
+                        if entry is None or entry.done:
+                            # The queue may still hold the final events; keep
+                            # consuming until it is empty instead of dropping
+                            # them (scan_completed would be lost otherwise).
+                            drain_remaining = True
+                    continue
+
+            if await request.is_disconnected():
+                break
+
+            key = _event_key(payload)
+            if sent[key] > 0:
+                sent[key] -= 1
+                continue
+
+            yield {
+                "event": payload.get("event_type", "event"),  # type: ignore[union-attr]
+                "data": json.dumps(payload, default=str),
+            }
+    finally:
+        if sse_callback is not None and bridge is not None:
+            try:
+                bridge.unregister(sse_callback)  # type: ignore[arg-type]
+            except (ValueError, LookupError):
+                pass
