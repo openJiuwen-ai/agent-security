@@ -21,6 +21,7 @@ caller turns into a failed scan.
 
 from __future__ import annotations
 
+import contextlib
 import re
 import stat
 import tempfile
@@ -287,10 +288,8 @@ def _unpack_into(
                 )
                 continue
             except _ZIP_ERRORS as exc:
-                try:
+                with contextlib.suppress(OSError):
                     dest.unlink(missing_ok=True)
-                except OSError:
-                    pass
                 result.hard_failure = "archive_member_read_failed"
                 result.warnings.append(
                     f"{archive_rel}: member {info.filename!r} could not be read "
