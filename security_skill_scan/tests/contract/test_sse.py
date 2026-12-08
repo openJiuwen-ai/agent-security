@@ -228,17 +228,16 @@ class TestAuditStream:
             async def get(_scan_id: str) -> SimpleNamespace:
                 return SimpleNamespace(done=True)
 
-        received = [
-            item
-            async for item in audit_stream_generator(
-                bridge=None,
-                request=_Request(),  # type: ignore[arg-type]
-                past_events=[event],
-                queue=queue,
-                registry=_Registry(),  # type: ignore[arg-type]
-                scan_id="s",
-            )
-        ]
+        received: list[dict] = []
+        async for item in audit_stream_generator(
+            bridge=None,
+            request=_Request(),  # type: ignore[arg-type]
+            past_events=[event],
+            queue=queue,
+            registry=_Registry(),  # type: ignore[arg-type]
+            scan_id="s",
+        ):
+            received.append(item)
 
         assert len(received) == 2
         assert json.loads(received[0]["data"])["sequence"] == 0

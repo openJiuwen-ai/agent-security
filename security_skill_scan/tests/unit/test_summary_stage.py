@@ -349,6 +349,35 @@ class TestYamlDrivenBuckets:
         assert "declared_mismatch" in components
 
     @staticmethod
+    def test_yaml_missing_fallback_resets_to_empty(
+        tmp_path, restore_summary_state
+    ):
+        setattr(smod, "_FALLBACK_BUCKET", "stale")
+        yaml_path = tmp_path / "summary.yaml"
+        yaml_path.write_text(
+            "buckets:\n"
+            "  validate: [code_validate]\n"
+        )
+        configure_summary(yaml_path)
+        assert getattr(smod, "_FALLBACK_BUCKET") == ""
+
+    @staticmethod
+    def test_yaml_scalar_stages_is_treated_as_single_stage(
+        tmp_path, restore_summary_state
+    ):
+        yaml_path = tmp_path / "summary.yaml"
+        yaml_path.write_text(
+            "severity_weights:\n"
+            "  critical: 1.0\n"
+            "buckets:\n"
+            "  validate: code_validate\n"
+        )
+        configure_summary(yaml_path)
+        f = _make_finding(severity="critical", confidence=1.0, stage="code_validate")
+        _, components = _compute_risk_score([f])
+        assert components["validate"] == pytest.approx(1.0)
+
+    @staticmethod
     def test_yaml_add_new_bucket_appears_in_components(
         tmp_path, restore_summary_state
     ):
