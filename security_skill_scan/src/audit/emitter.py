@@ -94,6 +94,7 @@ class AuditEmitter:
     def __init__(self, subscribers: Sequence[AuditSubscriber] | None = None) -> None:
         self._subscribers: list[AuditSubscriber] = list(subscribers) if subscribers else []
         self._history: list[AuditEvent] = []
+        self._sequence = 0
 
     def emit(self, event_type: AuditEventType, *,
              stage: str | None = None,
@@ -117,7 +118,9 @@ class AuditEmitter:
             skill_dir_hash=_current_dir_hash_fallback(),
             stage_name=stage,
             payload=payload,
+            sequence=self._sequence,
         )
+        self._sequence += 1
         self._history.append(event)
 
         for sub in self._subscribers:
