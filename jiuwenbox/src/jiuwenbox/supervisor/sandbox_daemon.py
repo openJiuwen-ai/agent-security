@@ -65,6 +65,7 @@ from __future__ import annotations
 import contextlib
 import datetime
 import errno
+import fnmatch
 import hashlib
 import json
 import logging
@@ -98,6 +99,7 @@ REQUEST_TYPE_WRITE_FILE = "write_file"
 REQUEST_TYPE_READ_FILE = "read_file"
 REQUEST_TYPE_FILE_SNAPSHOT = "file_snapshot"
 REQUEST_TYPE_LIST_DIR = "list_dir"
+REQUEST_TYPE_SEARCH_FILES = "search_files"
 REQUEST_TYPE_EXEC_BACKGROUND = "exec_background"
 REQUEST_TYPE_BG_STATUS = "bg_status"
 REQUEST_TYPE_BG_KILL = "bg_kill"
@@ -107,6 +109,8 @@ MAX_HEADER_BYTES = 1 * 1024 * 1024
 MAX_STDIN_BYTES = 64 * 1024 * 1024
 MAX_STDOUT_BYTES = 64 * 1024 * 1024
 MAX_FILE_BYTES = 256 * 1024 * 1024
+MAX_SEARCH_RESULTS = 10_000
+MAX_SEARCH_RESPONSE_BYTES = 4 * 1024 * 1024
 
 ACCEPT_TIMEOUT_SECONDS = 1.0
 SHUTDOWN_DRAIN_TIMEOUT_SECONDS = 30.0
@@ -2715,6 +2719,234 @@ def _handle_list_dir(conn: socket.socket, header: dict[str, Any]) -> None:
     )
 
 
+class _SearchLimitExceeded(Exception):
+    """Raised when a search would exceed the result count or response size cap."""
+
+
+def _search_path_matches(
+    name: str,
+    relative: str,
+    patterns: list[str],
+    excludes: list[str],
+) -> bool:
+    """Return whether a path matches any pattern and no exclude rule."""
+    names = (name, relative)
+    if not any(
+        fnmatch.fnmatch(candidate, pattern)
+        for pattern in patterns
+        for candidate in names
+    ):
+        return False
+    return not any(
+        fnmatch.fnmatch(candidate, rule)
+        for rule in excludes
+        for candidate in names
+    )
+
+
+def _search_item(
+    entry: os.DirEntry,
+    info: os.stat_result,
+    root: str,
+    relative: str,
+) -> dict[str, Any]:
+    """Build one ``items`` entry for a matched regular file."""
+    return {
+        "name": entry.name,
+        "path": os.path.normpath(os.path.join(root, relative)),
+        "size": info.st_size,
+        "is_directory": False,
+        "modified_time": datetime.datetime.fromtimestamp(
+            info.st_mtime,
+        ).isoformat(),
+        "type": os.path.splitext(entry.name)[1] or None,
+    }
+
+
+def _iter_search_files(
+    root: str,
+    patterns: list[str],
+    excludes: list[str],
+) -> Iterator[tuple[dict[str, Any], int]]:
+    """Yield ``(item, encoded_size)`` for regular files matching the filters."""
+    pending = [root]
+    while pending:
+        current = pending.pop()
+        try:
+            iterator = os.scandir(current)
+        except OSError:
+            if current == root:
+                raise
+            continue
+        with iterator:
+            for entry in iterator:
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat_module.S_ISDIR(info.st_mode):
+                    pending.append(entry.path)
+                    continue
+                if not stat_module.S_ISREG(info.st_mode):
+                    continue
+                relative = os.path.relpath(entry.path, root)
+                if not _search_path_matches(
+                    entry.name, relative, patterns, excludes,
+                ):
+                    continue
+                item = _search_item(entry, info, root, relative)
+                yield item, len(
+                    json.dumps(item, ensure_ascii=False).encode("utf-8"),
+                )
+
+
+def _search_files_entries(
+    root: str,
+    *,
+    patterns: list[str],
+    exclude_patterns: list[str] | None = None,
+    max_results: int = MAX_SEARCH_RESULTS,
+    max_response_bytes: int = MAX_SEARCH_RESPONSE_BYTES,
+) -> list[dict[str, Any]]:
+    """Collect regular files under ``root`` matching any of ``patterns``.
+
+    Matches the base name and the path relative to ``root`` with
+    :func:`fnmatch.fnmatch`, mirroring the in-sandbox helper this replaces.
+    Symlinks are not followed, which keeps the walk consistent with
+    :func:`_list_dir_entries` and the Windows runner.
+    """
+    if not os.path.exists(root):
+        raise FileNotFoundError(root)
+    if not os.path.isdir(root):
+        raise NotADirectoryError(root)
+
+    items: list[dict[str, Any]] = []
+    response_bytes = len(
+        json.dumps({"v": PROTOCOL_VERSION, "ok": True, "items": []}).encode(),
+    )
+    entries = _iter_search_files(root, patterns, exclude_patterns or [])
+    for item, item_size in entries:
+        response_bytes += item_size + (2 if items else 0)
+        if len(items) >= max_results or response_bytes > max_response_bytes:
+            raise _SearchLimitExceeded("File search result limit")
+        items.append(item)
+    items.sort(key=lambda item: item["path"])
+    return items
+
+
+def _search_request_filters(
+    header: dict[str, Any],
+) -> tuple[str, list[str], list[str], str | None]:
+    """Validate a search request and return ``(path, patterns, excludes, error)``."""
+    path = header.get("path")
+    if not isinstance(path, str) or not path:
+        return "", [], [], "search_files request missing 'path'"
+
+    raw_patterns = header.get("patterns")
+    if raw_patterns is None:
+        pattern = header.get("pattern")
+        raw_patterns = [pattern] if isinstance(pattern, str) else None
+    if (
+        not isinstance(raw_patterns, list)
+        or not raw_patterns
+        or len(raw_patterns) > 256
+        or any(not isinstance(item, str) for item in raw_patterns)
+        or any(len(item) > 4096 for item in raw_patterns)
+    ):
+        return (
+            path,
+            [],
+            [],
+            "patterns must be a non-empty list of at most 256 "
+            "strings of length <= 4096",
+        )
+
+    raw_excludes = header.get("exclude_patterns") or []
+    if (
+        not isinstance(raw_excludes, list)
+        or len(raw_excludes) > 256
+        or any(not isinstance(item, str) for item in raw_excludes)
+        or any(len(item) > 4096 for item in raw_excludes)
+    ):
+        return (
+            path,
+            [],
+            [],
+            "exclude_patterns must be <= 256 strings of <= 4096",
+        )
+    return path, list(raw_patterns), list(raw_excludes), None
+
+
+def _handle_search_files(conn: socket.socket, header: dict[str, Any]) -> None:
+    """Search a directory tree from the daemon process."""
+    path, patterns, excludes, request_error = _search_request_filters(header)
+    if request_error is not None:
+        _send_response(
+            conn,
+            {
+                "v": PROTOCOL_VERSION,
+                "ok": False,
+                "error": "bad_request",
+                "stderr": request_error,
+            },
+        )
+        return
+
+    try:
+        items = _search_files_entries(
+            path,
+            patterns=patterns,
+            exclude_patterns=excludes,
+        )
+    except _SearchLimitExceeded as exc:
+        _send_response(
+            conn,
+            {
+                "v": PROTOCOL_VERSION,
+                "ok": False,
+                "error": "limit_exceeded",
+                "detail": str(exc),
+            },
+        )
+        return
+    except FileNotFoundError:
+        _send_response(
+            conn,
+            {
+                "v": PROTOCOL_VERSION,
+                "ok": False,
+                "error": "not_found",
+                "errno": errno.ENOENT,
+                "stderr": f"path {path!r} does not exist",
+            },
+        )
+        return
+    except NotADirectoryError:
+        _send_response(
+            conn,
+            {
+                "v": PROTOCOL_VERSION,
+                "ok": False,
+                "error": "not_a_directory",
+                "errno": errno.ENOTDIR,
+                "stderr": f"path {path!r} is not a directory",
+            },
+        )
+        return
+    except OSError as exc:
+        _send_response(conn, _os_error_response(exc, "search_failed"))
+        return
+
+    _send_response(
+        conn,
+        {
+            "v": PROTOCOL_VERSION,
+            "ok": True,
+            "items": items,
+        },
+    )
+
+
 @dataclass
 class _BgJob:
     job_id: str
@@ -3077,6 +3309,8 @@ def _handle_connection(conn: socket.socket, state: DaemonState) -> None:
             _handle_read_file(conn, header)
         elif request_type == REQUEST_TYPE_LIST_DIR:
             _handle_list_dir(conn, header)
+        elif request_type == REQUEST_TYPE_SEARCH_FILES:
+            _handle_search_files(conn, header)
         elif request_type == REQUEST_TYPE_FILE_SNAPSHOT:
             _handle_file_snapshot(conn, header)
         elif request_type == REQUEST_TYPE_EXEC_BACKGROUND:

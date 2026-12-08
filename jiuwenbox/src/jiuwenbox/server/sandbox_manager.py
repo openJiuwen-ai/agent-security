@@ -111,6 +111,7 @@ from jiuwenbox.server.workspace import JIUWENBOX_HOME
 from jiuwenbox.supervisor.win_acl_ownership import WindowsAclCleanupError, WindowsAclOwnershipConflict
 from jiuwenbox.server.policy_update_store import PolicyUpdateStore
 from jiuwenbox.server.runtime.errors import (
+    LimitExceededError,
     SandboxConflictError,
     SandboxCreateError,
     SandboxNotFoundError,
@@ -1926,9 +1927,17 @@ class SandboxManager:
         )
         if result.ok:
             return list(result.items or [])
-        if result.error != "unsupported":
-            if result.error == "not_found":
-                raise FileNotFoundError(sandbox_path)
+        if result.error == "limit_exceeded":
+            raise LimitExceededError(
+                result.detail or "File search result limit"
+            )
+        if result.error == "not_found":
+            raise FileNotFoundError(sandbox_path)
+        if result.error not in (
+            "unsupported",
+            "daemon_unavailable",
+            "transport_failure",
+        ):
             raise SandboxStateError(
                 f"Failed to search files in '{sandbox_path}': "
                 f"{result.detail or result.error}"

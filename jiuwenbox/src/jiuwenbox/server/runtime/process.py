@@ -66,6 +66,7 @@ from jiuwenbox.supervisor.daemon_ipc import (
     LISTENER_FD_ENV,
     MAX_FILE_BYTES,
     MAX_HEADER_BYTES,
+    MAX_SEARCH_RESPONSE_BYTES,
     REQUEST_TYPE_BG_KILL,
     REQUEST_TYPE_BG_STATUS,
     REQUEST_TYPE_EXEC,
@@ -73,6 +74,7 @@ from jiuwenbox.supervisor.daemon_ipc import (
     REQUEST_TYPE_LIST_DIR,
     REQUEST_TYPE_FILE_SNAPSHOT,
     REQUEST_TYPE_READ_FILE,
+    REQUEST_TYPE_SEARCH_FILES,
     REQUEST_TYPE_SHUTDOWN,
     REQUEST_TYPE_WRITE_FILE,
     SANDBOX_CONTROL_SOCKET_NAME,
@@ -453,6 +455,16 @@ class _DaemonListDirCall:
     max_depth: int | None
     include_files: bool
     include_dirs: bool
+
+
+@dataclasses.dataclass(frozen=True)
+class _DaemonSearchFilesCall:
+    """Inputs to one IPC ``search_files`` request (see ``_DaemonExecCall``)."""
+
+    socket_path: Path
+    sandbox_path: str
+    patterns: list[str]
+    exclude_patterns: list[str] | None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3759,6 +3771,34 @@ class ProcessRuntime(RuntimeAdapter):
             except OSError:
                 pass
 
+    def _search_files_via_daemon_blocking(
+        self, call: _DaemonSearchFilesCall,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "path": call.sandbox_path,
+            "patterns": list(call.patterns),
+            "exclude_patterns": list(call.exclude_patterns or []),
+        }
+        header_blob = encode_request(
+            request_type=REQUEST_TYPE_SEARCH_FILES,
+            payload=payload,
+        )
+        sock = self._connect_daemon_socket(call.socket_path)
+        try:
+            sock.settimeout(DAEMON_FILE_OP_TIMEOUT_SECONDS)
+            self._send_request_blob(sock, header_blob, None)
+            try:
+                sock.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            blob = recv_frame(sock, MAX_SEARCH_RESPONSE_BYTES)
+            return json.loads(blob.decode("utf-8"))
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
     @staticmethod
     def _file_op_result_from_response(response: dict[str, Any]) -> RuntimeFileOpResult:
         if response.get("ok"):
@@ -3769,6 +3809,34 @@ class ProcessRuntime(RuntimeAdapter):
             errno=int(response["errno"]) if isinstance(response.get("errno"), int) else None,
             detail=str(response.get("stderr") or response.get("detail") or ""),
         )
+
+    def _search_files_result_from_response(
+        self,
+        response: dict[str, Any],
+    ) -> RuntimeFileOpResult:
+        """Map one ``search_files`` daemon response to a file-op result."""
+        if response.get("ok"):
+            items = response.get("items")
+            if not isinstance(items, list):
+                items = []
+            return RuntimeFileOpResult(ok=True, items=items)
+
+        error = str(response.get("error") or "io_error")
+        if error in ("unknown_request_type", "unsupported"):
+            # Older daemons predate this request type. Signal "unsupported" so
+            # the manager keeps using the in-sandbox exec fallback.
+            return RuntimeFileOpResult(
+                ok=False,
+                error="unsupported",
+                detail="daemon does not implement search_files",
+            )
+        if error == "limit_exceeded":
+            return RuntimeFileOpResult(
+                ok=False,
+                error="limit_exceeded",
+                detail=str(response.get("detail") or "File search result limit"),
+            )
+        return self._file_op_result_from_response(response)
 
     async def write_file(
         self,
@@ -3957,6 +4025,48 @@ class ProcessRuntime(RuntimeAdapter):
                 items = []
             return RuntimeFileOpResult(ok=True, items=items)
         return self._file_op_result_from_response(response)
+
+    async def search_files(
+        self,
+        sandbox_id: str,
+        sandbox_path: str,
+        patterns: list[str],
+        exclude_patterns: list[str] | None = None,
+    ) -> RuntimeFileOpResult:
+        """Search files in a sandbox over the daemon IPC fast path."""
+        socket_path = self._control_socket_host_path(sandbox_id)
+        if socket_path is None or not self._daemon_ipc_available(sandbox_id):
+            return self._file_op_unavailable(sandbox_id)
+
+        loop = asyncio.get_running_loop()
+        try:
+            response = await loop.run_in_executor(
+                None,
+                self._search_files_via_daemon_blocking,
+                _DaemonSearchFilesCall(
+                    socket_path=socket_path,
+                    sandbox_path=sandbox_path,
+                    patterns=list(patterns),
+                    exclude_patterns=exclude_patterns,
+                ),
+            )
+        except (ConnectionError, ValueError, TimeoutError) as exc:
+            # ``ValueError`` already covers ``json.JSONDecodeError`` (G.ERR.09).
+            # A slow directory walk is not evidence that the daemon died, so
+            # timeouts must not demote the IPC channel.
+            return self._file_op_transport_failure(
+                sandbox_id,
+                exc,
+                fatal=not isinstance(exc, TimeoutError),
+            )
+        except OSError as exc:
+            if exc.errno in FATAL_DAEMON_ERRNOS:
+                return self._file_op_transport_failure(sandbox_id, exc)
+            if exc.errno in RECOVERABLE_DAEMON_ERRNOS:
+                return self._file_op_transport_failure(sandbox_id, exc, fatal=False)
+            raise
+
+        return self._search_files_result_from_response(response)
 
     async def _send_daemon_shutdown(self, sandbox_id: str) -> None:
         """Politely ask the daemon to drain and exit before sending SIGTERM."""
