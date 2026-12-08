@@ -83,6 +83,7 @@ def _result(
     stage_backends: dict[str, str] | None = None,
     audit_log: list[AuditEvent] | None = None,
     target_kind: str = "skill",
+    status: str = "completed",
 ) -> ScanResult:
     return ScanResult(
         skill_dir=skill_dir,
@@ -95,6 +96,7 @@ def _result(
         flow_used=flow_used,
         stage_backends=stage_backends if stage_backends is not None else {},
         target_kind=target_kind,
+        status=status,
     )
 
 
@@ -402,6 +404,12 @@ class TestExitCode:
         # Fail-on LOW: anything at-or-above low (i.e. low/medium/high/critical) fails.
         for sev in ("low", "medium", "high", "critical"):
             assert _exit_code(_result(overall_risk_level=sev), "low") == 1
+
+    @staticmethod
+    @pytest.mark.parametrize("fail_on", [None, "critical", "high", "low"])
+    def test_failed_scan_is_exit_two(fail_on: str | None):
+        result = _result(status="failed")
+        assert _exit_code(result, fail_on) == 2
 
 
 # ─── _to_jsonable ──────────────────────────────────────────────────────

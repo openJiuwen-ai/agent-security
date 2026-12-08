@@ -898,13 +898,13 @@ class TestIntegration:
 
     @staticmethod
     def test_loader_rejects_invalid_yaml(tmp_path: Path):
-        """Invalid YAML raises a parsing error."""
+        """Invalid YAML is wrapped as a flow validation error."""
         bad_path = tmp_path / "bad.yaml"
         bad_path.write_text("{{invalid_yaml: [}")
         registry = make_registry()
         default_path = write_default_yaml(tmp_path)
         loader = FlowLoader(default_path, registry)
-        with pytest.raises(yaml.YAMLError):
+        with pytest.raises(FlowValidationError, match="Malformed flow file"):
             getattr(loader, "_load_yaml")(bad_path)
 
     @staticmethod
