@@ -23,6 +23,7 @@ from security_skill_scan.readers._ast_extract import (
     _filter_ast_by_range,
 )
 from security_skill_scan.readers._chunking import _add_chunks_for_file
+from security_skill_scan.readers._compress import serialize_code
 from security_skill_scan.readers._extensions import (
     CODE_EXTENSIONS,
     DEFAULT_CODE_CAP_LINES,
@@ -608,6 +609,12 @@ class TestChunkingWithSerialize:
         _add_chunks_for_file(f, tmp_path, chunks, cap_lines=200, is_code=False)
         assert len(chunks) > 1
         assert all(c.line_map == {} for c in chunks)
+
+    @staticmethod
+    def test_inline_block_comment_keeps_token_separator():
+        result = serialize_code("const value = foo/* gap */bar;\n", ".js")
+
+        assert "foo bar" in result.compressed_text
 
     @staticmethod
     def test_small_python_keeps_inline_comment(tmp_path):

@@ -886,6 +886,10 @@ class TestSizeLimit:
         )
         assert size == expected
 
+    @staticmethod
+    def test_compute_input_size_includes_fixed_template_overhead() -> None:
+        assert _compute_input_size([], None, "", fixed=15_040) >= 15_040
+
 
 # ─── Prompt content ─────────────────────────────────────────────────────────
 

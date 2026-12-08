@@ -17,7 +17,7 @@ from security_skill_scan.api import routes, uploads
 from security_skill_scan.api.app import _ttl_sweeper, create_app
 from security_skill_scan.api.registry import ScanEntry, ScanRegistry
 from security_skill_scan.core.context import SkillContextBuilder
-from security_skill_scan.core.types import ScanResult
+from security_skill_scan.core.types import AuditEvent, ScanResult
 
 
 def _result(_scan_id: str = "") -> ScanResult:
@@ -295,6 +295,39 @@ class TestThreadStepCancellation:
             await asyncio.sleep(0.02)
         assert not work_dir.exists()
 
+    async def test_cancelled_thread_step_defers_on_cancel_callback(
+        self, tmp_path: Path
+    ) -> None:
+        work_dir = tmp_path / "work"
+        work_dir.mkdir()
+        cleanup_state = [False]
+        release = threading.Event()
+        releases: list[bool] = []
+
+        def worker() -> None:
+            release.wait(5)
+
+        task = asyncio.ensure_future(
+            getattr(routes, "_await_thread_step")(
+                asyncio.to_thread(worker),
+                work_dir,
+                cleanup_state,
+                on_cancel=lambda: releases.append(True),
+            )
+        )
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert releases == []
+        release.set()
+        for _ in range(200):
+            if releases:
+                break
+            await asyncio.sleep(0.02)
+        assert releases == [True]
+
 
 class TestUploadBudgets:
     @staticmethod
@@ -389,6 +422,58 @@ class TestBackgroundExtraction:
             assert running["status"] == "running"
             gate.set()
             body: dict[str, object] = {}
+            for _ in range(200):
+                body = (await client.get(f"/scans/{scan_id}")).json()
+                if body.get("status") == "completed":
+                    break
+                await asyncio.sleep(0.01)
+            assert body["status"] == "completed"
+
+    async def test_live_audit_redacts_server_paths(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+        observed: list[str] = []
+
+        async def stub_scan(target: str, **kwargs: object) -> ScanResult:
+            observed.append(target)
+            event = AuditEvent(
+                timestamp=time.time(),
+                event_type="scan_started",
+                scan_id="stub",
+                skill_dir_hash="",
+                payload={"skill_dir": target, "nested": [target]},
+            )
+            subscribers = kwargs["subscribers"]
+            for subscriber in subscribers:
+                subscriber.on_event(event)
+            started.set()
+            await release.wait()
+            return _result("stub")
+
+        app = create_app(stage_registry={})
+        app.state.endpoints = {
+            kind: replace(spec, scan=stub_scan)
+            for kind, spec in app.state.endpoints.items()
+        }
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as client:
+            resp = await client.post(
+                "/scans",
+                files={"file": ("skill.zip", _zip_bytes(), "application/zip")},
+            )
+            assert resp.status_code == 202
+            scan_id = resp.json()["scan_id"]
+            await asyncio.wait_for(started.wait(), timeout=5)
+            audit = (await client.get(f"/scans/{scan_id}/audit")).json()
+            rendered = str(audit)
+            assert observed
+            assert observed[0] not in rendered
+            assert "<target_dir>" in rendered
+            release.set()
             for _ in range(200):
                 body = (await client.get(f"/scans/{scan_id}")).json()
                 if body.get("status") == "completed":

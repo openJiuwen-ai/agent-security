@@ -512,7 +512,7 @@ class TestValidateBatchingBranches:
         stage = LLMValidateStage()
         fixed = _fixed_prompt_len(stage)
         all_size = _compute_input_size(findings, skill, "", "")
-        max_chars = max(fixed + len(skill) + 200, all_size // 2)
+        max_chars = fixed + max(len(skill) + 200, all_size // 2)
 
         async def respond(*, system: str, user: str) -> str:
             rule_ids = re.findall(r'"rule_id":\s*"([^"]+)"', user)

@@ -364,6 +364,20 @@ class TestHostileArchives:
         assert _member_keys(ctx, "dist/evil-1.0-py3-none-any.whl") == set()
         assert any("skillscan_win_escape" in w for w in ctx.warnings)
 
+    async def test_directory_member_with_payload_is_reported(self, tmp_path: Path):
+        builder = SkillContextBuilder()
+        skill = _make_skill(tmp_path)
+        wheel = skill / "dist" / "evil-1.0-py3-none-any.whl"
+        wheel.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(wheel, "w") as zf:
+            zf.writestr("pkg/", "hidden payload")
+            zf.writestr("pkg/real.py", "ok = 1\n")
+
+        ctx = await builder.build(skill)
+
+        assert "dist/evil-1.0-py3-none-any.whl!/pkg/real.py" in ctx.chunks
+        assert any("directory member" in w for w in ctx.warnings)
+
     async def test_symlink_member_is_skipped_and_never_created(self, tmp_path: Path):
         builder = SkillContextBuilder()
         skill = _make_skill(tmp_path)
