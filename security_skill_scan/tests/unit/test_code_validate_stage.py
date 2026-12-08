@@ -446,6 +446,7 @@ class TestSourceRangeHelpers:
         ctx = _build_ctx(chunks={"evil.py": [chunk]})
         # A single compressed chunk is also cached in raw_files; that cache
         # contains compressed text, so it must not bypass line_map.
+
         def get_raw(rel: str) -> str:
             if rel == "evil.py":
                 return "compressed one\ncompressed two\n"
