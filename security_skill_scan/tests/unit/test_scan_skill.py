@@ -22,6 +22,7 @@ import yaml
 
 from security_skill_scan import scan_skill
 from security_skill_scan.audit import SyncCallback
+from security_skill_scan.core.errors import FlowValidationError
 from security_skill_scan.stages.summary_stage import configure_summary
 
 
@@ -177,6 +178,17 @@ class TestUserFlow:
     """An explicit user flow is honoured and reported."""
 
     @pytest.mark.asyncio
+    async def test_invalid_user_flow_yaml_raises_flow_validation_error(
+        self, tmp_path: Path
+    ) -> None:
+        """The public entry point wraps malformed YAML in FlowValidationError."""
+        skill = _make_skill(tmp_path / "skill")
+        bad_flow = tmp_path / "bad_flow.yaml"
+        bad_flow.write_text("{{invalid_yaml: [}")
+
+        with pytest.raises(FlowValidationError, match="Malformed flow file"):
+            await scan_skill(skill, user_flow=bad_flow)
+
     async def test_user_flow_is_reported_in_flow_used(self, tmp_path: Path) -> None:
         skill = _make_skill(tmp_path / "skill")
         user_flow = _write_user_flow(
