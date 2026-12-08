@@ -276,8 +276,21 @@ def _unpack_into(
             declared_total += size
             try:
                 _write_member(zf, info, dest)
+            except (IsADirectoryError, FileExistsError) as exc:
+                # A member path can collide with a directory created by an
+                # earlier member.  That is a member-level conflict, not a
+                # corrupt archive: keep scanning the remaining members.
+                result.warnings.append(
+                    f"{archive_rel}: skipped member {info.filename!r} "
+                    f"(path conflicts with an extracted directory: "
+                    f"{exc.__class__.__name__})"
+                )
+                continue
             except _ZIP_ERRORS as exc:
-                dest.unlink(missing_ok=True)
+                try:
+                    dest.unlink(missing_ok=True)
+                except OSError:
+                    pass
                 result.hard_failure = "archive_member_read_failed"
                 result.warnings.append(
                     f"{archive_rel}: member {info.filename!r} could not be read "
