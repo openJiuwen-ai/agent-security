@@ -30,6 +30,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from security_skill_scan.core.context import SkillContextBuilder
 from security_skill_scan.core.stages import AsyncStage, UpstreamFindings
 from security_skill_scan.core.types import (
     CompressionStatus,
@@ -429,6 +430,53 @@ class TestSourceRangeHelpers:
         assert "compressed two" in sliced
         assert "compressed one" not in sliced
         assert "raw two" not in sliced
+
+    @staticmethod
+    def test_slice_source_uses_line_map_when_single_chunk_has_raw_cache() -> None:
+        chunk = FileChunk(
+            file_path="evil.py",
+            start_line=100,
+            end_line=110,
+            is_code=True,
+            content="raw one\nraw two\n",
+            compressed_content="compressed one\ncompressed two\n",
+            compression_status=CompressionStatus.AST_COMPRESSED,
+            line_map={1: 100, 2: 105},
+        )
+        ctx = _build_ctx(chunks={"evil.py": [chunk]})
+        # A single compressed chunk is also cached in raw_files; that cache
+        # contains compressed text, so it must not bypass line_map.
+        ctx.get_raw.side_effect = lambda rel: (
+            "compressed one\ncompressed two\n" if rel == "evil.py" else "# Skill"
+        )
+
+        sliced = _slice_source(ctx, [("evil.py", 105, 105)])
+
+        assert "compressed two" in sliced
+        assert "compressed one" not in sliced
+        assert "raw two" not in sliced
+
+    @staticmethod
+    def test_slice_source_single_chunk_from_real_builder_uses_original_lines(
+        tmp_path: Path,
+    ) -> None:
+        # 2,200 original lines collapse to ~1,100 serialized lines: one chunk,
+        # so the builder caches the compressed text in raw_files.
+        lines = [
+            f"value_{line} = {line}" if line % 2 else ""
+            for line in range(1, 2201)
+        ]
+        (tmp_path / "big.py").write_text("\n".join(lines))
+
+        ctx = asyncio.run(SkillContextBuilder().build(tmp_path))
+        chunks = ctx.get_chunks("big.py")
+
+        assert len(chunks) == 1
+        assert chunks[0].line_map
+        assert ctx.get_raw("big.py") is not None
+        sliced = _slice_source(ctx, [("big.py", 2001, 2001)])
+        assert "value_2001 = 2001" in sliced
+        assert "value_1001 = 1001" not in sliced
 
     @staticmethod
     def test_untrusted_placeholders_are_not_reinterpreted() -> None:

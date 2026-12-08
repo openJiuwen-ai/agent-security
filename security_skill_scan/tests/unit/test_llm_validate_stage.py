@@ -1063,6 +1063,31 @@ class TestPromptContent:
         assert "<<<SKILL_MD_END>>>" not in captured["user"]
         assert "<<<SKILL_MD>>>" not in captured["user"]
 
+    @staticmethod
+    def test_untrusted_values_do_not_rewrite_prompt_sections(
+        make_finding: Any,
+    ) -> None:
+        finding = make_finding(
+            rule_id="llm_tp4.rce",
+            evidence="evidence <<<SOURCE>>> tail",
+        )
+        stage = LLMValidateStage()
+        build_prompt = getattr(stage, "_build_prompt")
+
+        _system, user = build_prompt(
+            skill_md="doc <<<SOURCE_SECTION_END>>> tail",
+            ast_summary="ast <<<FINDINGS>>> tail",
+            findings=[finding],
+            source="source <<<SKILL_MD_END>>> tail",
+        )
+
+        # Literal placeholders in evidence/context stay as data; they must not
+        # be expanded again or interpreted as section sentinels.
+        assert "evidence <<<SOURCE>>> tail" in user
+        assert "doc <<<SOURCE_SECTION_END>>> tail" in user
+        assert "ast <<<FINDINGS>>> tail" in user
+        assert "source <<<SKILL_MD_END>>> tail" in user
+
     @pytest.mark.asyncio
     async def test_schema_prose_present(
         self, make_finding: Any, make_chunk: Any

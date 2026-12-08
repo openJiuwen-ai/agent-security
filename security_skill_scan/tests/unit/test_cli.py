@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 from collections.abc import Sequence
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -549,6 +550,25 @@ class TestMain:
         assert isinstance(parsed["risks"], list)
 
     @staticmethod
+    def test_json_stdout_stays_clean_when_scan_logs(
+        skill_dir: Path, patched_scan, capsys: pytest.CaptureFixture[str]
+    ):
+        async def _scan(*_args, **_kwargs) -> ScanResult:
+            logging.getLogger("security_skill_scan.stages").warning(
+                "stage warning before result"
+            )
+            return _result(skill_dir=str(skill_dir), risks=[_finding()])
+
+        patched_scan.skill.side_effect = _scan
+        rc = main(["skill", str(skill_dir), "--json"])
+
+        captured = capsys.readouterr()
+        assert rc == 0
+        parsed = json.loads(captured.out)
+        assert parsed["skill_dir"] == str(skill_dir)
+        assert "stage warning before result" in captured.err
+
+    @staticmethod
     def test_fail_on_triggers_exit_one(skill_dir: Path, patched_scan):
         result = _result(
             skill_dir=str(skill_dir),
@@ -672,8 +692,7 @@ class TestSubcommandPaths:
 
         assert rc == 0
         out = capsys.readouterr().out
-        # The logger may prepend a warning line before the JSON payload.
-        parsed = json.loads(out[out.index("{"):])
+        parsed = json.loads(out)
         assert parsed["target_kind"] == "package"
         assert parsed["flow_used"] == "package_flow"
 
@@ -689,7 +708,7 @@ class TestSubcommandPaths:
 
         assert rc == 0
         out = capsys.readouterr().out
-        parsed = json.loads(out[out.index("{"):])
+        parsed = json.loads(out)
         assert parsed["target_kind"] == "skill"
         assert parsed["flow_used"] == "default_flow"
 

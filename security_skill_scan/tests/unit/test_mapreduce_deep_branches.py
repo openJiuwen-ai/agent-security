@@ -255,11 +255,13 @@ class TestValidatePromptAndBatchBranches:
 
         full = _source_slices(ctx, [finding], window=12)
         half = _source_slices(ctx, [finding], window=6)
-        full_size = _compute_input_size([finding], None, "", full)
-        half_size = _compute_input_size([finding], None, "", half)
+        stage = LLMValidateStage()
+        system, template = getattr(cast(Any, stage), "_split_template")()
+        fixed = len(system) + len(template)
+        full_size = _compute_input_size([finding], None, "", full, fixed=fixed)
+        half_size = _compute_input_size([finding], None, "", half, fixed=fixed)
         assert full_size > half_size
 
-        stage = LLMValidateStage()
         llm = _llm(json.dumps([_validate_entry("llm_tp4.rce")]))
         result = await getattr(cast(Any, stage), "_scan_batch")(
             [finding],
