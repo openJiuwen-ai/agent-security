@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections import Counter
 from dataclasses import asdict
 from typing import TYPE_CHECKING, AsyncGenerator
 
@@ -22,17 +21,6 @@ if TYPE_CHECKING:
     from security_skill_scan.api.registry import ScanRegistry
     from security_skill_scan.audit.subscribers import SSEBridge
     from security_skill_scan.core.types import AuditEvent
-
-
-def _event_key(payload: dict) -> str:
-    """Content key for de-duplicating replayed events.
-
-    Two events are considered the same when their full payloads match —
-    ``event_type:timestamp`` alone can collide (``time.time()`` resolution
-    is not guaranteed to advance between two consecutive emissions) and
-    would silently drop a distinct event.
-    """
-    return json.dumps(payload, sort_keys=True, default=str)
 
 
 async def audit_stream_generator(
@@ -63,11 +51,12 @@ async def audit_stream_generator(
         ``EventSourceResponse``.
     """
     # The queue is subscribed *before* the past-events snapshot is taken, so
-    # the queue can replay events that the snapshot already contains.  A
-    # multiset of the snapshot's keys lets us drop exactly those replays
-    # while keeping legitimate duplicates (e.g. two identical findings).
-    sent = Counter(
-        _event_key(asdict(event)) for event in (past_events or [])
+    # it can replay events that the snapshot already contains.  Events carry
+    # a per-emitter sequence number, so a watermark drops exactly the replays
+    # without conflating legitimate duplicates (e.g. two identical findings).
+    snapshot_sequence = max(
+        (getattr(event, "sequence", 0) for event in (past_events or [])),
+        default=-1,
     )
 
     try:
@@ -114,9 +103,8 @@ async def audit_stream_generator(
             if await request.is_disconnected():
                 break
 
-            key = _event_key(payload)
-            if sent[key] > 0:
-                sent[key] -= 1
+            sequence = payload.get("sequence")
+            if isinstance(sequence, int) and sequence <= snapshot_sequence:
                 continue
 
             yield {
