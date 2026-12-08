@@ -437,6 +437,9 @@ class AuditEvent:
     payload: dict = field(default_factory=dict)
     """Additional event-specific data."""
 
+    sequence: int = 0
+    """Monotonic per-emitter sequence number, used to de-duplicate SSE replays."""
+
 
 @dataclass
 class ScanResult:
