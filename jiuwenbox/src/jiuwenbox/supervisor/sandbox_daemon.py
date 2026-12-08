@@ -2836,6 +2836,20 @@ def _search_files_entries(
     return items
 
 
+def _valid_search_filters(value: object, *, allow_empty: bool) -> bool:
+    """Return whether ``value`` is a valid bounded list of glob strings."""
+    if not isinstance(value, list):
+        return False
+    if not value and not allow_empty:
+        return False
+    if len(value) > MAX_SEARCH_PATTERNS:
+        return False
+    return all(
+        isinstance(item, str) and len(item) <= MAX_SEARCH_PATTERN_CHARS
+        for item in value
+    )
+
+
 def _search_request_filters(
     header: dict[str, Any],
 ) -> tuple[str, list[str], list[str], str | None]:
@@ -2848,13 +2862,7 @@ def _search_request_filters(
     if raw_patterns is None:
         pattern = header.get("pattern")
         raw_patterns = [pattern] if isinstance(pattern, str) else None
-    if (
-        not isinstance(raw_patterns, list)
-        or not raw_patterns
-        or len(raw_patterns) > MAX_SEARCH_PATTERNS
-        or any(not isinstance(item, str) for item in raw_patterns)
-        or any(len(item) > MAX_SEARCH_PATTERN_CHARS for item in raw_patterns)
-    ):
+    if not _valid_search_filters(raw_patterns, allow_empty=False):
         return (
             path,
             [],
@@ -2864,12 +2872,7 @@ def _search_request_filters(
         )
 
     raw_excludes = header.get("exclude_patterns") or []
-    if (
-        not isinstance(raw_excludes, list)
-        or len(raw_excludes) > MAX_SEARCH_PATTERNS
-        or any(not isinstance(item, str) for item in raw_excludes)
-        or any(len(item) > MAX_SEARCH_PATTERN_CHARS for item in raw_excludes)
-    ):
+    if not _valid_search_filters(raw_excludes, allow_empty=True):
         return (
             path,
             [],

@@ -145,10 +145,12 @@ def test_search_does_not_follow_symlinks(tmp_path: Path) -> None:
 class _DummyState:
     """Minimal lifecycle hooks used by ``_handle_connection``."""
 
-    def begin_request(self) -> None:
+    @staticmethod
+    def begin_request() -> None:
         """No-op request start hook."""
 
-    def end_request(self) -> None:
+    @staticmethod
+    def end_request() -> None:
         """No-op request end hook."""
 
 
@@ -226,7 +228,8 @@ async def test_manager_maps_limit_exceeded() -> None:
 
         runtime_name = "process"
 
-        async def search_files(self, *_args, **_kwargs) -> RuntimeFileOpResult:
+        @staticmethod
+        async def search_files(*_args, **_kwargs) -> RuntimeFileOpResult:
             """Return a limit_exceeded file-op result."""
             return RuntimeFileOpResult(
                 ok=False, error="limit_exceeded", detail="File search result limit"
