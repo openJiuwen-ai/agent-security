@@ -161,6 +161,10 @@ def _parse_bucket_value(value: Any) -> tuple[list[str], float | None]:
         return [s for s in value if isinstance(s, str)], None
     if isinstance(value, dict):
         stages_raw = value.get("stages", [])
+        if isinstance(stages_raw, str):
+            stages_raw = [stages_raw]
+        if not isinstance(stages_raw, (list, tuple)):
+            stages_raw = []
         stages = [s for s in stages_raw if isinstance(s, str)]
         cap_raw = value.get("cap")
         if cap_raw is None:
@@ -317,10 +321,10 @@ def _parse_severity_weights_section(raw: object) -> dict[str, float]:
 
 
 def _parse_fallback_section(raw: object) -> str:
-    """Parse the ``fallback`` section, falling back to current module value."""
+    """Parse the ``fallback`` section (missing/invalid -> "" = excluded)."""
     if isinstance(raw, str):
         return raw
-    return _FALLBACK_BUCKET
+    return ""
 
 
 def _parse_summary_yaml(
@@ -426,7 +430,8 @@ def configure_summary(config_path: Path | None = None) -> None:
 def _apply_empty() -> None:
     _YAML_CAPS.clear()
     _YAML_SEVERITY_WEIGHTS.clear()
-    global _YAML_RISK_THRESHOLDS  # noqa: PLW0603
+    global _FALLBACK_BUCKET, _YAML_RISK_THRESHOLDS  # noqa: PLW0603
+    _FALLBACK_BUCKET = ""
     _YAML_RISK_THRESHOLDS = None
     _apply_summary_config({}, {}, {}, ())
 
@@ -460,6 +465,22 @@ def _is_counted(f: Finding) -> bool:
     return f.severity != "none"
 
 
+def _scored_findings(
+    findings: list[Finding],
+    config: _ActiveConfig | None = None,
+) -> list[Finding]:
+    """Findings that contribute to the score and the summary confidence."""
+    cfg = config or _legacy_config()
+    scored: list[Finding] = []
+    for f in findings:
+        if not _is_counted(f) or f.verdict == "disagree":
+            continue
+        bucket = cfg.stage_to_bucket.get(f.stage, cfg.fallback)
+        if bucket in cfg.buckets:
+            scored.append(f)
+    return scored
+
+
 def _compute_risk_score(
     findings: list[Finding],
     config: _ActiveConfig | None = None,
@@ -483,16 +504,11 @@ def _compute_risk_score(
     cfg = config or _legacy_config()
     risks_by_bucket: dict[str, list[float]] = {b: [] for b in cfg.buckets}
 
-    for f in findings:
-        if not _is_counted(f):
-            continue
-        if f.verdict == "disagree":
-            continue
+    for f in _scored_findings(findings, cfg):
         weight = cfg.severity_weights.get(f.severity, 0.0)
         risk = f.confidence * weight
         bucket = cfg.stage_to_bucket.get(f.stage, cfg.fallback)
-        if bucket in risks_by_bucket:
-            risks_by_bucket[bucket].append(risk)
+        risks_by_bucket[bucket].append(risk)
 
     components: dict[str, float] = {}
     overall = 0.0
@@ -569,8 +585,9 @@ class SummaryStage:
         cfg = _CONTEXT_CONFIG.get() or _ACTIVE
         risk_score, components = _compute_risk_score(all_findings, cfg)
         severity = _map_severity(risk_score, cfg)
-        avg_confidence = _average_confidence(all_findings)
-        total = sum(1 for f in all_findings if _is_counted(f))
+        scored = _scored_findings(all_findings, cfg)
+        avg_confidence = _average_confidence(scored)
+        total = len(scored)
 
         component_parts = ", ".join(
             f"{name}={value:.3f}" for name, value in sorted(components.items())

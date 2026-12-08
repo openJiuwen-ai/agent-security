@@ -169,7 +169,7 @@ def _validate_entry(  # noqa: PLR0911
         return None, "category missing or empty"
 
     severity = entry.get("severity")
-    if severity not in _SEVERITY_VALUES:
+    if not isinstance(severity, str) or severity not in _SEVERITY_VALUES:
         return None, (
             f"severity {severity!r} not in {sorted(_SEVERITY_VALUES)}"
         )
