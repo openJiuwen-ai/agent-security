@@ -89,8 +89,7 @@ dependencies = [
 
 [package.optional-dependencies]
 http = [
-    { name = "fastapi", version = "0.141.1", source = { registry = "https://repo.huaweicloud.com/repository/pypi/simple" }, marker = "sys_platform != 'win32'" },
-    { name = "fastapi", version = "0.163.1", source = { registry = "https://repo.huaweicloud.com/repository/pypi/simple" }, marker = "sys_platform == 'win32'" },
+    { name = "fastapi" },
     { name = "httpx" },
     { name = "uvicorn", extra = ["standard"] },
 ]
@@ -639,35 +638,8 @@ wheels = [
 
 [[package]]
 name = "fastapi"
-version = "0.141.1"
-source = { registry = "https://repo.huaweicloud.com/repository/pypi/simple" }
-resolution-markers = [
-    "python_full_version >= '3.15' and sys_platform != 'win32'",
-    "python_full_version == '3.14.*' and sys_platform != 'win32'",
-    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'win32'",
-    "python_full_version < '3.12' and sys_platform != 'win32'",
-]
-dependencies = [
-    { name = "annotated-doc" },
-    { name = "pydantic" },
-    { name = "starlette" },
-    { name = "typing-extensions" },
-    { name = "typing-inspection" },
-]
-sdist = { url = "https://repo.huaweicloud.com/repository/pypi/packages/8a/02/91e3416a8fdd715abb903a952a6bec7cdd8d14eed55d415fc8595524c319/fastapi-0.141.1.tar.gz", hash = "sha256:e8822fc40db1e1858054d7a949a888695bc9bdce70139178e33bd2871a453ca1" }
-wheels = [
-    { url = "https://repo.huaweicloud.com/repository/pypi/packages/cb/03/10388a42375ee7e4ac9b94eb2c5c569c8b5795e377e701c9ac3ad63de890/fastapi-0.141.1-py3-none-any.whl", hash = "sha256:bfb91aa2d334c61cb35ba9a116fc123b3d3df31640b801cf57a7a78ec3f603b3" },
-]
-
-[[package]]
-name = "fastapi"
 version = "0.163.1"
 source = { registry = "https://repo.huaweicloud.com/repository/pypi/simple" }
-resolution-markers = [
-    "python_full_version >= '3.15' and sys_platform == 'win32'",
-    "python_full_version == '3.14.*' and sys_platform == 'win32'",
-    "python_full_version < '3.14' and sys_platform == 'win32'",
-]
 dependencies = [
     { name = "annotated-doc" },
     { name = "anyio" },
@@ -850,8 +822,7 @@ name = "jiuwenbox"
 version = "0.1.0"
 source = { editable = "jiuwenbox" }
 dependencies = [
-    { name = "fastapi", version = "0.141.1", source = { registry = "https://repo.huaweicloud.com/repository/pypi/simple" }, marker = "sys_platform != 'win32'" },
-    { name = "fastapi", version = "0.163.1", source = { registry = "https://repo.huaweicloud.com/repository/pypi/simple" }, marker = "sys_platform == 'win32'" },
+    { name = "fastapi" },
     { name = "h11" },
     { name = "httpx" },
     { name = "mcp" },
@@ -948,8 +919,7 @@ version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
     { name = "cryptography" },
-    { name = "fastapi", version = "0.141.1", source = { registry = "https://repo.huaweicloud.com/repository/pypi/simple" }, marker = "sys_platform != 'win32'" },
-    { name = "fastapi", version = "0.163.1", source = { registry = "https://repo.huaweicloud.com/repository/pypi/simple" }, marker = "sys_platform == 'win32'" },
+    { name = "fastapi" },
     { name = "httpx" },
     { name = "mcp" },
     { name = "pydantic" },
@@ -1639,8 +1609,7 @@ name = "security-skill-scan"
 version = "0.1.0"
 source = { editable = "security_skill_scan" }
 dependencies = [
-    { name = "fastapi", version = "0.141.1", source = { registry = "https://repo.huaweicloud.com/repository/pypi/simple" }, marker = "sys_platform != 'win32'" },
-    { name = "fastapi", version = "0.163.1", source = { registry = "https://repo.huaweicloud.com/repository/pypi/simple" }, marker = "sys_platform == 'win32'" },
+    { name = "fastapi" },
     { name = "httpx" },
     { name = "pydantic" },
     { name = "python-multipart" },
