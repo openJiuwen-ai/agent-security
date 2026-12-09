@@ -1,0 +1,8 @@
+include README.md
+include pyproject.toml
+include src/configs/flow/*.yaml
+include src/configs/stages/*.yaml
+include src/configs/summary.yaml
+include src/configs/summary_package.yaml
+include src/configs/llm/*.example.yaml
+recursive-include src/stages/prompts *.txt

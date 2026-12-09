@@ -1,0 +1,2 @@
+src/configs/llm/*.yaml
+!src/configs/llm/*.example.yaml
