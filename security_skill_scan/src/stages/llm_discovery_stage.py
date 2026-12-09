@@ -263,17 +263,23 @@ def _render_chunks_block(chunks: list[FileChunk]) -> str:
     return "\n\n".join(text for _label, text in _render_chunk_parts(chunks))
 
 
+def _render_user_prompt(user_template: str, chunks_block: str) -> str:
+    """Render the user prompt exactly as it will be sent to the model.
+
+    Every ``<<<FILES>>>`` occurrence is replaced.  Counting the template
+    plus the block once under-estimated prompts whose template repeats the
+    placeholder, which let an over-budget prompt reach the model.
+    """
+    return user_template.replace("<<<FILES>>>", chunks_block)
+
+
 def _estimate_prompt_chars(
     system: str,
     user_template: str,
     chunks_block: str,
 ) -> int:
-    """Estimate total prompt chars after substitution (size guard).
-
-    The schema no longer requires ``<<<STATIC_HITS>>>`` so we don't add
-    a separate budget for it — that's the validator's problem now.
-    """
-    return len(system) + len(user_template) + len(chunks_block)
+    """Return the exact rendered prompt length after substitution."""
+    return len(system) + len(_render_user_prompt(user_template, chunks_block))
 
 
 # Module-level predicate functions.  Defined here (rather than as
@@ -481,7 +487,7 @@ class _DiscoveryRunMixin:
             )
             total = _estimate_prompt_chars(prompt_system, prompt_user, chunks_block)
 
-        user = prompt_user.replace("<<<FILES>>>", chunks_block)
+        user = _render_user_prompt(prompt_user, chunks_block)
         actual_total = len(prompt_system) + len(user)
         if actual_total > max_chars:
             labels = ", ".join(

@@ -1020,7 +1020,7 @@ class TestModuleHelpers:
     def test_estimate_prompt_chars_sums() -> None:
         total = _estimate_prompt_chars(
             system="sys",
-            user_template="user",
+            user_template="user<<<FILES>>>",
             chunks_block="code",
         )
         assert total == len("sys") + len("user") + len("code")
