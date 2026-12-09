@@ -407,13 +407,13 @@ class TestDiscoveryShardingBranches:
         setattr(stage, "_llm", _llm("[]"))
         ctx = _discovery_ctx({"big.py": [_chunk("x" * 3000, "big.py")]})
 
-        findings = await stage.run(ctx, upstream={}, max_chars_per_batch=1200)
+        findings = await stage.run(ctx, upstream={}, max_chars_per_batch=9000)
 
         assert not [
             f for f in findings if f.rule_id.startswith("coverage_gap.")
         ]
         assert any("omitted" in w for w in ctx.warnings)
-        assert all(len(c.kwargs["user"]) <= 1200 for c in cast(AsyncMock, getattr(stage, "_llm").chat).await_args_list)
+        assert all(len(c.kwargs["user"]) <= 9000 for c in cast(AsyncMock, getattr(stage, "_llm").chat).await_args_list)
 
 
 # ─── LLM TP4 sharding / declaration / reduce ───────────────────────────────

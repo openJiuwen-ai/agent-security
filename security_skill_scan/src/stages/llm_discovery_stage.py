@@ -470,6 +470,7 @@ class _DiscoveryRunMixin:
         # Defensive fallback: a batch can still exceed the budget if a single
         # rendered header is unexpectedly large.  Trim whole parts rather
         # than sending an over-budget prompt; the gap names what was dropped.
+        omitted_files: list[str] = []
         if total > max_chars:
             file_budget = max(0, max_chars - len(prompt_system) - len(prompt_user))
             chunk_parts = _render_chunk_parts(batch)
@@ -479,9 +480,32 @@ class _DiscoveryRunMixin:
                 marker_prefix="[CONTENT TRUNCATED]",
             )
             total = _estimate_prompt_chars(prompt_system, prompt_user, chunks_block)
+
+        user = prompt_user.replace("<<<FILES>>>", chunks_block)
+        actual_total = len(prompt_system) + len(user)
+        if actual_total > max_chars:
+            labels = ", ".join(
+                f"{chunk.file_path}:{chunk.start_line}-{chunk.end_line}"
+                for chunk in batch
+            )
+            ctx.warnings.append(
+                f"{self.name}: batch prompt size {actual_total} exceeds budget "
+                f"{max_chars}; skipped {len(batch)} file block(s): {labels}"
+            )
+            log.warning(
+                "llm_discovery_batch_skipped",
+                stage=self.name,
+                total=actual_total,
+                budget=max_chars,
+                blocks=len(batch),
+                files=labels,
+            )
+            return findings
+
+        if omitted_files:
             ctx.warnings.append(
                 f"{self.name}: batch prompt size {total} exceeds budget "
-                f"{max_chars}; {len(omitted_files)} of {len(chunk_parts)} "
+                f"{max_chars}; {len(omitted_files)} of {len(batch)} "
                 f"file block(s) omitted"
             )
             log.warning(
@@ -492,7 +516,6 @@ class _DiscoveryRunMixin:
                 omitted=len(omitted_files),
             )
 
-        user = prompt_user.replace("<<<FILES>>>", chunks_block)
         try:
             raw = await llm.chat(system=prompt_system, user=user)
         except Exception as e:

@@ -402,6 +402,48 @@ class TestSizeGuard:
         ]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("stage_cls", "file_path", "is_code"),
+        [
+            (LLMDiscoveryCodeStage, "code.py", True),
+            (LLMDiscoveryTextStage, "notes.md", False),
+        ],
+    )
+    async def test_fixed_prompt_over_budget_skips_batch(
+        self,
+        stage_cls: type[LLMDiscoveryCodeStage] | type[LLMDiscoveryTextStage],
+        file_path: str,
+        is_code: bool,
+        make_chunk: Any,
+    ) -> None:
+        """If the fixed template alone exceeds the budget, do not call the LLM.
+
+        ``fit_parts_to_budget`` can remove every file and still leave the
+        rendered system + user prompt over budget.  The final guard must
+        skip that batch and retain a coverage warning.
+        """
+        chunk = make_chunk(
+            file_path=file_path,
+            content="x" * 2_000,
+            is_code=is_code,
+        )
+        stage = stage_cls()
+        stage._prompt_system = "s" * 8_000
+        stage._prompt_user_template = ("u" * 500) + "<<<FILES>>>"
+        setattr(stage, "_llm", _make_llm_mock("[]"))
+        ctx = _ctx_with_llm({file_path: [chunk]})
+
+        findings = await stage.run(ctx, upstream={}, max_chars_per_batch=8_000)
+
+        chat = cast(AsyncMock, stage._llm.chat)
+        assert findings == []
+        assert chat.await_count == 0
+        assert any(
+            "skipped" in warning and file_path in warning
+            for warning in ctx.warnings
+        )
+
+    @pytest.mark.asyncio
     async def test_custom_budget_raises_threshold(self, make_chunk: Any) -> None:
         # With a huge budget the oversized chunk still goes through (the size
         # guard is the only check; the actual LLM response is mocked).

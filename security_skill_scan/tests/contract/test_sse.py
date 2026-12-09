@@ -243,6 +243,70 @@ class TestAuditStream:
         assert json.loads(received[0]["data"])["sequence"] == 0
         assert json.loads(received[1]["data"])["sequence"] == 1
 
+    async def test_queue_event_missing_from_snapshot_is_not_dropped(
+        self,
+    ) -> None:
+        """A queue event whose sequence was never snapshotted must still stream.
+
+        The snapshot is not guaranteed to be a contiguous prefix: the queue
+        can contain a lower sequence that the collector had not included in
+        ``past_events`` yet.  A sequence watermark would drop it.
+        """
+        snapshot_event = AuditEvent(
+            timestamp=1.0,
+            event_type="finding_emitted",
+            scan_id="s",
+            skill_dir_hash="h",
+            stage_name="regex",
+            payload={"rule_id": "already-snapshotted"},
+            sequence=1,
+        )
+        missing_from_snapshot = AuditEvent(
+            timestamp=2.0,
+            event_type="finding_emitted",
+            scan_id="s",
+            skill_dir_hash="h",
+            stage_name="regex",
+            payload={"rule_id": "only-in-queue"},
+            sequence=0,
+        )
+        replayed_snapshot = AuditEvent(
+            timestamp=1.0,
+            event_type="finding_emitted",
+            scan_id="s",
+            skill_dir_hash="h",
+            stage_name="regex",
+            payload={"rule_id": "already-snapshotted"},
+            sequence=1,
+        )
+        queue: asyncio.Queue[dict] = asyncio.Queue()
+        queue.put_nowait(asdict(missing_from_snapshot))
+        queue.put_nowait(asdict(replayed_snapshot))
+
+        class _Request:
+            @staticmethod
+            async def is_disconnected() -> bool:
+                return False
+
+        class _Registry:
+            @staticmethod
+            async def get(_scan_id: str) -> SimpleNamespace:
+                return SimpleNamespace(done=True)
+
+        received: list[dict] = []
+        async for item in audit_stream_generator(
+            bridge=None,
+            request=_Request(),  # type: ignore[arg-type]
+            past_events=[snapshot_event],
+            queue=queue,
+            registry=_Registry(),  # type: ignore[arg-type]
+            scan_id="s",
+        ):
+            received.append(item)
+
+        sequences = [json.loads(item["data"])["sequence"] for item in received]
+        assert sequences == [1, 0]
+
     async def test_past_events_sent_on_connect(
         self, client: httpx.AsyncClient
     ) -> None:
