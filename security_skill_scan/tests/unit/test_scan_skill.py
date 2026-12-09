@@ -16,13 +16,17 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any, cast
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import yaml
-
 from security_skill_scan import scan_skill
 from security_skill_scan.audit import SyncCallback
 from security_skill_scan.core.errors import FlowValidationError
+from security_skill_scan.core.orchestrator import _create_default_registry
+from security_skill_scan.stages.llm_client import LLMClient
+from security_skill_scan.stages.llm_discovery_stage import LLMDiscoveryCodeStage
 from security_skill_scan.stages.summary_stage import configure_summary
 
 
@@ -204,3 +208,52 @@ class TestUserFlow:
         assert result.flow_used == str(user_flow)
         assert result.target_kind == "skill"
         assert "code_validate" in result.stage_durations
+
+
+class TestPromptBudgetEndToEnd:
+    """The public scan path must never hand an LLM an over-budget prompt."""
+
+    @pytest.mark.asyncio
+    async def test_scan_skill_never_sends_over_budget(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        skill = tmp_path / "skill"
+        skill.mkdir()
+        (skill / "SKILL.md").write_text("# Demo\n\nSays hello.\n")
+        (skill / "big.py").write_text("value = 1\n" * 8_000)
+
+        captured: list[LLMClient] = []
+
+        class _CapturingDiscovery(LLMDiscoveryCodeStage):
+            name = "llm_discovery_code"
+
+            def __init__(self) -> None:
+                super().__init__()
+                llm = MagicMock(spec=LLMClient)
+                llm.chat = AsyncMock(return_value="[]")  # type: ignore[method-assign]
+                self._llm = llm
+                captured.append(llm)
+
+        def _no_llm_config() -> dict[str, Any]:
+            raise RuntimeError("no LLM config in this test")
+
+        monkeypatch.setattr(
+            "security_skill_scan.core.orchestrator.load_config",
+            _no_llm_config,
+        )
+
+        registry = _create_default_registry()
+        registry.register(_CapturingDiscovery)
+        await scan_skill(
+            skill,
+            stage_registry=registry,
+            stage_timeout_seconds=60,
+        )
+
+        assert captured
+        calls = cast(AsyncMock, captured[0].chat).await_args_list
+        assert len(calls) > 1
+        assert all(
+            len(call.kwargs["system"]) + len(call.kwargs["user"]) <= 60_000
+            for call in calls
+        )

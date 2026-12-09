@@ -20,7 +20,6 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-
 from security_skill_scan.core.types import (
     CompressionStatus,
     FileChunk,
@@ -31,8 +30,8 @@ from security_skill_scan.stages.helpers.batch import (
     batch_chunks_by_budget,
     split_chunk_for_budget,
 )
-from security_skill_scan.stages.helpers.coverage_gap import fit_parts_to_budget
 from security_skill_scan.stages.helpers.map_reduce import map_reduce_chunks
+from security_skill_scan.stages.helpers.prompt import fit_parts_to_budget
 from security_skill_scan.stages.llm_client import LLMClient
 from security_skill_scan.stages.llm_discovery_stage import LLMDiscoveryCodeStage
 from security_skill_scan.stages.llm_tp4_stage import LLMTP4Stage, _load_prompt

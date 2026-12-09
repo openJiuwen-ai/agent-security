@@ -45,17 +45,18 @@ from typing import Any, ClassVar
 from security_skill_scan.core.logging import get_logger
 from security_skill_scan.core.stages import UpstreamFindings
 from security_skill_scan.core.types import (
-    FileChunk,
     Finding,
     SkillContext,
     Verdict,
     make_validator_finding,
 )
+
 # Re-use the helpers' semaphore-bounded gather (§11: stages should NOT
 # reimplement concurrency control).  Imported at module top so the symbol is
 # available before the class body is evaluated.
 from security_skill_scan.stages.helpers.dedup import dedup_findings
 from security_skill_scan.stages.helpers.map_reduce import _run_with_concurrency
+from security_skill_scan.stages.helpers.prompt import render_prompt
 from security_skill_scan.stages.llm_client import LLMClient
 
 log = get_logger(__name__)
@@ -591,9 +592,6 @@ def _strip_sentinel_section(text: str, begin_sentinel: str, end_sentinel: str) -
 
 
 
-_PROMPT_PLACEHOLDER = re.compile(r"<<<(?:SOURCE|FINDINGS|AST_SUMMARY)>>>")
-
-
 def _render_user_prompt(
     template: str,
     source: str,
@@ -621,9 +619,7 @@ def _render_user_prompt(
         "<<<FINDINGS>>>": findings_block,
         "<<<AST_SUMMARY>>>": ast_summary,
     }
-    return _PROMPT_PLACEHOLDER.sub(
-        lambda match: values.get(match.group(0), match.group(0)), prompt
-    )
+    return render_prompt(prompt, values)
 
 
 def _aggregate_ast_summary(

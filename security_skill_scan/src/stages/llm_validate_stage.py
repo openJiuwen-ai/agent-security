@@ -53,6 +53,10 @@ from security_skill_scan.stages.code_validate_stage import (
 )
 from security_skill_scan.stages.helpers.dedup import dedup_findings
 from security_skill_scan.stages.helpers.map_reduce import _run_with_concurrency
+from security_skill_scan.stages.helpers.prompt import (
+    render_prompt,
+    rendered_prompt_length,
+)
 from security_skill_scan.stages.llm_client import LLMClient
 
 log = get_logger(__name__)
@@ -61,11 +65,6 @@ log = get_logger(__name__)
 # ─── Prompt loading ────────────────────────────────────────────────────────
 
 _PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "llm_validate.txt"
-
-_PROMPT_PLACEHOLDER = re.compile(
-    r"<<<(?:SKILL_MD|SOURCE|AST_SUMMARY|FINDINGS)>>>"
-)
-
 
 def _load_prompt() -> str:
     """Load and return the llm_validate prompt text.
@@ -628,9 +627,7 @@ class LLMValidateStage:
             "<<<AST_SUMMARY>>>": ast_summary,
             "<<<FINDINGS>>>": _render_findings_block(findings),
         }
-        user = _PROMPT_PLACEHOLDER.sub(
-            lambda match: values.get(match.group(0), match.group(0)), prompt
-        )
+        user = render_prompt(prompt, values)
         return system_prompt, user
 
     @staticmethod
@@ -724,7 +721,7 @@ class LLMValidateStage:
             system_prompt, user = self._build_prompt(
                 skill_md, ast_summary, batch, source
             )
-            rendered_size = len(system_prompt) + len(user)
+            rendered_size = rendered_prompt_length(system_prompt, user)
             if rendered_size <= max_chars or window == 0:
                 break
             window //= 2

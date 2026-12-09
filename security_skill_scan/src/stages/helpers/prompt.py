@@ -1,21 +1,51 @@
-"""Prompt-budget fitting helpers.
+"""Prompt rendering and prompt-budget helpers.
 
-The module keeps its historical name because ``fit_parts_to_budget`` is
-imported from here.  Coverage-gap findings were removed; truncation is now
-reported through warnings/audit only.
+Prompt templates use ``<<<NAME>>>`` placeholders.  Rendering is deliberately
+single-pass: values inserted by one substitution are never reconsidered, so
+untrusted content (source code, LLM output) cannot expand another placeholder.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import re
+from collections.abc import Mapping, Sequence
 
-
-# ─── Prompt-budget fitting ──────────────────────────────────────────────────
+# ─── Rendering ─────────────────────────────────────────────────────────────
 
 _MARKER_RESERVE = 512
 """Chars reserved for the truncation marker while fitting parts to a budget."""
 
 _MARKER_PREFIX = "[CONTENT TRUNCATED]"
+
+
+def render_prompt(template: str, values: Mapping[str, str]) -> str:
+    """Replace ``<<<NAME>>>`` placeholders in *template* in one pass.
+
+    Args:
+        template: Prompt template containing zero or more placeholders.
+        values: Mapping from the exact placeholder token (for example
+            ``"<<<FILES>>>"``) to its replacement.  Unknown placeholders are
+            left untouched.
+
+    Returns:
+        The rendered prompt.
+    """
+    if not template or not values:
+        return template
+    # Longest first so that a short placeholder cannot shadow a longer one
+    # with the same prefix (for example <<<FILE>>> vs <<<FILES>>>).
+    pattern = re.compile(
+        "|".join(re.escape(token) for token in sorted(values, key=len, reverse=True))
+    )
+    return pattern.sub(lambda match: values[match.group(0)], template)
+
+
+def rendered_prompt_length(system: str, user: str) -> int:
+    """Return the character count sent to the model for a system/user pair."""
+    return len(system) + len(user)
+
+
+# ─── Prompt-budget fitting ──────────────────────────────────────────────────
 
 
 def _truncation_marker(prefix: str, omitted: Sequence[str]) -> str:
@@ -112,4 +142,4 @@ def fit_parts_to_budget(
     return rendered, omitted
 
 
-__all__ = ["fit_parts_to_budget"]
+__all__ = ["fit_parts_to_budget", "render_prompt", "rendered_prompt_length"]
