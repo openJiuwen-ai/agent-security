@@ -104,6 +104,7 @@ dev = [
     "requests>=2.32",
     "cryptography>=43",
     "respx>=0.21",
+    "security-skill-scan",
 ]
 
 [tool.uv]
@@ -113,6 +114,7 @@ package = false
 
 [tool.uv.sources]
 agent-security-dll = { workspace = true }
+security-skill-scan = { path = "security_skill_scan", editable = true }
 
 [tool.uv.workspace]
 members = [
@@ -122,7 +124,6 @@ members = [
     "foundation/agent-security-dll",
     "jiuwenbox",
     "security_gateway",
-    "security_skill_scan",
 ]
 #
 # 包的发现与映射（六个异构目录）在 setup.py 里动态完成，此处不再静态枚举
