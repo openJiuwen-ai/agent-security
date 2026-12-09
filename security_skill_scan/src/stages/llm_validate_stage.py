@@ -66,6 +66,7 @@ log = get_logger(__name__)
 
 _PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "llm_validate.txt"
 
+
 def _load_prompt() -> str:
     """Load and return the llm_validate prompt text.
 
