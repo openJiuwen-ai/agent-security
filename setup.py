@@ -27,6 +27,7 @@ COMPONENTS = {
     "security_mask": "foundation/security-mask/src/security_mask",
     "jiuwenbox": "jiuwenbox/src/jiuwenbox",      # src 布局
     "security_gateway": "security_gateway/src",  # src 目录即包（同其成员 pyproject 的 package-dir）
+    "security_skill_scan": "security_skill_scan/src",
 }
 
 # 与各成员 pyproject 的声明保持一致（只覆盖被聚合进 wheel 的组件；
@@ -38,6 +39,13 @@ package_data = {
     "agent_ssas": ["**/*.yaml"],
     "agent_security_dll": ["bin/*/*.dll", "bin/*/*.exe", "bin/*/*.manifest.json"],
     "jiuwenbox": ["configs/*.yaml"],
+    "security_skill_scan": [
+        "configs/flow/*.yaml",
+        "configs/stages/*.yaml",
+        "configs/summary*.yaml",
+        "configs/llm/*.example.yaml",
+        "stages/prompts/*.txt",
+    ],
 }
 
 # 过滤包根里的非发布内容（按发现的包名 fnmatch），如 agent_shield/ 下的 tests、native

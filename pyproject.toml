@@ -10,6 +10,7 @@
 #   - security_mask    <- foundation/security-mask/src/security_mask/
 #   - jiuwenbox        <- jiuwenbox/src/                        （src 布局）
 #   - security_gateway <- security_gateway/src/                （src 目录即包）
+#   - security_skill_scan <- security_skill_scan/src/          （src 布局）
 #
 # 安装（git URL，注意：不需要 #subdirectory）：
 #   pip install "openjiuwen-security @ git+https://gitcode.com/openJiuwen/agent-security.git@<ref>"
@@ -19,6 +20,7 @@
 # ⚠ 互斥：本包已内置六个模块，消费方不要再同时安装
 #   agent-shield / agent-ssas / security-mask / jiuwenbox / security-gateway /
 #   agent-security-dll 子包，否则模块重复。
+#   security-skill-scan 子包，否则模块重复。
 #
 # 开发（本仓库根目录）：
 #   uv sync --all-packages                  # 工作区成员 editable 安装 + 依赖 + dev 工具
@@ -67,6 +69,12 @@ dependencies = [
     "mcp>=1.30.0,<2",
     # --- security_gateway ---（PyYAML 已含于上）
     "cryptography>=43",
+    # --- security_skill_scan ---
+    "sse-starlette>=2.0",
+    "tenacity>=8.2",
+    "structlog>=24.1",
+    "tree-sitter-javascript>=0.25.0,<0.26.0",
+    "tree-sitter-typescript>=0.23.0,<0.24.0",
 ]
 
 [project.optional-dependencies]
@@ -82,6 +90,7 @@ dll-guard = [
 agent-pdp = "agent_shield.policy_engine.server.cli:main"
 jiuwenbox = "jiuwenbox.cli.jiuwenbox:main"
 jiuwenbox-server = "jiuwenbox.server.launcher:main"
+security-skill-scan = "security_skill_scan.cli:main"
 
 [dependency-groups]
 # 便于在根环境直接运行各成员的测试；各成员 pyproject 自己的 dev/test extra 依然有效
@@ -94,6 +103,7 @@ dev = [
     "tld>=0.13,<0.14",
     "requests>=2.32",
     "cryptography>=43",
+    "respx>=0.21",
 ]
 
 [tool.uv]
@@ -112,6 +122,7 @@ members = [
     "foundation/agent-security-dll",
     "jiuwenbox",
     "security_gateway",
+    "security_skill_scan",
 ]
 #
 # 包的发现与映射（六个异构目录）在 setup.py 里动态完成，此处不再静态枚举
