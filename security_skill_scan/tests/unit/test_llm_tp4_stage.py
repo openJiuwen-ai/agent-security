@@ -772,7 +772,7 @@ class TestModuleHelpers:
     def test_estimate_prompt_chars_sums() -> None:
         total = _estimate_prompt_chars(
             system="sys",
-            user_template="user",
+            user_template="user<<<SKILL_MD>>><<<FILES>>>",
             skill_md="skill",
             code_files="code",
         )

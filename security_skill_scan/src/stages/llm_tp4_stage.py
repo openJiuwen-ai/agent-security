@@ -254,18 +254,36 @@ def _render_chunks_block(chunks: list[FileChunk]) -> str:
     return "\n\n".join(text for _label, text in _render_chunk_parts(chunks))
 
 
+def render_chunks_block(chunks: list[FileChunk]) -> str:
+    """Render chunks exactly as they appear in the TP4 user prompt."""
+    return _render_chunks_block(chunks)
+
+
+def _render_user_prompt(
+    user_template: str,
+    declaration_doc: str,
+    code_files: str,
+) -> str:
+    """Render the TP4 user prompt exactly as it will be sent.
+
+    The template can contain more than one declaration or files placeholder;
+    counting the template plus each value once under-estimated such prompts.
+    """
+    rendered = user_template
+    for placeholder in _DECLARATION_PLACEHOLDERS:
+        rendered = rendered.replace(placeholder, declaration_doc)
+    return rendered.replace("<<<FILES>>>", code_files)
+
+
 def _estimate_prompt_chars(
     system: str,
     user_template: str,
     skill_md: str,
     code_files: str,
 ) -> int:
-    """Estimate total prompt chars after substitution (size guard)."""
-    return (
-        len(system)
-        + len(user_template)
-        + len(skill_md)
-        + len(code_files)
+    """Return the exact rendered prompt length after substitution."""
+    return len(system) + len(
+        _render_user_prompt(user_template, skill_md, code_files)
     )
 
 
@@ -545,10 +563,27 @@ class LLMTP4Stage:
                 omitted=len(omitted_files),
             )
 
-        user = prompt_user_template
-        for placeholder in _DECLARATION_PLACEHOLDERS:
-            user = user.replace(placeholder, declaration_doc)
-        user = user.replace("<<<FILES>>>", code_files)
+        user = _render_user_prompt(
+            prompt_user_template, declaration_doc, code_files
+        )
+        actual_total = len(prompt_system) + len(user)
+        if actual_total > max_chars:
+            labels = ", ".join(
+                f"{chunk.file_path}:{chunk.start_line}-{chunk.end_line}"
+                for chunk in batch
+            )
+            ctx.warnings.append(
+                f"{self.name}: batch prompt size {actual_total} exceeds budget "
+                f"{max_chars}; skipped {len(batch)} file block(s): {labels}"
+            )
+            log.warning(
+                "llm_tp4_batch_skipped",
+                total=actual_total,
+                budget=max_chars,
+                blocks=len(batch),
+                files=labels,
+            )
+            return findings
 
         try:
             raw = await llm.chat(system=prompt_system, user=user)
@@ -610,7 +645,7 @@ class LLMTP4Stage:
     # ─── Helpers ─────────────────────────────────────────────────────────────
 
     @staticmethod
-    def _parse_llm_response(raw: str) -> tuple[Any | None, str | None]:  # noqa: PLR0912
+    def _parse_llm_response(raw: str) -> tuple[Any | None, str | None]:
         """Parse the LLM's raw response text into JSON.
 
         Tolerates:
