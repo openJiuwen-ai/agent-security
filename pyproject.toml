@@ -103,6 +103,7 @@ dev = [
     "tld>=0.13,<0.14",
     "requests>=2.32",
     "cryptography>=43",
+    "respx>=0.21",
     "security-skill-scan",
 ]
 
