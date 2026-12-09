@@ -428,14 +428,14 @@ class TestSizeGuard:
             is_code=is_code,
         )
         stage = stage_cls()
-        stage._prompt_system = "s" * 8_000
-        stage._prompt_user_template = ("u" * 500) + "<<<FILES>>>"
+        setattr(stage, "_prompt_system", "s" * 8_000)
+        setattr(stage, "_prompt_user_template", ("u" * 500) + "<<<FILES>>>")
         setattr(stage, "_llm", _make_llm_mock("[]"))
         ctx = _ctx_with_llm({file_path: [chunk]})
 
         findings = await stage.run(ctx, upstream={}, max_chars_per_batch=8_000)
 
-        chat = cast(AsyncMock, stage._llm.chat)
+        chat = cast(AsyncMock, getattr(stage, "_llm").chat)
         assert findings == []
         assert chat.await_count == 0
         assert any(
