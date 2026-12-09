@@ -9,6 +9,7 @@ Provides:
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from contextvars import ContextVar, Token
 from typing import Sequence
@@ -95,6 +96,7 @@ class AuditEmitter:
         self._subscribers: list[AuditSubscriber] = list(subscribers) if subscribers else []
         self._history: list[AuditEvent] = []
         self._sequence = 0
+        self._lock = threading.Lock()
 
     def emit(self, event_type: AuditEventType, *,
              stage: str | None = None,
@@ -111,17 +113,18 @@ class AuditEmitter:
 
         Any remaining keyword arguments are passed as ``payload``.
         """
-        event = AuditEvent(
-            timestamp=time.time(),
-            event_type=event_type,
-            scan_id=_current_scan_id_fallback(),
-            skill_dir_hash=_current_dir_hash_fallback(),
-            stage_name=stage,
-            payload=payload,
-            sequence=self._sequence,
-        )
-        self._sequence += 1
-        self._history.append(event)
+        with self._lock:
+            event = AuditEvent(
+                timestamp=time.time(),
+                event_type=event_type,
+                scan_id=_current_scan_id_fallback(),
+                skill_dir_hash=_current_dir_hash_fallback(),
+                stage_name=stage,
+                payload=payload,
+                sequence=self._sequence,
+            )
+            self._sequence += 1
+            self._history.append(event)
 
         for sub in self._subscribers:
             try:
