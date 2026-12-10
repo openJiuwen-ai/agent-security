@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from security_skill_scan.stages.helpers.prompt import (
+    PromptBudget,
     fit_parts_to_budget,
     render_prompt,
     rendered_prompt_length,
@@ -57,3 +58,34 @@ class TestFitPartsToBudget:
         assert omitted == ["b"]
         assert "aa" in rendered
         assert "b" in rendered
+
+
+
+class TestPromptBudget:
+    @staticmethod
+    def test_length_counts_repeated_placeholders_exactly() -> None:
+        budget = PromptBudget("sys", "a<<<FILES>>>b<<<FILES>>>", 100)
+        assert budget.length({"<<<FILES>>>": "XY"}) == len("sysaXYbXY")
+
+    @staticmethod
+    def test_fits_is_inclusive_at_the_boundary() -> None:
+        budget = PromptBudget("sys", "<<<FILES>>>", 5)
+        assert budget.fits({"<<<FILES>>>": "XY"}) is True
+
+    @staticmethod
+    def test_remaining_applies_reserve_and_floor() -> None:
+        budget = PromptBudget("sys", "<<<FILES>>>", 100)
+        assert budget.remaining({"<<<FILES>>>": ""}, reserve=10) == 87
+        assert budget.remaining({"<<<FILES>>>": ""}, reserve=10, minimum=50) == 87
+        assert budget.remaining({"<<<FILES>>>": ""}, minimum=200) == 200
+
+    @staticmethod
+    def test_fit_parts_uses_the_remaining_budget() -> None:
+        budget = PromptBudget("sys", "<<<FILES>>>", 1_000)
+        rendered, omitted = budget.fit_parts(
+            [("a", "a" * 1_000), ("b", "b" * 10)],
+            {"<<<FILES>>>": ""},
+        )
+        assert omitted == ["a (partial)", "b"]
+        assert "[CONTENT TRUNCATED]" in rendered
+        assert budget.length({"<<<FILES>>>": rendered}) <= 1_000

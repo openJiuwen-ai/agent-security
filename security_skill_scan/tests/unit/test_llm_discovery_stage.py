@@ -29,14 +29,13 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from security_skill_scan.core.stages import AsyncStage
 from security_skill_scan.core.types import FileChunk, Finding, SkillContext
+from security_skill_scan.stages.helpers.prompt import PromptBudget
 from security_skill_scan.stages.llm_client import LLMClient
 from security_skill_scan.stages.llm_discovery_stage import (
     _MAX_MESSAGE_CHARS,
     LLMDiscoveryCodeStage,
     LLMDiscoveryTextStage,
-    _estimate_prompt_chars,
     _render_chunks_block,
-    _render_user_prompt,
     _validate_entry,
 )
 
@@ -1019,10 +1018,8 @@ class TestModuleHelpers:
 
     @staticmethod
     def test_estimate_prompt_chars_sums() -> None:
-        total = _estimate_prompt_chars(
-            system="sys",
-            user_template="user<<<FILES>>>",
-            chunks_block="code",
+        total = PromptBudget("sys", "user<<<FILES>>>", 0).length(
+            {"<<<FILES>>>": "code"}
         )
         assert total == len("sys") + len("user") + len("code")
 
@@ -1219,7 +1216,7 @@ class _BudgetDiscoveryStage(LLMDiscoveryCodeStage):
 
 
 def _discovery_expected(system: str, template: str, block: str) -> int:
-    return len(system) + len(_render_user_prompt(template, block))
+    return PromptBudget(system, template, 0).length({"<<<FILES>>>": block})
 
 
 class TestEstimateUsesRenderedPrompt:
@@ -1231,9 +1228,9 @@ class TestEstimateUsesRenderedPrompt:
         template = "a<<<FILES>>>b<<<FILES>>>"
         block = "123"
 
-        assert _estimate_prompt_chars(system, template, block) == len(
-            system
-        ) + len("a123b123")
+        assert PromptBudget(system, template, 0).length(
+            {"<<<FILES>>>": block}
+        ) == len(system) + len("a123b123")
 
 
 class TestDiscoveryBudgetBoundaries:

@@ -54,6 +54,7 @@ from security_skill_scan.stages.code_validate_stage import (
 from security_skill_scan.stages.helpers.dedup import dedup_findings
 from security_skill_scan.stages.helpers.map_reduce import _run_with_concurrency
 from security_skill_scan.stages.helpers.prompt import (
+    PromptBudget,
     render_prompt,
     rendered_prompt_length,
 )
@@ -484,12 +485,28 @@ class LLMValidateStage:
         #    degrading every finding.  AST is a structural convenience; the
         #    declaration is the "documented purpose" evidence, so drop AST
         #    first and only truncate SKILL.md as a last resort.
-        system_prompt, _unused = self._split_template()
-        fixed = len(system_prompt) + len(self._user_template())
-        if fixed + len(ast_summary) + (len(skill_md) if skill_md else 0) > max_chars:
+        system_prompt, user_template = self._split_template()
+        budget = PromptBudget(system_prompt, user_template, max_chars)
+        empty_values = {
+            "<<<SKILL_MD>>>": "",
+            "<<<SOURCE>>>": "",
+            "<<<AST_SUMMARY>>>": "",
+            "<<<FINDINGS>>>": "",
+        }
+
+        def pinned_size(md: str | None, ast: str) -> int:
+            return budget.length(
+                {
+                    **empty_values,
+                    "<<<SKILL_MD>>>": md or "",
+                    "<<<AST_SUMMARY>>>": ast,
+                }
+            )
+
+        if pinned_size(skill_md, ast_summary) > max_chars:
             ast_summary = ""
-            if fixed + (len(skill_md) if skill_md else 0) > max_chars and skill_md:
-                keep = max(0, max_chars - fixed - 512)
+            if pinned_size(skill_md, "") > max_chars and skill_md:
+                keep = budget.remaining(empty_values, reserve=512)
                 if keep < len(skill_md):
                     ctx.warnings.append(
                         "llm_validate: SKILL.md truncated to fit the prompt "
@@ -497,7 +514,7 @@ class LLMValidateStage:
                     )
                     skill_md = skill_md[:keep]
 
-        if fixed + len(ast_summary) + (len(skill_md) if skill_md else 0) > max_chars:
+        if pinned_size(skill_md, ast_summary) > max_chars:
             ctx.warnings.append(
                 "llm_validate: pinned context alone exceeds "
                 f"max_chars_per_batch {max_chars}; degrading to uncertain"
@@ -516,7 +533,7 @@ class LLMValidateStage:
         #    original single-call behaviour.
         source = _source_slices(ctx, upstream_findings, window=self._SOURCE_WINDOW)
         estimated = _compute_input_size(
-            upstream_findings, skill_md, ast_summary, source, fixed=fixed
+            upstream_findings, skill_md, ast_summary, source, fixed=budget.length(empty_values)
         )
         if estimated <= max_chars:
             return findings + await self._scan_batch(
@@ -526,7 +543,7 @@ class LLMValidateStage:
                 skill_md,
                 ast_summary,
                 max_chars=max_chars,
-                fixed=fixed,
+                fixed=budget.length(empty_values),
             )
 
         # 7. Batch findings greedily.  A single finding whose own evidence
@@ -538,7 +555,7 @@ class LLMValidateStage:
             skill_md,
             ast_summary,
             max_chars,
-            fixed=fixed,
+            fixed=budget.length(empty_values),
         )
         for original in too_big:
             ctx.warnings.append(
@@ -555,7 +572,7 @@ class LLMValidateStage:
                 skill_md,
                 ast_summary,
                 max_chars=max_chars,
-                fixed=fixed,
+                fixed=budget.length(empty_values),
             )
             for batch in batches
         ]

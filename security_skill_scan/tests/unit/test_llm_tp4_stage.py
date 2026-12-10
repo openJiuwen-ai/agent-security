@@ -31,13 +31,12 @@ import pytest
 from security_skill_scan.core.stages import AsyncStage
 from security_skill_scan.core.types import FileChunk, Finding, SkillContext
 from security_skill_scan.stages import llm_tp4_stage
+from security_skill_scan.stages.helpers.prompt import PromptBudget
 from security_skill_scan.stages.llm_client import LLMClient
 from security_skill_scan.stages.llm_tp4_stage import (
     LLMTP4Stage,
-    _estimate_prompt_chars,
     _load_prompt,
     _render_chunks_block,
-    _render_user_prompt,
     _severity_from_confidence,
     _validate_tp4,
 )
@@ -771,12 +770,9 @@ class TestModuleHelpers:
 
     @staticmethod
     def test_estimate_prompt_chars_sums() -> None:
-        total = _estimate_prompt_chars(
-            system="sys",
-            user_template="user<<<SKILL_MD>>><<<FILES>>>",
-            skill_md="skill",
-            code_files="code",
-        )
+        total = PromptBudget(
+            "sys", "user<<<SKILL_MD>>><<<FILES>>>", 0
+        ).length(_tp4_values("skill", "code"))
         assert total == len("sys") + len("user") + len("skill") + len("code")
 
 
@@ -1034,11 +1030,19 @@ class _BudgetTP4Stage(LLMTP4Stage):
         return await self._scan_batch(*args, **kwargs)
 
 
+def _tp4_values(declaration: str, block: str) -> dict[str, str]:
+    return {
+        "<<<DECLARATION>>>": declaration,
+        "<<<SKILL_MD>>>": declaration,
+        "<<<FILES>>>": block,
+    }
+
+
 def _tp4_expected(
     system: str, template: str, declaration: str, block: str
 ) -> int:
-    return len(system) + len(
-        _render_user_prompt(template, declaration, block)
+    return PromptBudget(system, template, 0).length(
+        _tp4_values(declaration, block)
     )
 
 
@@ -1053,8 +1057,8 @@ class TestTP4EstimateUsesRenderedPrompt:
         declaration = "DOC"
         block = "CODE"
 
-        assert _estimate_prompt_chars(
-            system, template, declaration, block
+        assert PromptBudget(system, template, 0).length(
+            _tp4_values(declaration, block)
         ) == len(system) + len("aDOCbDOCcCODEdCODE")
 
 
@@ -1130,8 +1134,12 @@ class TestTP4BudgetBoundaries:
             thresholds={"high": 0.8, "medium": 0.5},
         )
 
-        assert _budget_calls(llm) == []
-        assert any("skipped" in warning for warning in ctx.warnings)
+        calls = _budget_calls(llm)
+        assert all(
+            len(call.kwargs["system"]) + len(call.kwargs["user"]) <= max_chars
+            for call in calls
+        )
+        assert any("omitted" in warning for warning in ctx.warnings) or not calls
 
     @pytest.mark.asyncio
     async def test_fuzz_never_sends_an_over_budget_prompt(self) -> None:

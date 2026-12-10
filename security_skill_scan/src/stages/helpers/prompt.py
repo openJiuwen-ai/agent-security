@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 
 # ─── Rendering ─────────────────────────────────────────────────────────────
 
@@ -43,6 +44,58 @@ def render_prompt(template: str, values: Mapping[str, str]) -> str:
 def rendered_prompt_length(system: str, user: str) -> int:
     """Return the character count sent to the model for a system/user pair."""
     return len(system) + len(user)
+
+
+@dataclass(frozen=True)
+class PromptBudget:
+    """A prompt plus the character budget it must be rendered within.
+
+    All length arithmetic lives here so stages do not re-implement it.
+    """
+
+    system: str
+    template: str
+    max_chars: int
+    reserve: int = _MARKER_RESERVE
+
+    def render(self, values: Mapping[str, str] | None = None) -> str:
+        """Render the user prompt with *values*."""
+        return render_prompt(self.template, values or {})
+
+    def length(self, values: Mapping[str, str] | None = None) -> int:
+        """Actual rendered system + user length."""
+        return rendered_prompt_length(self.system, self.render(values))
+
+    def fits(self, values: Mapping[str, str] | None = None) -> bool:
+        """Whether the rendered prompt fits ``max_chars``."""
+        return self.length(values) <= self.max_chars
+
+    def remaining(
+        self,
+        values: Mapping[str, str] | None = None,
+        *,
+        reserve: int | None = None,
+        minimum: int = 0,
+    ) -> int:
+        """Characters left for one replaceable block after fixed *values*."""
+        reserve_chars = self.reserve if reserve is None else reserve
+        return max(minimum, self.max_chars - self.length(values) - reserve_chars)
+
+    def fit_parts(
+        self,
+        parts: Sequence[tuple[str, str]],
+        values: Mapping[str, str] | None = None,
+        *,
+        reserve: int | None = None,
+        minimum: int = 0,
+        marker_prefix: str = _MARKER_PREFIX,
+    ) -> tuple[str, list[str]]:
+        """Fit ``(label, text)`` parts into the remaining prompt budget."""
+        return fit_parts_to_budget(
+            parts,
+            self.remaining(values, reserve=reserve, minimum=minimum),
+            marker_prefix=marker_prefix,
+        )
 
 
 # ─── Prompt-budget fitting ──────────────────────────────────────────────────
@@ -142,4 +195,9 @@ def fit_parts_to_budget(
     return rendered, omitted
 
 
-__all__ = ["fit_parts_to_budget", "render_prompt", "rendered_prompt_length"]
+__all__ = [
+    "PromptBudget",
+    "fit_parts_to_budget",
+    "render_prompt",
+    "rendered_prompt_length",
+]

@@ -76,11 +76,7 @@ from security_skill_scan.core.types import FileChunk, Finding, SkillContext
 from security_skill_scan.stages.helpers.batch import split_chunk_for_budget
 from security_skill_scan.stages.helpers.dedup import dedup_findings
 from security_skill_scan.stages.helpers.map_reduce import map_reduce_chunks
-from security_skill_scan.stages.helpers.prompt import (
-    fit_parts_to_budget,
-    render_prompt,
-    rendered_prompt_length,
-)
+from security_skill_scan.stages.helpers.prompt import PromptBudget
 from security_skill_scan.stages.llm_client import LLMClient
 
 log = get_logger(__name__)
@@ -267,27 +263,6 @@ def _render_chunks_block(chunks: list[FileChunk]) -> str:
     return "\n\n".join(text for _label, text in _render_chunk_parts(chunks))
 
 
-def _render_user_prompt(user_template: str, chunks_block: str) -> str:
-    """Render the user prompt exactly as it will be sent to the model.
-
-    Every ``<<<FILES>>>`` occurrence is replaced.  Counting the template
-    plus the block once under-estimated prompts whose template repeats the
-    placeholder, which let an over-budget prompt reach the model.
-    """
-    return render_prompt(user_template, {"<<<FILES>>>": chunks_block})
-
-
-def _estimate_prompt_chars(
-    system: str,
-    user_template: str,
-    chunks_block: str,
-) -> int:
-    """Return the exact rendered prompt length after substitution."""
-    return rendered_prompt_length(
-        system, _render_user_prompt(user_template, chunks_block)
-    )
-
-
 # Module-level predicate functions.  Defined here (rather than as
 # ``staticmethod`` inside a ``ClassVar``) so the type checker can see their
 # signatures as ``Callable[[FileChunk], bool]`` — staticmethod desugars to
@@ -399,8 +374,9 @@ class _DiscoveryRunMixin:
         # 4. Keep the single-call fast path when everything fits.  Sharding a
         #    small, self-contained skill would add prompt overhead and split
         #    related files for no benefit.
+        budget = PromptBudget(prompt_system, prompt_user, max_chars)
         chunks_block = _render_chunks_block(chunks)
-        total = _estimate_prompt_chars(prompt_system, prompt_user, chunks_block)
+        total = budget.length({"<<<FILES>>>": chunks_block})
         if total <= max_chars:
             return dedup_findings(
                 await self._scan_batch(
@@ -417,10 +393,7 @@ class _DiscoveryRunMixin:
         #    ``batch_chunks_by_budget`` only guarantees that each *chunk* is
         #    handed to the model; one chunk can still be larger than the
         #    prompt budget.  Splitting first means no file block is dropped.
-        fixed_chars = rendered_prompt_length(
-            prompt_system, _render_user_prompt(prompt_user, "")
-        )
-        body_budget = max(1_000, max_chars - fixed_chars - 512)
+        body_budget = budget.remaining(reserve=512, minimum=1_000)
         sharded: list[FileChunk] = []
         for chunk in chunks:
             sharded.extend(
@@ -476,28 +449,25 @@ class _DiscoveryRunMixin:
     ) -> list[Finding]:
         """Scan one map batch and return its findings (plus any gap)."""
         findings: list[Finding] = []
+        budget = PromptBudget(prompt_system, prompt_user, max_chars)
         chunks_block = _render_chunks_block(batch)
-        total = _estimate_prompt_chars(prompt_system, prompt_user, chunks_block)
+        total = budget.length({"<<<FILES>>>": chunks_block})
 
         # Defensive fallback: a batch can still exceed the budget if a single
         # rendered header is unexpectedly large.  Trim whole parts rather
         # than sending an over-budget prompt; the gap names what was dropped.
         omitted_files: list[str] = []
         if total > max_chars:
-            fixed_chars = rendered_prompt_length(
-                prompt_system, _render_user_prompt(prompt_user, "")
-            )
-            file_budget = max(0, max_chars - fixed_chars)
             chunk_parts = _render_chunk_parts(batch)
-            chunks_block, omitted_files = fit_parts_to_budget(
+            chunks_block, omitted_files = budget.fit_parts(
                 chunk_parts,
-                file_budget,
+                minimum=0,
                 marker_prefix="[CONTENT TRUNCATED]",
             )
-            total = _estimate_prompt_chars(prompt_system, prompt_user, chunks_block)
+            total = budget.length({"<<<FILES>>>": chunks_block})
 
-        user = _render_user_prompt(prompt_user, chunks_block)
-        actual_total = rendered_prompt_length(prompt_system, user)
+        user = budget.render({"<<<FILES>>>": chunks_block})
+        actual_total = budget.length({"<<<FILES>>>": chunks_block})
         if actual_total > max_chars:
             labels = ", ".join(
                 f"{chunk.file_path}:{chunk.start_line}-{chunk.end_line}"

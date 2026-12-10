@@ -68,11 +68,7 @@ from security_skill_scan.core.stages import UpstreamFindings
 from security_skill_scan.core.types import FileChunk, Finding, Severity, SkillContext
 from security_skill_scan.stages.helpers.batch import split_chunk_for_budget
 from security_skill_scan.stages.helpers.map_reduce import map_reduce_chunks
-from security_skill_scan.stages.helpers.prompt import (
-    fit_parts_to_budget,
-    render_prompt,
-    rendered_prompt_length,
-)
+from security_skill_scan.stages.helpers.prompt import PromptBudget
 from security_skill_scan.stages.llm_client import LLMClient
 
 log = get_logger(__name__)
@@ -263,31 +259,13 @@ def render_chunks_block(chunks: list[FileChunk]) -> str:
     return _render_chunks_block(chunks)
 
 
-def _render_user_prompt(
-    user_template: str,
-    declaration_doc: str,
-    code_files: str,
-) -> str:
-    """Render the TP4 user prompt exactly as it will be sent.
-
-    The template can contain more than one declaration or files placeholder;
-    counting the template plus each value once under-estimated such prompts.
-    """
+def _prompt_values(
+    declaration_doc: str, code_files: str
+) -> dict[str, str]:
+    """Build the TP4 template values for one rendered prompt."""
     values = {placeholder: declaration_doc for placeholder in _DECLARATION_PLACEHOLDERS}
     values["<<<FILES>>>"] = code_files
-    return render_prompt(user_template, values)
-
-
-def _estimate_prompt_chars(
-    system: str,
-    user_template: str,
-    skill_md: str,
-    code_files: str,
-) -> int:
-    """Return the exact rendered prompt length after substitution."""
-    return rendered_prompt_length(
-        system, _render_user_prompt(user_template, skill_md, code_files)
-    )
+    return values
 
 
 # ─── Stage ─────────────────────────────────────────────────────────────────
@@ -430,12 +408,9 @@ class LLMTP4Stage:
         thresholds = params.get(
             "severity_thresholds", self._DEFAULT_SEVERITY_THRESHOLDS
         )
-        total = _estimate_prompt_chars(
-            prompt_system,
-            prompt_user_template,
-            declaration_doc,
-            code_files,
-        )
+        budget = PromptBudget(prompt_system, prompt_user_template, max_chars)
+        values = _prompt_values(declaration_doc, code_files)
+        total = budget.length(values)
 
         # Fast path: the whole declaration + code fits one call.  Keep the
         # original single-call semantics; sharding here would split related
@@ -456,10 +431,7 @@ class LLMTP4Stage:
         # (it is the "promise" side), split oversized code chunks, and run a
         # map-reduce.  The reducer keeps at most one mismatch (highest
         # confidence) so downstream still sees the documented single finding.
-        fixed_chars = rendered_prompt_length(
-            prompt_system, _render_user_prompt(prompt_user_template, "", "")
-        )
-        decl_budget = max(0, max_chars - fixed_chars - 512)
+        decl_budget = budget.remaining(reserve=512)
         if len(declaration_doc) > decl_budget:
             ctx.warnings.append(
                 "llm_tp4: declaration document truncated to fit the prompt "
@@ -467,11 +439,9 @@ class LLMTP4Stage:
             )
             declaration_doc = declaration_doc[:decl_budget]
 
-        fixed_with_decl = rendered_prompt_length(
-            prompt_system,
-            _render_user_prompt(prompt_user_template, declaration_doc, ""),
+        body_budget = budget.remaining(
+            _prompt_values(declaration_doc, ""), reserve=512, minimum=1_000
         )
-        body_budget = max(1_000, max_chars - fixed_with_decl - 512)
         sharded: list[FileChunk] = []
         for chunk in chunks:
             sharded.extend(
@@ -530,31 +500,20 @@ class LLMTP4Stage:
     ) -> list[Finding]:
         """Run one TP4 call over a batch and return its mismatch/gap."""
         findings: list[Finding] = []
+        budget = PromptBudget(prompt_system, prompt_user_template, max_chars)
         code_files = _render_chunks_block(batch)
-        total = _estimate_prompt_chars(
-            prompt_system,
-            prompt_user_template,
-            declaration_doc,
-            code_files,
-        )
+        values = _prompt_values(declaration_doc, code_files)
+        total = budget.length(values)
         if total > max_chars:
-            fixed_chars = rendered_prompt_length(
-                prompt_system,
-                _render_user_prompt(prompt_user_template, declaration_doc, ""),
-            )
-            file_budget = max(0, max_chars - fixed_chars)
             chunk_parts = _render_chunk_parts(batch)
-            code_files, omitted_files = fit_parts_to_budget(
+            code_files, omitted_files = budget.fit_parts(
                 chunk_parts,
-                file_budget,
+                _prompt_values(declaration_doc, ""),
+                minimum=0,
                 marker_prefix="[CODE FILES TRUNCATED]",
             )
-            total = _estimate_prompt_chars(
-                prompt_system,
-                prompt_user_template,
-                declaration_doc,
-                code_files,
-            )
+            values = _prompt_values(declaration_doc, code_files)
+            total = budget.length(values)
             ctx.warnings.append(
                 f"{self.name}: batch prompt size {total} exceeds budget "
                 f"{max_chars}; {len(omitted_files)} of {len(chunk_parts)} "
@@ -567,10 +526,9 @@ class LLMTP4Stage:
                 omitted=len(omitted_files),
             )
 
-        user = _render_user_prompt(
-            prompt_user_template, declaration_doc, code_files
-        )
-        actual_total = rendered_prompt_length(prompt_system, user)
+        values = _prompt_values(declaration_doc, code_files)
+        user = budget.render(values)
+        actual_total = budget.length(values)
         if actual_total > max_chars:
             labels = ", ".join(
                 f"{chunk.file_path}:{chunk.start_line}-{chunk.end_line}"
