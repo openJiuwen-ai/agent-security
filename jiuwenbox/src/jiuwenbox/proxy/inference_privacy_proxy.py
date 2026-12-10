@@ -118,6 +118,7 @@ class InferencePrivacyProxyConfig:
     listen_port: int = 0
     listen_host: str = "127.0.0.1"
     routes: list[ProxyRoute] = field(default_factory=list)
+    auth_token: str = ""
 
 
 class InferencePrivacyProxy:
@@ -278,7 +279,7 @@ class InferencePrivacyProxy:
         injected = False
 
         for pattern, replacement in patterns:
-            new_result = re.sub(pattern, replacement, result)
+            new_result = re.sub(pattern, replacement, result, flags=re.IGNORECASE)
             if new_result != result:
                 injected = True
                 result = new_result
@@ -329,6 +330,33 @@ class InferencePrivacyProxy:
             if not request_data:
                 self._log(f"[{conn_id}] No data received")
                 return
+
+            if self.config.auth_token:
+                import hmac
+                header_block = request_data.split(b"\r\n\r\n", 1)[0].decode("latin-1", errors="replace")
+                supplied = ""
+                for line in header_block.split("\r\n")[1:]:
+                    if ":" not in line:
+                        continue
+                    k, v = line.split(":", 1)
+                    k_low = k.strip().lower()
+                    if k_low == "x-proxy-auth":
+                        supplied = v.strip()
+                        break
+                    if k_low == "authorization" and v.strip().lower().startswith("bearer "):
+                        supplied = v.strip()[7:].strip()
+                if not supplied or not hmac.compare_digest(supplied, self.config.auth_token):
+                    body = b"Unauthorized"
+                    resp = (
+                        b"HTTP/1.1 401 Unauthorized\r\n"
+                        b"Content-Type: text/plain\r\n"
+                        + f"Content-Length: {len(body)}\r\n".encode("ascii")
+                        + b"Connection: close\r\n\r\n"
+                        + body
+                    )
+                    client_writer.write(resp)
+                    await client_writer.drain()
+                    return
 
             request_text = request_data.decode(errors="replace")
             headers_end = request_text.find("\r\n\r\n")
