@@ -50,7 +50,6 @@ from security_skill_scan.core.types import (
     Verdict,
     make_validator_finding,
 )
-
 # Re-use the helpers' semaphore-bounded gather (§11: stages should NOT
 # reimplement concurrency control).  Imported at module top so the symbol is
 # available before the class body is evaluated.
