@@ -31,7 +31,7 @@ import pytest
 from security_skill_scan.core.stages import AsyncStage
 from security_skill_scan.core.types import FileChunk, Finding, SkillContext
 from security_skill_scan.stages import llm_tp4_stage
-from security_skill_scan.stages.helpers.prompt import PromptBudget
+from security_skill_scan.stages.helpers.prompt_budget import PromptBudget
 from security_skill_scan.stages.llm_client import LLMClient
 from security_skill_scan.stages.llm_tp4_stage import (
     LLMTP4Stage,

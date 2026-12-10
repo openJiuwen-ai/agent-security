@@ -53,7 +53,7 @@ from security_skill_scan.stages.code_validate_stage import (
 )
 from security_skill_scan.stages.helpers.dedup import dedup_findings
 from security_skill_scan.stages.helpers.map_reduce import _run_with_concurrency
-from security_skill_scan.stages.helpers.prompt import PromptBudget, render_prompt
+from security_skill_scan.stages.helpers.prompt_budget import PromptBudget, render_prompt
 from security_skill_scan.stages.llm_client import LLMClient
 
 log = get_logger(__name__)

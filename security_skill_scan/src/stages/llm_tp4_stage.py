@@ -66,17 +66,17 @@ from typing import Any, ClassVar, cast
 from security_skill_scan.core.logging import get_logger
 from security_skill_scan.core.stages import UpstreamFindings
 from security_skill_scan.core.types import FileChunk, Finding, Severity, SkillContext
-from security_skill_scan.stages.helpers.budgeted_prompt import (
-    complete_budgeted_prompt,
-    run_budgeted_prompt,
+from security_skill_scan.stages.helpers.prompt_batches import (
+    run_prompt_batches,
+    send_prompt_batch,
 )
-from security_skill_scan.stages.helpers.chunks import (
+from security_skill_scan.stages.helpers.prompt_budget import PromptBudget
+from security_skill_scan.stages.helpers.prompt_chunks import (
     render_chunk_parts as _render_chunk_parts,
 )
-from security_skill_scan.stages.helpers.chunks import (
+from security_skill_scan.stages.helpers.prompt_chunks import (
     render_chunks_block as _render_chunks_block,
 )
-from security_skill_scan.stages.helpers.prompt import PromptBudget
 from security_skill_scan.stages.llm_client import LLMClient
 
 log = get_logger(__name__)
@@ -403,7 +403,7 @@ class LLMTP4Stage:
                 declaration_doc = decl_fit.text
                 values = _prompt_values(declaration_doc, code_files)
 
-        return await run_budgeted_prompt(
+        return await run_prompt_batches(
             stage_name=self.name,
             ctx=ctx,
             chunks=chunks,
@@ -438,7 +438,7 @@ class LLMTP4Stage:
         thresholds: dict[str, float],
     ) -> list[Finding]:
         """Run one TP4 call over a batch and return its mismatch/gap."""
-        raw = await complete_budgeted_prompt(
+        raw = await send_prompt_batch(
             stage_name=self.name,
             ctx=ctx,
             llm=llm,

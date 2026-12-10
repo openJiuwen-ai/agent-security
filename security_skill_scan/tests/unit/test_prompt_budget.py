@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import random
 
-from security_skill_scan.stages.helpers.prompt import (
+from security_skill_scan.stages.helpers.prompt_budget import (
     PromptBudget,
     PromptStatus,
     fit_parts_to_budget,

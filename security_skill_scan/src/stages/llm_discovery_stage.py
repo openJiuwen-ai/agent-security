@@ -73,18 +73,18 @@ from security_skill_scan.core.categories import normalize_category
 from security_skill_scan.core.logging import get_logger
 from security_skill_scan.core.stages import UpstreamFindings
 from security_skill_scan.core.types import FileChunk, Finding, SkillContext
-from security_skill_scan.stages.helpers.budgeted_prompt import (
-    complete_budgeted_prompt,
-    run_budgeted_prompt,
+from security_skill_scan.stages.helpers.dedup import dedup_findings
+from security_skill_scan.stages.helpers.prompt_batches import (
+    run_prompt_batches,
+    send_prompt_batch,
 )
-from security_skill_scan.stages.helpers.chunks import (
+from security_skill_scan.stages.helpers.prompt_budget import PromptBudget
+from security_skill_scan.stages.helpers.prompt_chunks import (
     render_chunk_parts as _render_chunk_parts,
 )
-from security_skill_scan.stages.helpers.chunks import (
+from security_skill_scan.stages.helpers.prompt_chunks import (
     render_chunks_block as _render_chunks_block,
 )
-from security_skill_scan.stages.helpers.dedup import dedup_findings
-from security_skill_scan.stages.helpers.prompt import PromptBudget
 from security_skill_scan.stages.llm_client import LLMClient
 
 log = get_logger(__name__)
@@ -353,7 +353,7 @@ class _DiscoveryRunMixin:
         budget = PromptBudget(prompt_system, prompt_user, max_chars)
         chunks_block = _render_chunks_block(chunks)
         return dedup_findings(
-            await run_budgeted_prompt(
+            await run_prompt_batches(
                 stage_name=self.name,
                 ctx=ctx,
                 chunks=chunks,
@@ -384,7 +384,7 @@ class _DiscoveryRunMixin:
         max_chars: int,
     ) -> list[Finding]:
         """Scan one map batch and return its findings (plus any gap)."""
-        raw = await complete_budgeted_prompt(
+        raw = await send_prompt_batch(
             stage_name=self.name,
             ctx=ctx,
             llm=llm,

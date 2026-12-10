@@ -13,7 +13,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-import security_skill_scan.stages.helpers.prompt as prompt_mod
+import security_skill_scan.stages.helpers.prompt_budget as prompt_mod
 from security_skill_scan.core.types import (
     CompressionStatus,
     FileChunk,

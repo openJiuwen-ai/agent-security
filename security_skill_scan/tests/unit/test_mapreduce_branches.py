@@ -31,7 +31,7 @@ from security_skill_scan.stages.helpers.batch import (
     split_chunk_for_budget,
 )
 from security_skill_scan.stages.helpers.map_reduce import map_reduce_chunks
-from security_skill_scan.stages.helpers.prompt import fit_parts_to_budget
+from security_skill_scan.stages.helpers.prompt_budget import fit_parts_to_budget
 from security_skill_scan.stages.llm_client import LLMClient
 from security_skill_scan.stages.llm_discovery_stage import LLMDiscoveryCodeStage
 from security_skill_scan.stages.llm_tp4_stage import LLMTP4Stage, _load_prompt

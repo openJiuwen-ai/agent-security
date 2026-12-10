@@ -14,15 +14,15 @@ from security_skill_scan.core.logging import get_logger
 from security_skill_scan.core.types import FileChunk, Finding, SkillContext
 from security_skill_scan.stages.helpers.batch import split_chunk_for_budget
 from security_skill_scan.stages.helpers.map_reduce import map_reduce_chunks
-from security_skill_scan.stages.helpers.prompt import PromptBudget, PromptStatus
+from security_skill_scan.stages.helpers.prompt_budget import PromptBudget, PromptStatus
 from security_skill_scan.stages.llm_client import LLMClient
 
 log = get_logger(__name__)
 
-ScanBatch = Callable[..., Awaitable[list[Finding]]]
+BatchScanner = Callable[..., Awaitable[list[Finding]]]
 
 
-async def complete_budgeted_prompt(
+async def send_prompt_batch(
     *,
     stage_name: str,
     ctx: SkillContext,
@@ -83,7 +83,7 @@ async def complete_budgeted_prompt(
         return None
 
 
-async def run_budgeted_prompt(
+async def run_prompt_batches(
     *,
     stage_name: str,
     ctx: SkillContext,
@@ -91,7 +91,7 @@ async def run_budgeted_prompt(
     budget: PromptBudget,
     values: Mapping[str, str],
     split_values: Mapping[str, str],
-    scan_batch: ScanBatch,
+    scan_batch: BatchScanner,
     scan_kwargs: Mapping[str, Any],
     max_concurrency: int,
     log_prefix: str,
