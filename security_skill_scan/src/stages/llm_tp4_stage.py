@@ -66,9 +66,17 @@ from typing import Any, ClassVar, cast
 from security_skill_scan.core.logging import get_logger
 from security_skill_scan.core.stages import UpstreamFindings
 from security_skill_scan.core.types import FileChunk, Finding, Severity, SkillContext
-from security_skill_scan.stages.helpers.batch import split_chunk_for_budget
-from security_skill_scan.stages.helpers.map_reduce import map_reduce_chunks
-from security_skill_scan.stages.helpers.prompt import PromptBudget, PromptStatus
+from security_skill_scan.stages.helpers.budgeted_prompt import (
+    complete_budgeted_prompt,
+    run_budgeted_prompt,
+)
+from security_skill_scan.stages.helpers.chunks import (
+    render_chunk_parts as _render_chunk_parts,
+)
+from security_skill_scan.stages.helpers.chunks import (
+    render_chunks_block as _render_chunks_block,
+)
+from security_skill_scan.stages.helpers.prompt import PromptBudget
 from security_skill_scan.stages.llm_client import LLMClient
 
 log = get_logger(__name__)
@@ -223,35 +231,6 @@ def _collect_chunks(ctx: SkillContext) -> list[FileChunk]:
         for chunk in ctx.get_chunks(rel_path):
             collected.append(chunk)
     return collected
-
-
-def _render_chunk_parts(chunks: list[FileChunk]) -> list[tuple[str, str]]:
-    """Render chunks into per-file ``(label, text)`` parts.
-
-    Same ``--- path:start-end ---`` format as :func:`_render_chunks_block`,
-    but kept as a list so the caller can drop **whole files** when the
-    prompt has to be trimmed to fit the size budget.  Cutting a file in
-    half would hand the LLM broken source; dropping it and saying so is
-    both cheaper and more honest.
-    """
-    parts: list[tuple[str, str]] = []
-    for ch in chunks:
-        body = ch.effective_content or ""
-        if not body:
-            continue
-        label = f"{ch.file_path}:{ch.start_line}-{ch.end_line}"
-        parts.append((label, f"--- {label} ---\n{body}"))
-    return parts
-
-
-def _render_chunks_block(chunks: list[FileChunk]) -> str:
-    """Render chunks into the ``<<<FILES>>>`` substitution text.
-
-    Same ``--- path:start-end ---`` format as :mod:`llm_discovery_stage`.
-    Uses :attr:`FileChunk.effective_content` so the LLM sees LLM-compressed
-    content when available.  Empty chunks are skipped.
-    """
-    return "\n\n".join(text for _label, text in _render_chunk_parts(chunks))
 
 
 def render_chunks_block(chunks: list[FileChunk]) -> str:
@@ -410,81 +389,41 @@ class LLMTP4Stage:
         )
         budget = PromptBudget(prompt_system, prompt_user_template, max_chars)
         values = _prompt_values(declaration_doc, code_files)
-        plan = budget.plan(values)
-
-        # Fast path: the whole declaration + code fits one call.  Keep the
-        # original single-call semantics; sharding here would split related
-        # files and add prompt overhead for no benefit.
-        if plan.fits:
-            return await self._scan_batch(
-                chunks,
-                ctx,
-                llm,
-                prompt_system=prompt_system,
-                prompt_user_template=prompt_user_template,
-                declaration_doc=declaration_doc,
-                max_chars=max_chars,
-                thresholds=thresholds,
-            )
 
         # Over budget: keep the declaration as complete as the budget allows
-        # (it is the "promise" side), split oversized code chunks, and run a
-        # map-reduce.  The reducer keeps at most one mismatch (highest
-        # confidence) so downstream still sees the documented single finding.
-        decl_fit = budget.fit_text(declaration_doc, reserve=512)
-        if decl_fit.truncated:
-            ctx.warnings.append(
-                "llm_tp4: declaration document truncated to fit the prompt "
-                f"budget ({len(declaration_doc)} -> {len(decl_fit.text)} chars)"
-            )
-            declaration_doc = decl_fit.text
+        # (it is the "promise" side); the shared runner splits code chunks and
+        # performs the map-reduce.
+        if not budget.plan(values).fits:
+            decl_fit = budget.fit_text(declaration_doc, reserve=512)
+            if decl_fit.truncated:
+                ctx.warnings.append(
+                    "llm_tp4: declaration document truncated to fit the prompt "
+                    f"budget ({len(declaration_doc)} -> {len(decl_fit.text)} chars)"
+                )
+                declaration_doc = decl_fit.text
+                values = _prompt_values(declaration_doc, code_files)
 
-        body_budget = budget.remaining(
-            _prompt_values(declaration_doc, ""), reserve=512, minimum=1_000
-        )
-        sharded: list[FileChunk] = []
-        for chunk in chunks:
-            sharded.extend(
-                split_chunk_for_budget(chunk, body_budget, header_reserve=256)
-            )
-
-        async def _map(
-            batch: list[FileChunk], batch_ctx: SkillContext
-        ) -> list[Finding]:
-            return await self._scan_batch(
-                batch,
-                batch_ctx,
-                llm,
-                prompt_system=prompt_system,
-                prompt_user_template=prompt_user_template,
-                declaration_doc=declaration_doc,
-                max_chars=max_chars,
-                thresholds=thresholds,
-            )
-
-        ctx.warnings.append(
-            f"{self.name}: prompt size {plan.total} exceeds budget {max_chars}; "
-            f"sharding into map-reduce batches ({len(sharded)} chunk(s) from "
-            f"{len(chunks)})"
-        )
-        log.warning(
-            "llm_tp4_sharded",
-            total=plan.total,
-            budget=max_chars,
-            chunks=len(chunks),
-            sharded_chunks=len(sharded),
-        )
-        mapped = await map_reduce_chunks(
-            sharded,
-            ctx,
-            _map,
+        return await run_budgeted_prompt(
+            stage_name=self.name,
+            ctx=ctx,
+            chunks=chunks,
+            budget=budget,
+            values=values,
+            split_values=_prompt_values(declaration_doc, ""),
+            scan_batch=self._scan_batch,
+            scan_kwargs={
+                "llm": llm,
+                "prompt_system": prompt_system,
+                "prompt_user_template": prompt_user_template,
+                "declaration_doc": declaration_doc,
+                "max_chars": max_chars,
+                "thresholds": thresholds,
+            },
             max_concurrency=max_concurrency,
-            inject_signatures=False,
-            max_chars_per_batch=body_budget,
-            per_chunk_overhead=256,
+            log_prefix="llm_tp4",
+            truncate_marker="[CODE FILES TRUNCATED]",
             reduce_fn=self._reduce_mismatches,
         )
-        return mapped
 
     async def _scan_batch(
         self,
@@ -499,72 +438,40 @@ class LLMTP4Stage:
         thresholds: dict[str, float],
     ) -> list[Finding]:
         """Run one TP4 call over a batch and return its mismatch/gap."""
-        findings: list[Finding] = []
-        budget = PromptBudget(prompt_system, prompt_user_template, max_chars)
-        chunk_parts = _render_chunk_parts(batch)
-        plan = budget.plan(
-            _prompt_values(declaration_doc, ""),
-            parts=chunk_parts,
-            minimum=0,
-            marker_prefix="[CODE FILES TRUNCATED]",
+        raw = await complete_budgeted_prompt(
+            stage_name=self.name,
+            ctx=ctx,
+            llm=llm,
+            system=prompt_system,
+            budget=PromptBudget(prompt_system, prompt_user_template, max_chars),
+            values=_prompt_values(declaration_doc, ""),
+            parts=_render_chunk_parts(batch),
+            log_prefix="llm_tp4",
+            truncate_marker="[CODE FILES TRUNCATED]",
         )
-        if not plan.fits:
-            labels = ", ".join(
-                f"{chunk.file_path}:{chunk.start_line}-{chunk.end_line}"
-                for chunk in batch
-            )
-            ctx.warnings.append(
-                f"{self.name}: batch prompt size {plan.total} exceeds budget "
-                f"{max_chars}; skipped {len(batch)} file block(s): {labels}"
-            )
-            log.warning(
-                "llm_tp4_batch_skipped",
-                total=plan.total,
-                budget=max_chars,
-                blocks=len(batch),
-                files=labels,
-            )
-            return findings
-
-        if plan.status is PromptStatus.TRIMMED:
-            ctx.warnings.append(
-                f"{self.name}: batch prompt size {plan.total} exceeds budget "
-                f"{max_chars}; {len(plan.omitted)} of {len(chunk_parts)} "
-                f"file block(s) omitted"
-            )
-            log.warning(
-                "llm_tp4_batch_truncated",
-                total=plan.total,
-                budget=max_chars,
-                omitted=len(plan.omitted),
-            )
-
-        try:
-            raw = await llm.chat(system=prompt_system, user=plan.user)
-        except Exception as e:
-            ctx.warnings.append(f"{self.name}: LLM call failed: {e}")
-            log.warning("llm_tp4_llm_failed", error=str(e))
-            return findings
+        if raw is None:
+            return []
 
         parsed, parse_err = self._parse_llm_response(raw)
         if parse_err is not None or parsed is None:
             ctx.warnings.append(
                 f"{self.name}: LLM returned non-JSON response"
             )
-            return findings
+            return []
 
         validated, err = _validate_tp4(parsed)
         if err is not None or validated is None:
             ctx.warnings.append(
                 f"{self.name}: invalid LLM response dropped: {err}"
             )
-            return findings
+            return []
 
         if not validated["mismatch"]:
-            return findings
+            return []
 
         confidence = validated["confidence"]
         severity = self._derive_severity(confidence, thresholds)
+        findings: list[Finding] = []
         findings.append(
             Finding(
                 rule_id=self._RULE_ID_MISMATCH,

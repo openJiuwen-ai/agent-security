@@ -1,0 +1,140 @@
+"""Shared orchestration for stages that send budgeted prompts.
+
+Stages supply their prompt values and batch parser; this module owns the
+fast-path decision, chunk splitting, map-reduce wiring, truncation warnings,
+and LLM-call error handling.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from typing import Any
+
+from security_skill_scan.core.logging import get_logger
+from security_skill_scan.core.types import FileChunk, Finding, SkillContext
+from security_skill_scan.stages.helpers.batch import split_chunk_for_budget
+from security_skill_scan.stages.helpers.map_reduce import map_reduce_chunks
+from security_skill_scan.stages.helpers.prompt import PromptBudget, PromptStatus
+from security_skill_scan.stages.llm_client import LLMClient
+
+log = get_logger(__name__)
+
+ScanBatch = Callable[..., Awaitable[list[Finding]]]
+async def complete_budgeted_prompt(
+    *,
+    stage_name: str,
+    ctx: SkillContext,
+    llm: LLMClient,
+    system: str,
+    budget: PromptBudget,
+    values: Mapping[str, str],
+    parts: Sequence[tuple[str, str]],
+    log_prefix: str,
+    truncate_marker: str,
+) -> str | None:
+    """Render one batch, enforce its budget, and call the model.
+
+    Returns ``None`` when the prompt cannot fit or the LLM call fails; the
+    warning and log field are emitted here so stages only parse the response.
+    """
+    plan = budget.plan(
+        values,
+        parts=parts,
+        minimum=0,
+        marker_prefix=truncate_marker,
+    )
+    if not plan.fits:
+        labels = ", ".join(label for label, _text in parts)
+        ctx.warnings.append(
+            f"{stage_name}: batch prompt size {plan.total} exceeds budget "
+            f"{budget.max_chars}; skipped {len(parts)} file block(s): {labels}"
+        )
+        log.warning(
+            f"{log_prefix}_batch_skipped",
+            stage=stage_name,
+            total=plan.total,
+            budget=budget.max_chars,
+            blocks=len(parts),
+            files=labels,
+        )
+        return None
+
+    if plan.status is PromptStatus.TRIMMED:
+        ctx.warnings.append(
+            f"{stage_name}: batch prompt size {plan.total} exceeds budget "
+            f"{budget.max_chars}; {len(plan.omitted)} of {len(parts)} "
+            f"file block(s) omitted"
+        )
+        log.warning(
+            f"{log_prefix}_batch_truncated",
+            stage=stage_name,
+            total=plan.total,
+            budget=budget.max_chars,
+            omitted=len(plan.omitted),
+        )
+
+    try:
+        return await llm.chat(system=system, user=plan.user)
+    except Exception as exc:
+        ctx.warnings.append(f"{stage_name}: LLM call failed: {exc}")
+        log.warning(f"{log_prefix}_llm_failed", stage=stage_name, error=str(exc))
+        return None
+
+
+async def run_budgeted_prompt(
+    *,
+    stage_name: str,
+    ctx: SkillContext,
+    chunks: Sequence[FileChunk],
+    budget: PromptBudget,
+    values: Mapping[str, str],
+    split_values: Mapping[str, str],
+    scan_batch: ScanBatch,
+    scan_kwargs: Mapping[str, Any],
+    max_concurrency: int,
+    log_prefix: str,
+    truncate_marker: str,
+    inject_signatures: bool = False,
+    reduce_fn: Callable[[list[Finding]], list[Finding]] | None = None,
+) -> list[Finding]:
+    """Run the fast path or shard oversized chunks into map-reduce batches."""
+    plan = budget.plan(values)
+    if plan.fits:
+        return await scan_batch(list(chunks), ctx, **scan_kwargs)
+
+    body_budget = budget.remaining(split_values, reserve=512, minimum=1_000)
+    sharded: list[FileChunk] = []
+    for chunk in chunks:
+        sharded.extend(
+            split_chunk_for_budget(chunk, body_budget, header_reserve=256)
+        )
+
+    ctx.warnings.append(
+        f"{stage_name}: prompt size {plan.total} exceeds budget {budget.max_chars}; "
+        f"sharding into map-reduce batches "
+        f"({len(sharded)} chunk(s) from {len(chunks)})"
+    )
+    log.warning(
+        f"{log_prefix}_sharded",
+        stage=stage_name,
+        total=plan.total,
+        budget=budget.max_chars,
+        chunks=len(chunks),
+        sharded_chunks=len(sharded),
+    )
+
+    async def _map(
+        batch: list[FileChunk], batch_ctx: SkillContext
+    ) -> list[Finding]:
+        return await scan_batch(batch, batch_ctx, **scan_kwargs)
+
+    return await map_reduce_chunks(
+        sharded,
+        ctx,
+        _map,
+        max_concurrency=max_concurrency,
+        inject_signatures=inject_signatures,
+        max_chars_per_batch=body_budget,
+        per_chunk_overhead=256,
+        reduce_fn=reduce_fn,
+    )
