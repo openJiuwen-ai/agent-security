@@ -60,6 +60,10 @@ from security_skill_scan.stages.llm_client import LLMClient
 
 log = get_logger(__name__)
 
+_SYSTEM_PROMPT = (
+    "You are a strict security auditor. Output only the JSON array requested."
+)
+
 
 # ─── Prompt loading ────────────────────────────────────────────────────────
 
@@ -423,7 +427,7 @@ def _merge_overlapping_clusters(
 
     Args:
         finding_ranges: Per-finding list of traced ranges (indices align with findings).
-        max_chars_per_batch: Source-char budget per LLM call.
+        max_chars_per_batch: Prompt-char budget per LLM call.
         ctx: Scan context (to measure actual dedup'd source cost per cluster).
 
     Returns:
@@ -495,35 +499,37 @@ def _merge_overlapping_clusters(
     return batches
 
 
-def _total_input_chars(
+def _render_prompt(
+    template: str,
     findings: list[Finding],
-    all_ranges: list[SourceRange],
-    ast_json: str,
-    ctx: SkillContext,
+    indices: list[int],
+    source: str,
+    ast_summary: str,
+) -> tuple[str, str]:
+    """Render the exact system/user pair sent for one batch."""
+    findings_block = _render_findings_block(findings, indices)
+    user = _render_user_prompt(template, source, findings_block, ast_summary)
+    return _SYSTEM_PROMPT, user
+
+
+def _fixed_prompt_chars(template: str, ast_summary: str = "") -> int:
+    """Return the non-source part of the rendered prompt."""
+    system, user = _render_prompt(template, [], [], "", ast_summary)
+    return len(system) + len(user)
+
+
+def _rendered_prompt_chars(
+    template: str,
+    findings: list[Finding],
+    indices: list[int],
+    source: str,
+    ast_summary: str,
 ) -> int:
-    """Estimate the single-batch cost of sending everything at once.
-
-    Used to decide whether the common-case "whole skill in one LLM call" path
-    applies.  When this ≤ ``max_chars_per_batch`` we skip sharding entirely —
-    one call, all findings, all source.  This is the key guard against the
-    anti-pattern of splitting a self-contained small skill into many calls.
-
-    NOTE: in the single-batch path the AST summary is NOT sent (SOURCE alone
-    covers the whole skill; AST would be redundant — see ``run``).  So this
-    estimate counts SOURCE + findings, not AST.  When the budget IS exceeded
-    we shard and then AST replaces per-batch SOURCE as the cross-batch
-    structural view.
-
-    Args:
-        findings: All upstream findings (finding-block render cost ~per finding).
-        all_ranges: Dedup'd source ranges covering every finding's call chain.
-        ast_json: Aggregated AST summary (unused on the single-batch path; kept
-            in the signature so callers don't branch on sharding decision).
-        ctx: Scan context (to measure actual dedup'd source cost via _slice_source).
-    """
-    finding_block = len(findings) * 120  # ~120 chars per finding JSON entry
-    source_chars = len(_slice_source(ctx, all_ranges))
-    return finding_block + source_chars
+    """Return the exact character count for one rendered prompt."""
+    system, user = _render_prompt(
+        template, findings, indices, source, ast_summary
+    )
+    return len(system) + len(user)
 
 
 # ─── Context rendering (no truncation) ─────────────────────────────────────
@@ -772,7 +778,7 @@ class CodeValidateStage:
                 Keys: ``"regex_code"``, ``"semgrep"``.
             **params: Optional configuration overrides from flow YAML.
                 Supported keys:
-                - ``max_chars_per_batch``: source-char budget per LLM call
+                - ``max_chars_per_batch``: prompt-char budget per LLM call
                   (default 60_000).  Exceeded only → shard.
                 - ``max_concurrency``: parallel LLM calls (default 2).
 
@@ -836,15 +842,28 @@ class CodeValidateStage:
         #    - sharded: SOURCE is per-batch slices (cross-batch invisible) →
         #      AST goes in EVERY batch as the cross-batch structural view.
         all_ranges = _dedup_ranges([r for rs in finding_ranges for r in rs])
-        total = _total_input_chars(upstream_findings, all_ranges, ast_summary, ctx)
-        single_batch = total <= max_chars
+        all_indices = list(range(len(upstream_findings)))
+        single_source = _slice_source(ctx, all_ranges)
+        single_batch = (
+            _rendered_prompt_chars(
+                self._prompt_template,
+                upstream_findings,
+                all_indices,
+                single_source,
+                "",
+            )
+            <= max_chars
+        )
         if single_batch:
-            batch_indices = [list(range(len(upstream_findings)))]
+            batch_indices = [all_indices]
             send_ast = False
         else:
+            source_budget = max(
+                1, max_chars - _fixed_prompt_chars(self._prompt_template, ast_summary)
+            )
             batch_indices = _merge_overlapping_clusters(
                 finding_ranges,
-                max_chars_per_batch=max_chars,
+                max_chars_per_batch=source_budget,
                 ctx=ctx,
             )
             send_ast = True
@@ -861,6 +880,7 @@ class CodeValidateStage:
                 ast_summary if send_ast else "",
                 ctx,
                 llm,
+                max_chars=max_chars,
             )
             for indices in batch_indices
         ]
@@ -924,6 +944,8 @@ class CodeValidateStage:
         ast_summary: str,
         ctx: SkillContext,
         llm: LLMClient,
+        *,
+        max_chars: int,
     ) -> list[Finding]:
         """Run one LLM call for a batch of findings; return verdict findings.
 
@@ -940,8 +962,6 @@ class CodeValidateStage:
             :func:`make_validator_finding`.  Malformed LLM entries are dropped
             (with a warning appended to ``ctx.warnings``).
         """
-        findings_block = _render_findings_block(findings, indices)
-
         # Collect this batch's source ranges, dedup so shared var-flow /
         # shared function bodies render ONCE (not once per finding).
         batch_ranges: list[SourceRange] = []
@@ -952,11 +972,31 @@ class CodeValidateStage:
         # Substitute placeholders in one pass after handling the AST section on
         # the template, so marker text inside source/findings is never treated
         # as prompt markup.
-        user = _render_user_prompt(
-            self._prompt_template, source_slice, findings_block, ast_summary
+        system, user = _render_prompt(
+            self._prompt_template,
+            findings,
+            indices,
+            source_slice,
+            ast_summary,
         )
+        total = len(system) + len(user)
+        if total > max_chars:
+            ctx.warnings.append(
+                f"code_validate: batch prompt size {total} exceeds budget "
+                f"{max_chars}; skipped {len(indices)} finding(s)"
+            )
+            log.warning(
+                "code_validate_batch_skipped",
+                total=total,
+                budget=max_chars,
+                findings=len(indices),
+            )
+            return self._degrade(
+                [findings[i] for i in indices],
+                ctx,
+                reason="rendered prompt exceeded max_chars_per_batch",
+            )
 
-        system = "You are a strict security auditor. Output only the JSON array requested."
         try:
             raw = await llm.chat(system=system, user=user)
         except Exception as e:

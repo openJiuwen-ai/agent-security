@@ -240,12 +240,29 @@ def fit_parts_to_budget(
             used += cost
         return selected
 
-    # Only reserve room for the truncation marker when something is actually
-    # dropped: when every part fits, no marker is rendered and the parts may
-    # use the full budget.
     keep = _select(budget_chars)
-    if not all(keep):
-        keep = _select(max(0, budget_chars - _MARKER_RESERVE))
+
+    def _render() -> tuple[str, list[str]]:
+        omitted = [label for (label, _), k in zip(parts, keep, strict=True) if not k]
+        body = "\n\n".join(text for (_label, text), k in zip(parts, keep, strict=True) if k)
+        if not omitted:
+            return body, omitted
+        marker = _truncation_marker(marker_prefix, omitted)
+        return f"{body}\n\n{marker}", omitted
+
+    # Keep the first-pass selection when it contains anything: reserving
+    # marker room unconditionally would drop a part that fits, and then the
+    # fallback would incorrectly label that full part as "(partial)".
+    if any(keep):
+        rendered, omitted = _render()
+        while len(rendered) > budget_chars and any(keep):
+            for idx in range(len(keep) - 1, -1, -1):
+                if keep[idx]:
+                    keep[idx] = False
+                    break
+            rendered, omitted = _render()
+        if any(keep) and len(rendered) <= budget_chars:
+            return rendered, omitted
 
     # A single part larger than the whole budget used to make ``keep`` all
     # false, so the rendered prompt was just a marker (or, with budget 0, an
@@ -253,38 +270,22 @@ def fit_parts_to_budget(
     # coverage.  Keep a truncated prefix of the first part instead: partial
     # evidence is still evidence, and the omitted labels make the loss
     # explicit.
-    if parts and not any(keep):
+    if parts:
         first_label, first_text = parts[0]
         omitted = [f"{first_label} (partial)"]
         omitted.extend(label for label, _ in parts[1:])
         marker = _truncation_marker(marker_prefix, omitted)
         body_budget = max(0, budget_chars - len(marker) - 2)
         body = first_text[:body_budget]
+        if len(body) >= len(first_text):
+            omitted[0] = first_label
+            marker = _truncation_marker(marker_prefix, omitted)
+            body = first_text[: max(0, budget_chars - len(marker) - 2)]
         rendered = f"{body}\n\n{marker}" if marker else body
         if len(rendered) > budget_chars:
             rendered = rendered[:budget_chars]
         return rendered, omitted
-
-    def _render() -> tuple[str, list[str]]:
-        omitted = [label for (label, _), k in zip(parts, keep) if not k]
-        body = "\n\n".join(text for (_label, text), k in zip(parts, keep) if k)
-        if not omitted:
-            return body, omitted
-        marker = _truncation_marker(marker_prefix, omitted)
-        return f"{body}\n\n{marker}", omitted
-
-    rendered, omitted = _render()
-    # The marker itself can exceed the reserve — drop trailing parts until
-    # the whole block fits.
-    while len(rendered) > budget_chars and any(keep):
-        for idx in range(len(keep) - 1, -1, -1):
-            if keep[idx]:
-                keep[idx] = False
-                break
-        rendered, omitted = _render()
-    if len(rendered) > budget_chars:
-        rendered = rendered[:budget_chars]
-    return rendered, omitted
+    return "", []
 
 
 __all__ = [

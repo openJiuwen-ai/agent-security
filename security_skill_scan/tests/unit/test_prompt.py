@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import random
+
 from security_skill_scan.stages.helpers.prompt import (
     PromptBudget,
     PromptStatus,
@@ -60,6 +62,31 @@ class TestFitPartsToBudget:
         assert "aa" in rendered
         assert "b" in rendered
 
+    @staticmethod
+    def test_kept_first_part_is_not_marked_partial() -> None:
+        rendered, omitted = fit_parts_to_budget(
+            [("a.py", "a" * 600), ("b.py", "b" * 600)], 1_000
+        )
+        assert omitted == ["b.py"]
+        assert "a.py (partial)" not in omitted
+        assert "a" * 600 in rendered
+        assert "[CONTENT TRUNCATED]" in rendered
+
+
+
+
+class TestFitPartsFuzz:
+    @staticmethod
+    def test_deterministic_budget_fuzz_never_exceeds_budget() -> None:
+        rng = random.Random(0xF17)
+        for _ in range(50):
+            parts = [
+                (f"p{i}.py", "x" * rng.randint(0, 2_000))
+                for i in range(rng.randint(1, 4))
+            ]
+            budget = rng.randint(1, 2_000)
+            rendered, _omitted = fit_parts_to_budget(parts, budget)
+            assert len(rendered) <= budget
 
 
 class TestPromptBudget:
@@ -87,7 +114,8 @@ class TestPromptBudget:
             [("a", "a" * 1_000), ("b", "b" * 10)],
             {"<<<FILES>>>": ""},
         )
-        assert omitted == ["a (partial)", "b"]
+        assert omitted == ["a"]
+        assert "b" * 10 in rendered
         assert "[CONTENT TRUNCATED]" in rendered
         assert budget.length({"<<<FILES>>>": rendered}) <= 1_000
 
@@ -109,7 +137,8 @@ class TestPromptPlan:
             parts=[("a", "a" * 1_000), ("b", "b" * 10)],
         )
         assert plan.status is PromptStatus.TRIMMED
-        assert plan.omitted == ("a (partial)", "b")
+        assert plan.omitted == ("a",)
+        assert "b" * 10 in plan.user
         assert "[CONTENT TRUNCATED]" in plan.user
         assert plan.total <= 1_000
 

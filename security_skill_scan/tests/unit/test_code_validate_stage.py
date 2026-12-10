@@ -40,13 +40,17 @@ from security_skill_scan.core.types import (
 )
 from security_skill_scan.stages.code_validate_stage import (
     _MAX_REASON_CHARS,
+    _SYSTEM_PROMPT,
     CodeValidateStage,
     SourceRange,
+    _aggregate_ast_summary,
     _dedup_ranges,
+    _fixed_prompt_chars,
+    _load_prompt,
     _merge_overlapping_clusters,
+    _render_prompt,
     _render_user_prompt,
     _slice_source,
-    _total_input_chars,
     _trace_call_chain,
     _validate_entry,
 )
@@ -136,6 +140,22 @@ def _make_llm_mock(response: str) -> MagicMock:
     llm = MagicMock()
     llm.chat = AsyncMock(return_value=response)
     return llm
+
+
+def _sharding_budget(
+    stage: CodeValidateStage,
+    ctx: MagicMock,
+    finding: Finding,
+    other_findings: tuple[Finding, ...] = (),
+) -> int:
+    """Budget that fits one cluster but not two disjoint clusters."""
+    files = {f.file_path for f in (finding, *other_findings) if f.file_path}
+    ast_summary = _aggregate_ast_summary(files, ctx)
+    source = _slice_source(ctx, [(finding.file_path or "", 1, 10)])
+    system, user = _render_prompt(
+        _load_prompt(), [finding], [0], source, ast_summary
+    )
+    return len(system) + len(user) + 1
 
 
 # ─── Stage metadata ─────────────────────────────────────────────────────────
@@ -602,17 +622,149 @@ class TestShardingDesign:
         assert _merge_overlapping_clusters([], max_chars_per_batch=100, ctx=ctx) == []
 
     @staticmethod
-    def test_total_input_chars_grows_with_findings_and_ast() -> None:
+    def test_rendered_prompt_includes_fixed_template_and_payload() -> None:
         findings = [
             Finding("r0", "critical", 0.9, "a.py", 1, "evidence0"),
             Finding("r1", "high", 0.7, "a.py", 2, "evidence1"),
         ]
         ranges: list[SourceRange] = [("a.py", 1, 2)]
-        ast_json = '{"files":[]}'
         ctx = _build_ctx(chunks={"a.py": [FileChunk("a.py", 1, 2, True, "x" * 50)]})
-        total = _total_input_chars(findings, ranges, ast_json, ctx)
-        # ~120 chars per finding × 2 + dedup'd source slice chars.
-        assert total == 120 * 2 + len(_slice_source(ctx, ranges))
+        stage = CodeValidateStage()
+        source = _slice_source(ctx, ranges)
+        system, user = _render_prompt(
+            stage._prompt_template, findings, [0, 1], source, ""
+        )
+        assert system == _SYSTEM_PROMPT
+        assert "evidence0" in user
+        assert "evidence1" in user
+        assert source in user
+        assert len(system) + len(user) > len(source)
+
+    @pytest.mark.asyncio
+    async def test_fixed_prompt_over_budget_skips_before_llm(
+        self, make_finding: Any, make_chunk: Any
+    ) -> None:
+        finding = make_finding(rule_id="regex.rce")
+        chunk = make_chunk()
+        ctx = _build_ctx(chunks={finding.file_path: [chunk]})
+        calls: list[tuple[str, str]] = []
+
+        async def _chat(system: str, user: str) -> str:
+            calls.append((system, user))
+            return "[]"
+
+        llm = MagicMock()
+        llm.chat = _chat
+        stage = CodeValidateStage()
+        setattr(stage, "_llm", llm)
+
+        result = await stage.run(
+            ctx=ctx,
+            upstream={"regex_code": [finding], "semgrep": []},
+            max_chars_per_batch=200,
+        )
+
+        assert calls == []
+        assert len(result) == 1
+        assert result[0].verdict == "uncertain"
+        assert any("exceeds budget" in w for w in ctx.warnings)
+
+    @pytest.mark.asyncio
+    async def test_rendered_prompt_boundary_accepts_exact_budget(
+        self, make_finding: Any, make_chunk: Any
+    ) -> None:
+        finding = make_finding(rule_id="regex.rce")
+        chunk = make_chunk()
+        ctx = _build_ctx(chunks={finding.file_path: [chunk]})
+        ranges = _dedup_ranges(_trace_call_chain(finding, "", ctx))
+        source = _slice_source(ctx, ranges)
+        total = _render_prompt(_load_prompt(), [finding], [0], source, "")
+        budget = len(total[0]) + len(total[1])
+
+        calls: list[int] = []
+
+        async def _chat(system: str, user: str) -> str:
+            calls.append(len(system) + len(user))
+            return json.dumps([{
+                "rule_id": "regex.rce", "verdict": "AGREE",
+                "severity": "high", "confidence": 0.9, "reason": "ok",
+            }])
+
+        llm = MagicMock()
+        llm.chat = _chat
+        stage = CodeValidateStage()
+        setattr(stage, "_llm", llm)
+
+        await stage.run(
+            ctx=ctx,
+            upstream={"regex_code": [finding], "semgrep": []},
+            max_chars_per_batch=budget,
+        )
+        assert calls == [budget]
+
+    @pytest.mark.asyncio
+    async def test_rendered_prompt_boundary_rejects_one_char_over(
+        self, make_finding: Any, make_chunk: Any
+    ) -> None:
+        finding = make_finding(rule_id="regex.rce")
+        chunk = make_chunk()
+        ctx = _build_ctx(chunks={finding.file_path: [chunk]})
+        ranges = _dedup_ranges(_trace_call_chain(finding, "", ctx))
+        source = _slice_source(ctx, ranges)
+        template = _load_prompt()
+        system, user = _render_prompt(template, [finding], [0], source, "")
+        budget = len(system) + len(user) - 1
+        calls: list[int] = []
+
+        async def _chat(system: str, user: str) -> str:
+            calls.append(len(system) + len(user))
+            return "[]"
+
+        llm = MagicMock()
+        llm.chat = _chat
+        stage = CodeValidateStage()
+        setattr(stage, "_llm", llm)
+
+        result = await stage.run(
+            ctx=ctx,
+            upstream={"regex_code": [finding], "semgrep": []},
+            max_chars_per_batch=budget,
+        )
+        assert calls == []
+        assert result[0].verdict == "uncertain"
+
+    @pytest.mark.parametrize("delta", [-500, -1, 0, 1, 50, 500, 5_000])
+    @pytest.mark.asyncio
+    async def test_rendered_prompt_budget_matrix(
+        self,
+        delta: int,
+        make_finding: Any,
+        make_chunk: Any,
+    ) -> None:
+        finding = make_finding(rule_id="regex.rce")
+        chunk = make_chunk()
+        ctx = _build_ctx(chunks={finding.file_path: [chunk]})
+        ranges = _dedup_ranges(_trace_call_chain(finding, "", ctx))
+        source = _slice_source(ctx, ranges)
+        system, user = _render_prompt(_load_prompt(), [finding], [0], source, "")
+        budget = max(1, len(system) + len(user) + delta)
+        calls: list[int] = []
+
+        async def _chat(system: str, user: str) -> str:
+            calls.append(len(system) + len(user))
+            return "[]"
+
+        llm = MagicMock()
+        llm.chat = _chat
+        stage = CodeValidateStage()
+        setattr(stage, "_llm", llm)
+
+        await stage.run(
+            ctx=ctx,
+            upstream={"regex_code": [finding], "semgrep": []},
+            max_chars_per_batch=budget,
+        )
+        assert all(n <= budget for n in calls)
 
     @pytest.mark.asyncio
     async def test_run_single_batch_when_skill_fits_budget(
@@ -653,8 +805,8 @@ class TestShardingDesign:
         f1 = make_finding(rule_id="r1", file_path="a.py", line_number=1)
         f2 = make_finding(rule_id="r2", file_path="b.py", line_number=1)
         ctx = _build_ctx(chunks={
-            "a.py": [FileChunk("a.py", 1, 10, True, "x" * 200)],
-            "b.py": [FileChunk("b.py", 1, 10, True, "y" * 200)],
+            "a.py": [FileChunk("a.py", 1, 10, True, "x" * 1500)],
+            "b.py": [FileChunk("b.py", 1, 10, True, "y" * 1500)],
         })
 
         llm = MagicMock()
@@ -678,7 +830,7 @@ class TestShardingDesign:
 
         result = await stage.run(
             ctx=ctx, upstream={"regex_code": [f1, f2], "semgrep": []},
-            max_chars_per_batch=10,  # tiny → force split per disjoint cluster
+            max_chars_per_batch=_sharding_budget(stage, ctx, f1),  # force split per cluster
         )
         assert call_count == 2
         assert len(result) == 2
@@ -1018,8 +1170,8 @@ class TestLLMExceptionIsolation:
         f1 = make_finding(rule_id="r1", file_path="a.py", line_number=1, evidence="x" * 80)
         f2 = make_finding(rule_id="r2", file_path="b.py", line_number=1, evidence="y" * 80)
         ctx = _build_ctx(chunks={
-            "a.py": [FileChunk("a.py", 1, 10, True, "x" * 200)],
-            "b.py": [FileChunk("b.py", 1, 10, True, "y" * 200)],
+            "a.py": [FileChunk("a.py", 1, 10, True, "x" * 1500)],
+            "b.py": [FileChunk("b.py", 1, 10, True, "y" * 1500)],
         })
 
         call_count = 0
@@ -1041,7 +1193,7 @@ class TestLLMExceptionIsolation:
 
         result = await stage.run(
             ctx=ctx, upstream={"regex_code": [f1, f2], "semgrep": []},
-            max_chars_per_batch=10,  # force two batches (disjoint clusters)
+            max_chars_per_batch=_sharding_budget(stage, ctx, f1),  # force two batches
         )
 
         # r1's batch failed → degraded to uncertain; r2's batch succeeded.
@@ -1130,10 +1282,10 @@ class TestPromptSubstitution:
         ast = {"dangerous_calls": [{"call": "subprocess.run", "line": 2}]}
         ctx = _build_ctx(chunks={
             "a.py": [FileChunk("a.py", 1, 10, True,
-                "import subprocess\nsubprocess.run('x')\n" + "x" * 200,
+                "import subprocess\nsubprocess.run('x')\n" + "x" * 1500,
                 ast_summary=ast)],
             "b.py": [FileChunk("b.py", 1, 10, True,
-                "import os\nos.system('y')\n" + "y" * 200,
+                "import os\nos.system('y')\n" + "y" * 1500,
                 ast_summary=ast)],
         })
 
@@ -1151,7 +1303,7 @@ class TestPromptSubstitution:
 
         await stage.run(
             ctx=ctx, upstream={"regex_code": [f1, f2], "semgrep": []},
-            max_chars_per_batch=10,  # tiny → force shard → send_ast=True
+            max_chars_per_batch=_sharding_budget(stage, ctx, f1, (f2,)),  # force shard → send_ast=True
         )
 
         assert len(captured) == 2  # two batches
