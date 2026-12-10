@@ -20,6 +20,8 @@ from security_skill_scan.stages.llm_client import LLMClient
 log = get_logger(__name__)
 
 ScanBatch = Callable[..., Awaitable[list[Finding]]]
+
+
 async def complete_budgeted_prompt(
     *,
     stage_name: str,
