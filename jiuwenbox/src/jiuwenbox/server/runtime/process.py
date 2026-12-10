@@ -83,6 +83,7 @@ from jiuwenbox.supervisor.daemon_ipc import (
     SANDBOX_IP_ENV,
     SANDBOX_LAUNCHER_PATH,
     SANDBOX_RESERVED_DIR,
+    SEARCH_TIMEOUT_SECONDS,
     apply_sandbox_ip_env,
     encode_request,
     recv_frame,
@@ -3785,12 +3786,10 @@ class ProcessRuntime(RuntimeAdapter):
         )
         sock = self._connect_daemon_socket(call.socket_path)
         try:
-            sock.settimeout(DAEMON_FILE_OP_TIMEOUT_SECONDS)
+            # Leave the write side open: the daemon uses MSG_PEEK to detect a
+            # real peer disconnect, and a half-close would look like EOF.
+            sock.settimeout(SEARCH_TIMEOUT_SECONDS + 2.0)
             self._send_request_blob(sock, header_blob, None)
-            try:
-                sock.shutdown(socket.SHUT_WR)
-            except OSError:
-                pass
             blob = recv_frame(sock, MAX_SEARCH_RESPONSE_BYTES)
             return json.loads(blob.decode("utf-8"))
         finally:
@@ -3835,6 +3834,12 @@ class ProcessRuntime(RuntimeAdapter):
                 ok=False,
                 error="limit_exceeded",
                 detail=str(response.get("detail") or "File search result limit"),
+            )
+        if error in ("search_timeout", "search_cancelled"):
+            return RuntimeFileOpResult(
+                ok=False,
+                error="transport_failure",
+                detail=str(response.get("detail") or "File search aborted"),
             )
         return self._file_op_result_from_response(response)
 

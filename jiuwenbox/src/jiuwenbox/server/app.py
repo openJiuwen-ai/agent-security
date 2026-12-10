@@ -26,7 +26,11 @@ from jiuwenbox.server.cors import BrowserOriginMiddleware, get_cors_origins
 from jiuwenbox.server.policy_engine import PolicyValidationError
 from jiuwenbox.server.policy_reader import PolicyReader
 from jiuwenbox.server.proxy_manager import ProxyManager
-from jiuwenbox.server.runtime.errors import BackgroundJobNotFoundError
+from jiuwenbox.server.runtime.errors import (
+    BackgroundJobNotFoundError,
+    RequestFormatError,
+    RuntimeUnavailableError,
+)
 from jiuwenbox.server.sandbox_manager import (
     SandboxConflictError,
     SandboxManager,
@@ -651,6 +655,22 @@ def create_app() -> FastAPI:
         exc: BackgroundJobNotFoundError,
     ):
         return JSONResponse(status_code=404, content={"error": str(exc)})
+
+    @application.exception_handler(RequestFormatError)
+    async def request_format_error_handler(
+        request: Request,
+        exc: RequestFormatError,
+    ):
+        """Return 400 for malformed request parameters."""
+        return JSONResponse(status_code=exc.status_code, content=exc.to_dict())
+
+    @application.exception_handler(RuntimeUnavailableError)
+    async def runtime_unavailable_error_handler(
+        request: Request,
+        exc: RuntimeUnavailableError,
+    ):
+        """Return 503 when the sandbox backend is unavailable."""
+        return JSONResponse(status_code=exc.status_code, content=exc.to_dict())
 
     @application.exception_handler(PolicyValidationError)
     async def policy_validation_error_handler(request: Request, exc: PolicyValidationError):

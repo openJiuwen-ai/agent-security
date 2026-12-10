@@ -18,13 +18,18 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 import pytest
 
 from jiuwenbox.server.runtime import process as process_runtime
 from jiuwenbox.server.runtime.base import RuntimeFileOpResult
-from jiuwenbox.server.runtime.errors import LimitExceededError
+from jiuwenbox.server.runtime.errors import (
+    LimitExceededError,
+    RequestFormatError,
+    RuntimeUnavailableError,
+)
 from jiuwenbox.server.sandbox_manager import SandboxManager
 from jiuwenbox.supervisor import sandbox_daemon as daemon
 
@@ -64,7 +69,7 @@ def test_search_excludes_patterns(tmp_path: Path) -> None:
     _tree(tmp_path)
 
     items = daemon._search_files_entries(
-        str(tmp_path), patterns=["*.log"], exclude_patterns=["b.log"]
+        str(tmp_path), patterns=["*.log"], exclude_patterns=["b.log"],
     )
     assert _names(items) == ["a.log"]
 
@@ -111,17 +116,17 @@ def test_search_result_limit_raises(tmp_path: Path) -> None:
 def test_search_request_filters_reject_oversized_input() -> None:
     """Oversized pattern lists and patterns are rejected with bad_request."""
     _, _, _, too_many = daemon._search_request_filters(
-        {"path": "/tmp", "patterns": ["x"] * 257}
+        {"path": "/tmp", "patterns": ["x"] * 257},
     )
     assert too_many is not None
 
     _, _, _, too_long = daemon._search_request_filters(
-        {"path": "/tmp", "patterns": ["x" * 4097]}
+        {"path": "/tmp", "patterns": ["x" * 4097]},
     )
     assert too_long is not None
 
     _, _, _, excludes = daemon._search_request_filters(
-        {"path": "/tmp", "patterns": ["*"], "exclude_patterns": ["x"] * 257}
+        {"path": "/tmp", "patterns": ["*"], "exclude_patterns": ["x"] * 257},
     )
     assert excludes is not None
 
@@ -154,6 +159,15 @@ class _DummyState:
         """No-op request end hook."""
 
 
+class _NoFallbackManager:
+    """Manager stand-in that fails if the exec fallback is attempted."""
+
+    @staticmethod
+    async def exec_in_sandbox(*_args: object, **_kwargs: object) -> None:
+        """Fail the test when a search falls back to exec."""
+        raise AssertionError("search must not fall back to exec")
+
+
 @linux_only
 def test_process_search_files_ipc_roundtrip(tmp_path: Path) -> None:
     """The runtime client and daemon handler complete one IPC roundtrip."""
@@ -183,7 +197,7 @@ def test_process_search_files_ipc_roundtrip(tmp_path: Path) -> None:
             exclude_patterns=None,
         )
         response = process_runtime.ProcessRuntime._search_files_via_daemon_blocking(
-            runtime, call
+            runtime, call,
         )
     finally:
         listener.close()
@@ -207,7 +221,7 @@ def test_daemon_search_rejects_missing_path() -> None:
         daemon._send_frame(
             client,
             daemon.json.dumps(
-                {"v": daemon.PROTOCOL_VERSION, "type": "search_files", "path": ""}
+                {"v": daemon.PROTOCOL_VERSION, "type": "search_files", "path": ""},
             ).encode(),
         )
         response = daemon.json.loads(daemon._recv_frame(client, 1 << 20).decode())
@@ -229,13 +243,119 @@ async def test_manager_maps_limit_exceeded() -> None:
         runtime_name = "process"
 
         @staticmethod
-        async def search_files(*_args, **_kwargs) -> RuntimeFileOpResult:
+        async def search_files(*_args: object, **_kwargs: object) -> RuntimeFileOpResult:
             """Return a limit_exceeded file-op result."""
             return RuntimeFileOpResult(
-                ok=False, error="limit_exceeded", detail="File search result limit"
+                ok=False, error="limit_exceeded", detail="File search result limit",
             )
 
     with pytest.raises(LimitExceededError):
         await SandboxManager._search_files_in_sandbox_tracked(
-            object(), "sandbox", "/root", "*.log", None, _FakeRuntime()
+            object(), "sandbox", "/root", "*.log", None, _FakeRuntime(),
         )
+
+
+@pytest.mark.parametrize("error", ["transport_failure", "daemon_unavailable"])
+@pytest.mark.asyncio
+async def test_manager_does_not_fallback_on_ipc_failure(error: str) -> None:
+    """IPC failures surface directly instead of re-scanning via exec."""
+
+    class _FakeRuntime:
+        """Runtime stub that returns an IPC failure."""
+
+        runtime_name = "process"
+
+        @staticmethod
+        async def search_files(*_args: object, **_kwargs: object) -> RuntimeFileOpResult:
+            """Return the configured IPC failure."""
+            return RuntimeFileOpResult(ok=False, error=error, detail="ipc down")
+
+    with pytest.raises(RuntimeUnavailableError):
+        await SandboxManager._search_files_in_sandbox_tracked(
+            _NoFallbackManager(), "sandbox", "/root", "*.log", None, _FakeRuntime(),
+        )
+
+
+@pytest.mark.asyncio
+async def test_manager_maps_bad_request_to_request_error() -> None:
+    """Invalid search filters surface as RequestFormatError."""
+
+    class _FakeRuntime:
+        """Runtime stub that returns bad_request."""
+
+        runtime_name = "process"
+
+        @staticmethod
+        async def search_files(*_args: object, **_kwargs: object) -> RuntimeFileOpResult:
+            """Return a bad_request file-op result."""
+            return RuntimeFileOpResult(
+                ok=False, error="bad_request", detail="bad patterns",
+            )
+
+    with pytest.raises(RequestFormatError):
+        await SandboxManager._search_files_in_sandbox_tracked(
+            _NoFallbackManager(), "sandbox", "/root", "*.log", None, _FakeRuntime(),
+        )
+
+
+def test_search_timeout_response_maps_to_transport_failure() -> None:
+    """Daemon timeout responses are not treated as successful searches."""
+    runtime = process_runtime.ProcessRuntime.__new__(process_runtime.ProcessRuntime)
+    result = runtime._search_files_result_from_response(
+        {"ok": False, "error": "search_timeout", "detail": "timed out"},
+    )
+    assert result.ok is False
+    assert result.error == "transport_failure"
+
+
+@linux_only
+def test_daemon_search_timeout_is_explicit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A daemon-side timeout returns search_timeout and stops walking."""
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    _tree(tree)
+    monkeypatch.setattr(daemon, "SEARCH_TIMEOUT_SECONDS", 0.0)
+
+    client, server = socket.socketpair()
+    thread = threading.Thread(
+        target=lambda: daemon._handle_connection(server, _DummyState()),
+        daemon=True,
+    )
+    thread.start()
+    try:
+        daemon._send_frame(
+            client,
+            daemon.json.dumps(
+                {
+                    "v": daemon.PROTOCOL_VERSION,
+                    "type": "search_files",
+                    "path": str(tree),
+                    "patterns": ["*"],
+                },
+            ).encode(),
+        )
+        response = daemon.json.loads(daemon._recv_frame(client, 1 << 20).decode())
+    finally:
+        client.close()
+        thread.join(timeout=5)
+
+    assert response["ok"] is False
+    assert response["error"] == "search_timeout"
+
+
+@linux_only
+def test_peer_closed_detects_disconnect() -> None:
+    """A closed peer is detected by the non-blocking peek."""
+    client, server = socket.socketpair()
+    try:
+        assert daemon._peer_closed(server) is False
+        client.close()
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and not daemon._peer_closed(server):
+            time.sleep(0.01)
+        assert daemon._peer_closed(server) is True
+    finally:
+        server.close()

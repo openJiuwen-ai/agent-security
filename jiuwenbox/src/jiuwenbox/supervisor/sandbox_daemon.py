@@ -113,6 +113,8 @@ MAX_SEARCH_RESULTS = 10_000
 MAX_SEARCH_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_SEARCH_PATTERNS = 256
 MAX_SEARCH_PATTERN_CHARS = 4096
+SEARCH_TIMEOUT_SECONDS = 30.0
+SEARCH_PEER_CHECK_INTERVAL_SECONDS = 0.25
 
 ACCEPT_TIMEOUT_SECONDS = 1.0
 SHUTDOWN_DRAIN_TIMEOUT_SECONDS = 30.0
@@ -2725,6 +2727,46 @@ class _SearchLimitExceeded(Exception):
     """Raised when a search would exceed the result count or response size cap."""
 
 
+class _SearchTimeoutError(Exception):
+    """Raised when a search exceeds its daemon-side deadline."""
+
+
+class _SearchCancelledError(Exception):
+    """Raised when the search caller disconnects."""
+
+
+def _peer_closed(conn: socket.socket) -> bool:
+    """Return ``True`` when the peer has closed the search connection."""
+    try:
+        data = conn.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+    except (BlockingIOError, InterruptedError):
+        return False
+    except OSError:
+        return True
+    return data == b""
+
+
+class _SearchWatchdog:
+    """Abort a search when it runs too long or the caller disconnects."""
+
+    # pylint: disable=too-few-public-methods
+    def __init__(self, conn: socket.socket | None, timeout: float) -> None:
+        """Create a watchdog for one search connection."""
+        self._conn = conn
+        self._deadline = time.monotonic() + timeout
+        self._next_peer_check = 0.0
+
+    def check(self) -> None:
+        """Raise when the deadline passed or the caller is gone."""
+        now = time.monotonic()
+        if now >= self._deadline:
+            raise _SearchTimeoutError("File search timed out")
+        if now >= self._next_peer_check:
+            self._next_peer_check = now + SEARCH_PEER_CHECK_INTERVAL_SECONDS
+            if self._conn is not None and _peer_closed(self._conn):
+                raise _SearchCancelledError("File search cancelled")
+
+
 def _search_path_matches(
     name: str,
     relative: str,
@@ -2769,10 +2811,14 @@ def _iter_search_files(
     root: str,
     patterns: list[str],
     excludes: list[str],
+    watchdog: _SearchWatchdog,
 ) -> Iterator[tuple[dict[str, Any], int]]:
     """Yield ``(item, encoded_size)`` for regular files matching the filters."""
+    # Check per directory and per entry: the first bounds trees with many
+    # empty directories, the second bounds one huge flat directory.
     pending = [root]
     while pending:
+        watchdog.check()
         current = pending.pop()
         try:
             iterator = os.scandir(current)
@@ -2782,6 +2828,7 @@ def _iter_search_files(
             continue
         with iterator:
             for entry in iterator:
+                watchdog.check()
                 # Do not follow symlinks: ``list_dir`` and the Windows runner
                 # stop at them too, and following one could leave ``root``.
                 try:
@@ -2809,8 +2856,8 @@ def _search_files_entries(
     *,
     patterns: list[str],
     exclude_patterns: list[str] | None = None,
+    watchdog: _SearchWatchdog | None = None,
     max_results: int = MAX_SEARCH_RESULTS,
-    max_response_bytes: int = MAX_SEARCH_RESPONSE_BYTES,
 ) -> list[dict[str, Any]]:
     """Collect regular files under ``root`` matching any of ``patterns``.
 
@@ -2828,10 +2875,12 @@ def _search_files_entries(
     response_bytes = len(
         json.dumps({"v": PROTOCOL_VERSION, "ok": True, "items": []}).encode(),
     )
-    entries = _iter_search_files(root, patterns, exclude_patterns or [])
+    if watchdog is None:
+        watchdog = _SearchWatchdog(None, float("inf"))
+    entries = _iter_search_files(root, patterns, exclude_patterns or [], watchdog)
     for item, item_size in entries:
         response_bytes += item_size + (2 if items else 0)
-        if len(items) >= max_results or response_bytes > max_response_bytes:
+        if len(items) >= max_results or response_bytes > MAX_SEARCH_RESPONSE_BYTES:
             raise _SearchLimitExceeded("File search result limit")
         items.append(item)
     items.sort(key=lambda item: item["path"])
@@ -2899,46 +2948,51 @@ def _handle_search_files(conn: socket.socket, header: dict[str, Any]) -> None:
         )
         return
 
+    watchdog = _SearchWatchdog(conn, SEARCH_TIMEOUT_SECONDS)
     try:
         items = _search_files_entries(
             path,
             patterns=patterns,
             exclude_patterns=excludes,
+            watchdog=watchdog,
         )
-    except _SearchLimitExceeded as exc:
+    except (_SearchLimitExceeded, _SearchTimeoutError) as exc:
+        error = (
+            "limit_exceeded"
+            if isinstance(exc, _SearchLimitExceeded)
+            else "search_timeout"
+        )
         _send_response(
             conn,
             {
                 "v": PROTOCOL_VERSION,
                 "ok": False,
-                "error": "limit_exceeded",
+                "error": error,
                 "detail": str(exc),
             },
         )
         return
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        if isinstance(exc, FileNotFoundError):
+            error = "not_found"
+            errno_value = errno.ENOENT
+            stderr = f"path {path!r} does not exist"
+        else:
+            error = "not_a_directory"
+            errno_value = errno.ENOTDIR
+            stderr = f"path {path!r} is not a directory"
         _send_response(
             conn,
             {
                 "v": PROTOCOL_VERSION,
                 "ok": False,
-                "error": "not_found",
-                "errno": errno.ENOENT,
-                "stderr": f"path {path!r} does not exist",
+                "error": error,
+                "errno": errno_value,
+                "stderr": stderr,
             },
         )
         return
-    except NotADirectoryError:
-        _send_response(
-            conn,
-            {
-                "v": PROTOCOL_VERSION,
-                "ok": False,
-                "error": "not_a_directory",
-                "errno": errno.ENOTDIR,
-                "stderr": f"path {path!r} is not a directory",
-            },
-        )
+    except _SearchCancelledError:
         return
     except OSError as exc:
         _send_response(conn, _os_error_response(exc, "search_failed"))
