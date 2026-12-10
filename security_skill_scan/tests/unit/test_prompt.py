@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from security_skill_scan.stages.helpers.prompt import (
     PromptBudget,
+    PromptStatus,
     fit_parts_to_budget,
     render_prompt,
     rendered_prompt_length,
@@ -89,3 +90,41 @@ class TestPromptBudget:
         assert omitted == ["a (partial)", "b"]
         assert "[CONTENT TRUNCATED]" in rendered
         assert budget.length({"<<<FILES>>>": rendered}) <= 1_000
+
+
+
+class TestPromptPlan:
+    @staticmethod
+    def test_plan_reports_fit_without_trimming() -> None:
+        plan = PromptBudget("sys", "<<<FILES>>>", 20).plan(
+            {"<<<FILES>>>": "code"}
+        )
+        assert plan.status is PromptStatus.FITS
+        assert plan.user == "code"
+        assert plan.omitted == ()
+
+    @staticmethod
+    def test_plan_trims_parts_and_reports_omissions() -> None:
+        plan = PromptBudget("sys", "<<<FILES>>>", 1_000).plan(
+            parts=[("a", "a" * 1_000), ("b", "b" * 10)],
+        )
+        assert plan.status is PromptStatus.TRIMMED
+        assert plan.omitted == ("a (partial)", "b")
+        assert "[CONTENT TRUNCATED]" in plan.user
+        assert plan.total <= 1_000
+
+    @staticmethod
+    def test_plan_skips_when_fixed_prompt_already_exceeds() -> None:
+        plan = PromptBudget("x" * 100, "template", 50).plan()
+        assert plan.status is PromptStatus.SKIPPED
+        assert plan.user == ""
+
+    @staticmethod
+    def test_fit_text_truncates_only_when_needed() -> None:
+        budget = PromptBudget("sys", "<<<TEXT>>>", 20)
+        fit = budget.fit_text("abcdef", {"<<<TEXT>>>": ""}, reserve=0)
+        assert fit.text == "abcdef"
+        assert fit.truncated is False
+        fit = budget.fit_text("a" * 100, {"<<<TEXT>>>": ""}, reserve=0)
+        assert fit.text == "a" * 17
+        assert fit.truncated is True

@@ -53,11 +53,7 @@ from security_skill_scan.stages.code_validate_stage import (
 )
 from security_skill_scan.stages.helpers.dedup import dedup_findings
 from security_skill_scan.stages.helpers.map_reduce import _run_with_concurrency
-from security_skill_scan.stages.helpers.prompt import (
-    PromptBudget,
-    render_prompt,
-    rendered_prompt_length,
-)
+from security_skill_scan.stages.helpers.prompt import PromptBudget, render_prompt
 from security_skill_scan.stages.llm_client import LLMClient
 
 log = get_logger(__name__)
@@ -739,14 +735,14 @@ class LLMValidateStage:
             system_prompt, user = self._build_prompt(
                 skill_md, ast_summary, batch, source
             )
-            rendered_size = rendered_prompt_length(system_prompt, user)
-            if rendered_size <= max_chars or window == 0:
+            plan = PromptBudget(system_prompt, user, max_chars).plan()
+            if plan.fits or window == 0:
                 break
             window //= 2
             source = _source_slices(ctx, batch, window=window)
-        if rendered_size > max_chars:
+        if not plan.fits:
             ctx.warnings.append(
-                f"llm_validate: rendered prompt of {rendered_size} chars still "
+                f"llm_validate: rendered prompt of {plan.total} chars still "
                 f"exceeds max_chars_per_batch {max_chars}; degrading this batch"
             )
             return self._degrade(

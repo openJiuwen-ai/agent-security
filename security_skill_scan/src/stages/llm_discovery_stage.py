@@ -76,7 +76,7 @@ from security_skill_scan.core.types import FileChunk, Finding, SkillContext
 from security_skill_scan.stages.helpers.batch import split_chunk_for_budget
 from security_skill_scan.stages.helpers.dedup import dedup_findings
 from security_skill_scan.stages.helpers.map_reduce import map_reduce_chunks
-from security_skill_scan.stages.helpers.prompt import PromptBudget
+from security_skill_scan.stages.helpers.prompt import PromptBudget, PromptStatus
 from security_skill_scan.stages.llm_client import LLMClient
 
 log = get_logger(__name__)
@@ -376,8 +376,8 @@ class _DiscoveryRunMixin:
         #    related files for no benefit.
         budget = PromptBudget(prompt_system, prompt_user, max_chars)
         chunks_block = _render_chunks_block(chunks)
-        total = budget.length({"<<<FILES>>>": chunks_block})
-        if total <= max_chars:
+        plan = budget.plan({"<<<FILES>>>": chunks_block})
+        if plan.fits:
             return dedup_findings(
                 await self._scan_batch(
                     chunks,
@@ -413,14 +413,14 @@ class _DiscoveryRunMixin:
             )
 
         ctx.warnings.append(
-            f"{self.name}: prompt size {total} exceeds budget {max_chars}; "
+            f"{self.name}: prompt size {plan.total} exceeds budget {max_chars}; "
             f"sharding into map-reduce batches "
             f"({len(sharded)} chunk(s) from {len(chunks)})"
         )
         log.warning(
             "llm_discovery_sharded",
             stage=self.name,
-            total=total,
+            total=plan.total,
             budget=max_chars,
             chunks=len(chunks),
             sharded_chunks=len(sharded),
@@ -450,59 +450,47 @@ class _DiscoveryRunMixin:
         """Scan one map batch and return its findings (plus any gap)."""
         findings: list[Finding] = []
         budget = PromptBudget(prompt_system, prompt_user, max_chars)
-        chunks_block = _render_chunks_block(batch)
-        total = budget.length({"<<<FILES>>>": chunks_block})
-
-        # Defensive fallback: a batch can still exceed the budget if a single
-        # rendered header is unexpectedly large.  Trim whole parts rather
-        # than sending an over-budget prompt; the gap names what was dropped.
-        omitted_files: list[str] = []
-        if total > max_chars:
-            chunk_parts = _render_chunk_parts(batch)
-            chunks_block, omitted_files = budget.fit_parts(
-                chunk_parts,
-                minimum=0,
-                marker_prefix="[CONTENT TRUNCATED]",
-            )
-            total = budget.length({"<<<FILES>>>": chunks_block})
-
-        user = budget.render({"<<<FILES>>>": chunks_block})
-        actual_total = budget.length({"<<<FILES>>>": chunks_block})
-        if actual_total > max_chars:
+        chunk_parts = _render_chunk_parts(batch)
+        plan = budget.plan(
+            parts=chunk_parts,
+            minimum=0,
+            marker_prefix="[CONTENT TRUNCATED]",
+        )
+        if not plan.fits:
             labels = ", ".join(
                 f"{chunk.file_path}:{chunk.start_line}-{chunk.end_line}"
                 for chunk in batch
             )
             ctx.warnings.append(
-                f"{self.name}: batch prompt size {actual_total} exceeds budget "
+                f"{self.name}: batch prompt size {plan.total} exceeds budget "
                 f"{max_chars}; skipped {len(batch)} file block(s): {labels}"
             )
             log.warning(
                 "llm_discovery_batch_skipped",
                 stage=self.name,
-                total=actual_total,
+                total=plan.total,
                 budget=max_chars,
                 blocks=len(batch),
                 files=labels,
             )
             return findings
 
-        if omitted_files:
+        if plan.status is PromptStatus.TRIMMED:
             ctx.warnings.append(
-                f"{self.name}: batch prompt size {total} exceeds budget "
-                f"{max_chars}; {len(omitted_files)} of {len(batch)} "
+                f"{self.name}: batch prompt size {plan.total} exceeds budget "
+                f"{max_chars}; {len(plan.omitted)} of {len(batch)} "
                 f"file block(s) omitted"
             )
             log.warning(
                 "llm_discovery_batch_truncated",
                 stage=self.name,
-                total=total,
+                total=plan.total,
                 budget=max_chars,
-                omitted=len(omitted_files),
+                omitted=len(plan.omitted),
             )
 
         try:
-            raw = await llm.chat(system=prompt_system, user=user)
+            raw = await llm.chat(system=prompt_system, user=plan.user)
         except Exception as e:
             ctx.warnings.append(f"{self.name}: LLM call failed: {e}")
             log.warning(

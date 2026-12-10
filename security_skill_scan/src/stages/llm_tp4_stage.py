@@ -68,7 +68,7 @@ from security_skill_scan.core.stages import UpstreamFindings
 from security_skill_scan.core.types import FileChunk, Finding, Severity, SkillContext
 from security_skill_scan.stages.helpers.batch import split_chunk_for_budget
 from security_skill_scan.stages.helpers.map_reduce import map_reduce_chunks
-from security_skill_scan.stages.helpers.prompt import PromptBudget
+from security_skill_scan.stages.helpers.prompt import PromptBudget, PromptStatus
 from security_skill_scan.stages.llm_client import LLMClient
 
 log = get_logger(__name__)
@@ -410,12 +410,12 @@ class LLMTP4Stage:
         )
         budget = PromptBudget(prompt_system, prompt_user_template, max_chars)
         values = _prompt_values(declaration_doc, code_files)
-        total = budget.length(values)
+        plan = budget.plan(values)
 
         # Fast path: the whole declaration + code fits one call.  Keep the
         # original single-call semantics; sharding here would split related
         # files and add prompt overhead for no benefit.
-        if total <= max_chars:
+        if plan.fits:
             return await self._scan_batch(
                 chunks,
                 ctx,
@@ -431,13 +431,13 @@ class LLMTP4Stage:
         # (it is the "promise" side), split oversized code chunks, and run a
         # map-reduce.  The reducer keeps at most one mismatch (highest
         # confidence) so downstream still sees the documented single finding.
-        decl_budget = budget.remaining(reserve=512)
-        if len(declaration_doc) > decl_budget:
+        decl_fit = budget.fit_text(declaration_doc, reserve=512)
+        if decl_fit.truncated:
             ctx.warnings.append(
                 "llm_tp4: declaration document truncated to fit the prompt "
-                f"budget ({len(declaration_doc)} -> {decl_budget} chars)"
+                f"budget ({len(declaration_doc)} -> {len(decl_fit.text)} chars)"
             )
-            declaration_doc = declaration_doc[:decl_budget]
+            declaration_doc = decl_fit.text
 
         body_budget = budget.remaining(
             _prompt_values(declaration_doc, ""), reserve=512, minimum=1_000
@@ -463,13 +463,13 @@ class LLMTP4Stage:
             )
 
         ctx.warnings.append(
-            f"{self.name}: prompt size {total} exceeds budget {max_chars}; "
+            f"{self.name}: prompt size {plan.total} exceeds budget {max_chars}; "
             f"sharding into map-reduce batches ({len(sharded)} chunk(s) from "
             f"{len(chunks)})"
         )
         log.warning(
             "llm_tp4_sharded",
-            total=total,
+            total=plan.total,
             budget=max_chars,
             chunks=len(chunks),
             sharded_chunks=len(sharded),
@@ -501,54 +501,46 @@ class LLMTP4Stage:
         """Run one TP4 call over a batch and return its mismatch/gap."""
         findings: list[Finding] = []
         budget = PromptBudget(prompt_system, prompt_user_template, max_chars)
-        code_files = _render_chunks_block(batch)
-        values = _prompt_values(declaration_doc, code_files)
-        total = budget.length(values)
-        if total > max_chars:
-            chunk_parts = _render_chunk_parts(batch)
-            code_files, omitted_files = budget.fit_parts(
-                chunk_parts,
-                _prompt_values(declaration_doc, ""),
-                minimum=0,
-                marker_prefix="[CODE FILES TRUNCATED]",
-            )
-            values = _prompt_values(declaration_doc, code_files)
-            total = budget.length(values)
-            ctx.warnings.append(
-                f"{self.name}: batch prompt size {total} exceeds budget "
-                f"{max_chars}; {len(omitted_files)} of {len(chunk_parts)} "
-                f"file block(s) omitted"
-            )
-            log.warning(
-                "llm_tp4_batch_truncated",
-                total=total,
-                budget=max_chars,
-                omitted=len(omitted_files),
-            )
-
-        values = _prompt_values(declaration_doc, code_files)
-        user = budget.render(values)
-        actual_total = budget.length(values)
-        if actual_total > max_chars:
+        chunk_parts = _render_chunk_parts(batch)
+        plan = budget.plan(
+            _prompt_values(declaration_doc, ""),
+            parts=chunk_parts,
+            minimum=0,
+            marker_prefix="[CODE FILES TRUNCATED]",
+        )
+        if not plan.fits:
             labels = ", ".join(
                 f"{chunk.file_path}:{chunk.start_line}-{chunk.end_line}"
                 for chunk in batch
             )
             ctx.warnings.append(
-                f"{self.name}: batch prompt size {actual_total} exceeds budget "
+                f"{self.name}: batch prompt size {plan.total} exceeds budget "
                 f"{max_chars}; skipped {len(batch)} file block(s): {labels}"
             )
             log.warning(
                 "llm_tp4_batch_skipped",
-                total=actual_total,
+                total=plan.total,
                 budget=max_chars,
                 blocks=len(batch),
                 files=labels,
             )
             return findings
 
+        if plan.status is PromptStatus.TRIMMED:
+            ctx.warnings.append(
+                f"{self.name}: batch prompt size {plan.total} exceeds budget "
+                f"{max_chars}; {len(plan.omitted)} of {len(chunk_parts)} "
+                f"file block(s) omitted"
+            )
+            log.warning(
+                "llm_tp4_batch_truncated",
+                total=plan.total,
+                budget=max_chars,
+                omitted=len(plan.omitted),
+            )
+
         try:
-            raw = await llm.chat(system=prompt_system, user=user)
+            raw = await llm.chat(system=prompt_system, user=plan.user)
         except Exception as e:
             ctx.warnings.append(f"{self.name}: LLM call failed: {e}")
             log.warning("llm_tp4_llm_failed", error=str(e))

@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from enum import Enum
 
 # ─── Rendering ─────────────────────────────────────────────────────────────
 
@@ -44,6 +45,37 @@ def render_prompt(template: str, values: Mapping[str, str]) -> str:
 def rendered_prompt_length(system: str, user: str) -> int:
     """Return the character count sent to the model for a system/user pair."""
     return len(system) + len(user)
+
+
+class PromptStatus(Enum):
+    """Outcome of fitting one prompt into its budget."""
+
+    FITS = "fits"
+    TRIMMED = "trimmed"
+    SKIPPED = "skipped"
+
+
+@dataclass(frozen=True)
+class PromptPlan:
+    """A rendered prompt and the budget decision that produced it."""
+
+    user: str
+    values: Mapping[str, str]
+    status: PromptStatus
+    total: int
+    omitted: tuple[str, ...] = ()
+
+    @property
+    def fits(self) -> bool:
+        return self.status is not PromptStatus.SKIPPED
+
+
+@dataclass(frozen=True)
+class TextFit:
+    """Text that either already fits or was truncated to the limit."""
+
+    text: str
+    truncated: bool
 
 
 @dataclass(frozen=True)
@@ -96,6 +128,66 @@ class PromptBudget:
             self.remaining(values, reserve=reserve, minimum=minimum),
             marker_prefix=marker_prefix,
         )
+
+    def fit_text(
+        self,
+        text: str,
+        values: Mapping[str, str] | None = None,
+        *,
+        reserve: int | None = None,
+        minimum: int = 0,
+    ) -> TextFit:
+        """Truncate *text* to the space left after *values*."""
+        limit = self.remaining(values, reserve=reserve, minimum=minimum)
+        if len(text) <= limit:
+            return TextFit(text, False)
+        return TextFit(text[:limit], True)
+
+    def plan(
+        self,
+        values: Mapping[str, str] | None = None,
+        *,
+        parts: Sequence[tuple[str, str]] | None = None,
+        block_key: str = "<<<FILES>>>",
+        reserve: int | None = None,
+        minimum: int = 0,
+        marker_prefix: str = _MARKER_PREFIX,
+    ) -> PromptPlan:
+        """Render and, when needed, trim *parts* to fit the budget.
+
+        Stages receive a status instead of comparing lengths themselves.
+        """
+        base = dict(values or {})
+        if parts is None:
+            total = self.length(base)
+            if total <= self.max_chars:
+                return PromptPlan(self.render(base), base, PromptStatus.FITS, total)
+            return PromptPlan("", base, PromptStatus.SKIPPED, total)
+
+        full_block = "\n\n".join(text for _label, text in parts)
+        full_values = {**base, block_key: full_block}
+        total = self.length(full_values)
+        if total <= self.max_chars:
+            return PromptPlan(
+                self.render(full_values), full_values, PromptStatus.FITS, total
+            )
+
+        block, omitted = self.fit_parts(
+            parts,
+            base,
+            reserve=reserve,
+            minimum=minimum,
+            marker_prefix=marker_prefix,
+        )
+        fitted = {**base, block_key: block}
+        rendered = self.render(fitted)
+        fitted_total = self.length(fitted)
+        status = (
+            PromptStatus.TRIMMED
+            if fitted_total <= self.max_chars
+            else PromptStatus.SKIPPED
+        )
+        return PromptPlan(rendered, fitted, status, fitted_total, tuple(omitted))
 
 
 # ─── Prompt-budget fitting ──────────────────────────────────────────────────
@@ -197,6 +289,9 @@ def fit_parts_to_budget(
 
 __all__ = [
     "PromptBudget",
+    "PromptPlan",
+    "PromptStatus",
+    "TextFit",
     "fit_parts_to_budget",
     "render_prompt",
     "rendered_prompt_length",
