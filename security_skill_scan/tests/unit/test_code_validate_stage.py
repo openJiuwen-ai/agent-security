@@ -632,7 +632,7 @@ class TestShardingDesign:
         stage = CodeValidateStage()
         source = _slice_source(ctx, ranges)
         system, user = _render_prompt(
-            stage._prompt_template, findings, [0, 1], source, ""
+            _load_prompt(), findings, [0, 1], source, ""
         )
         assert system == _SYSTEM_PROMPT
         assert "evidence0" in user
