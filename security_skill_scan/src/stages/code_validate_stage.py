@@ -825,6 +825,17 @@ class CodeValidateStage:
             params.get("max_concurrency", self._DEFAULT_MAX_CONCURRENCY)
         )
 
+        if max_chars <= 0:
+            ctx.warnings.append(
+                "code_validate: max_chars_per_batch must be positive; "
+                "degrading all findings to uncertain"
+            )
+            return self._degrade(
+                upstream_findings,
+                ctx,
+                reason="max_chars_per_batch must be positive",
+            )
+
         # 3. Aggregate AST summary (with var_flow) for every finding's file.
         #    This is the cross-file structural graph the LLM traces against.
         ast_summary = _aggregate_ast_summary(

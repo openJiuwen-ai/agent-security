@@ -56,6 +56,11 @@ def prompt_over_budget_finding(
             "Files were not analyzed because the prompt could not fit "
             "the configured budget"
         ),
+        refers_to=tuple(
+            f"{chunk.file_path}:{chunk.start_line}:{index}"
+            for index, chunk in enumerate(batch)
+        )
+        or (f"{stage_name}:prompt_over_budget",),
         category="coverage-gap",
         stage=stage_name,
     )

@@ -940,6 +940,32 @@ class TestRenderedPromptBoundary:
         )
 
     @pytest.mark.asyncio
+    async def test_budget_below_fixed_prompt_never_calls_llm(
+        self, make_finding: Any
+    ) -> None:
+        finding = make_finding(file_path=None, line_number=None, evidence="x")
+        ctx = _build_ctx(skill_md="# small")
+        ctx.chunks = {}
+        calls: list[int] = []
+
+        async def _chat(system: str, user: str) -> str:
+            calls.append(len(system) + len(user))
+            return "[]"
+
+        llm = MagicMock()
+        llm.chat = _chat
+        stage = LLMValidateStage()
+        setattr(stage, "_llm", llm)
+
+        await stage.run(
+            ctx=ctx,
+            upstream={"llm_tp4": [finding], "regex_txt": []},
+            max_chars_per_batch=10,
+        )
+
+        assert calls == []
+
+    @pytest.mark.asyncio
     async def test_budget_fuzz_never_sends_over_budget(
         self, make_finding: Any
     ) -> None:

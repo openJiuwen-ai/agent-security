@@ -4,6 +4,11 @@ from __future__ import annotations
 
 import random
 
+from security_skill_scan.stages.helpers.dedup import dedup_findings
+from security_skill_scan.core.types import FileChunk
+from security_skill_scan.stages.helpers.prompt_batches import (
+    prompt_over_budget_finding,
+)
 from security_skill_scan.stages.helpers.prompt_budget import (
     PromptBudget,
     PromptStatus,
@@ -157,3 +162,21 @@ class TestPromptPlan:
         fit = budget.fit_text("a" * 100, {"<<<TEXT>>>": ""}, reserve=0)
         assert fit.text == "a" * 17
         assert fit.truncated is True
+
+
+def test_prompt_over_budget_findings_without_referrals_stay_distinct() -> None:
+    first = prompt_over_budget_finding(
+        "llm_discovery",
+        [FileChunk("a.py", 1, 1, True, "a")],
+        100,
+        50,
+    )
+    second = prompt_over_budget_finding(
+        "llm_discovery",
+        [FileChunk("b.py", 1, 1, True, "b")],
+        100,
+        50,
+    )
+
+    assert first.refers_to != second.refers_to
+    assert len(dedup_findings([first, second])) == 2

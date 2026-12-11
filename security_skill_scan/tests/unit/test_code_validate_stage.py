@@ -710,6 +710,42 @@ class TestShardingDesign:
         assert any("exceeds budget" in w for w in ctx.warnings)
 
     @pytest.mark.asyncio
+    async def test_zero_budget_degrades_once_without_calling_llm(
+        self, make_finding: Any, make_chunk: Any
+    ) -> None:
+        findings = [
+            make_finding(rule_id="regex.rce", file_path="a.py"),
+            make_finding(rule_id="regex.ssti", file_path="b.py"),
+        ]
+        ctx = _build_ctx(
+            chunks={
+                "a.py": [make_chunk(file_path="a.py")],
+                "b.py": [make_chunk(file_path="b.py")],
+            }
+        )
+        calls: list[tuple[str, str]] = []
+
+        async def _chat(system: str, user: str) -> str:
+            calls.append((system, user))
+            return "[]"
+
+        llm = MagicMock()
+        llm.chat = _chat
+        stage = CodeValidateStage()
+        setattr(stage, "_llm", llm)
+
+        result = await stage.run(
+            ctx=ctx,
+            upstream={"regex_code": findings, "semgrep": []},
+            max_chars_per_batch=0,
+        )
+
+        assert calls == []
+        assert len(result) == len(findings)
+        assert all(f.verdict == "uncertain" for f in result)
+        assert any("must be positive" in w for w in ctx.warnings)
+
+    @pytest.mark.asyncio
     async def test_fixed_prompt_over_budget_degrades_all_findings_once(
         self, make_finding: Any, make_chunk: Any
     ) -> None:
