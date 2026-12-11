@@ -264,6 +264,7 @@ def reduce_tp4_findings(findings: list[Finding]) -> list[Finding]:
 
 
 _TP4_DECLARATION_MARKER = "\n[DECLARATION TRUNCATED]"
+_MIN_TP4_DECLARATION_CHARS = 200
 
 
 class LLMTP4Stage:
@@ -416,7 +417,7 @@ class LLMTP4Stage:
             marker_chars = len(_TP4_DECLARATION_MARKER)
             fixed_size = budget.length(limits)
             declaration_limit = max(0, max_chars - fixed_size - code_reserve)
-            if declaration_limit <= marker_chars:
+            if declaration_limit <= marker_chars + _MIN_TP4_DECLARATION_CHARS:
                 ctx.warnings.append(
                     "llm_tp4: fixed prompt consumes the whole budget "
                     f"({max_chars}); cannot shard remaining chunks"
@@ -438,6 +439,22 @@ class LLMTP4Stage:
                 minimum=0,
             )
             if decl_fit.truncated:
+                if len(decl_fit.text) < _MIN_TP4_DECLARATION_CHARS:
+                    ctx.warnings.append(
+                        "llm_tp4: declaration truncated below the minimum "
+                        f"({len(decl_fit.text)} < {_MIN_TP4_DECLARATION_CHARS}); "
+                        "skipping TP4"
+                    )
+                    log.warning(
+                        "llm_tp4_declaration_too_short",
+                        declaration_chars=len(decl_fit.text),
+                        budget=max_chars,
+                    )
+                    return [
+                        prompt_over_budget_finding(
+                            self.name, [], plan.total, max_chars
+                        )
+                    ]
                 ctx.warnings.append(
                     "llm_tp4: declaration document truncated to fit the prompt "
                     f"budget ({len(declaration_doc)} -> {len(decl_fit.text)} chars)"

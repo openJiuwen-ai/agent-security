@@ -372,7 +372,7 @@ class TestAuditEmitter:
         def worker() -> None:
             barrier.wait()
             for _ in range(events_per_thread):
-                em.emit("stage_progress")
+                em.emit("stage_started")
 
         threads = [threading.Thread(target=worker) for _ in range(thread_count)]
         for thread in threads:
