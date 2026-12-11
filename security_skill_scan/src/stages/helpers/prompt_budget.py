@@ -182,6 +182,10 @@ class PromptBudget:
         fitted = {**base, block_key: block}
         rendered = self.render(fitted)
         fitted_total = self.length(fitted)
+        if parts and not block:
+            return PromptPlan(
+                "", fitted, PromptStatus.SKIPPED, fitted_total, tuple(omitted)
+            )
         status = (
             PromptStatus.TRIMMED
             if fitted_total <= self.max_chars

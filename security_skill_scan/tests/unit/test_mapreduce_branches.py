@@ -470,10 +470,9 @@ class TestTP4ShardingBranches:
 
         findings = await stage.run(ctx, upstream={}, max_chars_per_batch=max_chars)
 
-        assert not any(
-            f.rule_id.startswith("coverage_gap.")
-            for f in findings
-        )
+        assert len(findings) == 1
+        assert findings[0].rule_id == "coverage_gap.llm_tp4.prompt_over_budget"
+        assert any("cannot shard" in w for w in ctx.warnings)
 
     @staticmethod
     def test_reduce_keeps_highest_confidence_mismatch() -> None:

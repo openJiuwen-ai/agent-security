@@ -185,6 +185,15 @@ class TestPromptPlan:
         assert plan.user == ""
 
     @staticmethod
+    def test_plan_skips_when_all_parts_are_omitted() -> None:
+        plan = PromptBudget("x" * 100, "<<<FILES>>>", 200).plan(
+            parts=[("a", "a" * 100), ("b", "b" * 100)],
+        )
+        assert plan.status is PromptStatus.SKIPPED
+        assert plan.user == ""
+        assert plan.omitted
+
+    @staticmethod
     def test_fit_text_truncates_only_when_needed() -> None:
         budget = PromptBudget("sys", "<<<TEXT>>>", 20)
         fit = budget.fit_text("abcdef", {"<<<TEXT>>>": ""}, reserve=0)

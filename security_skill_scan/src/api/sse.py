@@ -69,11 +69,11 @@ async def audit_stream_generator(
     # it can replay events that the snapshot already contains.  Suppress only
     # exact snapshot entries: a sequence watermark drops live events whose
     # sequence was never included in the snapshot.
-    snapshot_signatures = {
-        _event_signature(event) for event in (past_events or [])
-    }
-
     try:
+        snapshot_signatures = {
+            _event_signature(event) for event in (past_events or [])
+        }
+
         # Send past events
         if past_events:
             for event in past_events:

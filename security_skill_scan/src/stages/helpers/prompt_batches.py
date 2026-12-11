@@ -155,7 +155,7 @@ async def run_prompt_batches(
         return await scan_batch(list(chunks), ctx, **scan_kwargs)
 
     real_budget = budget.max_chars - budget.length(split_values) - 512
-    if real_budget <= 0:
+    if real_budget <= 512:
         ctx.warnings.append(
             f"{stage_name}: fixed prompt consumes the whole budget "
             f"({budget.max_chars}); cannot shard remaining chunks"

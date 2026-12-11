@@ -307,6 +307,47 @@ class TestAuditStream:
         sequences = [json.loads(item["data"])["sequence"] for item in received]
         assert sequences == [1, 0]
 
+    async def test_snapshot_signature_failure_still_unregisters(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class _Bridge:
+            unregistered = False
+
+            def unregister(self, _callback: object) -> None:
+                self.unregistered = True
+
+        class _Request:
+            @staticmethod
+            async def is_disconnected() -> bool:
+                return False
+
+        def _boom(_event: object) -> str:
+            raise ValueError("unserializable")
+
+        monkeypatch.setattr("security_skill_scan.api.sse._event_signature", _boom)
+        bridge = _Bridge()
+        event = AuditEvent(
+            timestamp=1.0,
+            event_type="finding_emitted",
+            scan_id="s",
+            skill_dir_hash="h",
+            stage_name="regex",
+            payload={},
+        )
+
+        with pytest.raises(ValueError):
+            async for _item in audit_stream_generator(
+                bridge=bridge,  # type: ignore[arg-type]
+                request=_Request(),  # type: ignore[arg-type]
+                past_events=[event],
+                queue=None,
+                sse_callback=object(),
+                scan_done=True,
+            ):
+                pass
+
+        assert bridge.unregistered
+
     async def test_past_events_sent_on_connect(
         self, client: httpx.AsyncClient
     ) -> None:
