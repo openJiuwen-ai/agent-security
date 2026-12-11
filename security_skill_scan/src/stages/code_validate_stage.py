@@ -876,6 +876,13 @@ class CodeValidateStage:
             send_ast = False
         else:
             fixed_prompt = _fixed_prompt_chars(self._prompt_template, ast_summary)
+            if fixed_prompt > max_chars and ast_summary:
+                ctx.warnings.append(
+                    f"code_validate: AST summary dropped to fit the prompt "
+                    f"budget ({fixed_prompt} > {max_chars})"
+                )
+                ast_summary = ""
+                fixed_prompt = _fixed_prompt_chars(self._prompt_template, "")
             if fixed_prompt > max_chars:
                 ctx.warnings.append(
                     f"code_validate: fixed prompt of {fixed_prompt} chars "

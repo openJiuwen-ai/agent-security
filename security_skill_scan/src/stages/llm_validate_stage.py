@@ -505,7 +505,11 @@ class LLMValidateStage:
                     )
                     skill_md = skill_md[:keep]
 
-        fixed_prompt = pinned_size(None, "")
+        # Conservative: the template includes the section wrappers that
+        # _build_prompt strips when their values are empty.  Using the raw
+        # template length keeps batch packing from under-counting the fixed
+        # prompt when SKILL.md/AST sections are present.
+        fixed_prompt = len(system_prompt) + len(user_template)
 
         if pinned_size(skill_md, ast_summary) > max_chars:
             ctx.warnings.append(

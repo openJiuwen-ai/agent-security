@@ -45,6 +45,7 @@ from security_skill_scan.stages.code_validate_stage import (
     SourceRange,
     _aggregate_ast_summary,
     _dedup_ranges,
+    _fixed_prompt_chars,
     _load_prompt,
     _merge_overlapping_clusters,
     _render_findings_block,
@@ -780,6 +781,59 @@ class TestShardingDesign:
         assert len(result) == len(findings)
         assert all(f.verdict == "uncertain" for f in result)
         assert sum("fixed prompt" in w for w in ctx.warnings) == 1
+
+    @pytest.mark.asyncio
+    async def test_large_ast_is_dropped_before_degrading(
+        self, make_finding: Any, make_chunk: Any
+    ) -> None:
+        findings = [
+            make_finding(rule_id="regex.rce", file_path="a.py", line_number=1),
+            make_finding(rule_id="regex.ssti", file_path="b.py", line_number=1),
+        ]
+        huge_ast = {"nodes": ["x" * 4_000]}
+        ctx = _build_ctx(
+            chunks={
+                "a.py": [
+                    make_chunk(
+                        file_path="a.py",
+                        content="x" * 200,
+                        start_line=1,
+                        end_line=1,
+                        ast_summary=huge_ast,
+                    )
+                ],
+                "b.py": [
+                    make_chunk(
+                        file_path="b.py",
+                        content="y" * 200,
+                        start_line=1,
+                        end_line=1,
+                        ast_summary=huge_ast,
+                    )
+                ],
+            }
+        )
+        base = _fixed_prompt_chars(_load_prompt(), "")
+        calls: list[tuple[str, str]] = []
+
+        async def _chat(system: str, user: str) -> str:
+            calls.append((system, user))
+            return "[]"
+
+        llm = MagicMock()
+        llm.chat = _chat
+        stage = CodeValidateStage()
+        setattr(stage, "_llm", llm)
+
+        result = await stage.run(
+            ctx=ctx,
+            upstream={"regex_code": findings, "semgrep": []},
+            max_chars_per_batch=base + 500,
+        )
+
+        assert calls
+        assert all(len(system) + len(user) <= base + 500 for system, user in calls)
+        assert any("AST summary dropped" in w for w in ctx.warnings)
 
     @pytest.mark.asyncio
     async def test_rendered_prompt_boundary_accepts_exact_budget(
