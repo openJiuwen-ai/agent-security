@@ -1121,6 +1121,9 @@ class TestTP4BudgetBoundaries:
             for call in calls
         )
         assert any("declaration document truncated" in w for w in ctx.warnings)
+        assert any(
+            "[DECLARATION TRUNCATED]" in call.kwargs["user"] for call in calls
+        )
 
     @pytest.mark.asyncio
     async def test_exact_budget_calls_model(self) -> None:

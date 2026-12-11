@@ -15,8 +15,10 @@ Map-reduce design (§11):
   context, lower token cost).
 - **No hard truncation** (project rule): each finding's evidence and the
   surrounding chunk ``effective_content`` are emitted in full.  Batches are
-  bounded only by *budget*; a single oversized finding forms its own batch
-  and is still sent whole.  Chunks are already line-capped by the reader
+  bounded only by *budget*; a single oversized finding forms its own batch.
+  If that batch's rendered prompt still exceeds ``max_chars_per_batch``, the
+  batch is degraded instead of being sent over budget.  Chunks are already
+  line-capped by the reader
   (``_chunking``) and optionally LLM-compressed by ``llm_discovery``.
 - **No pinned context**: this stage does NOT read the declaration document
   (``SKILL.md`` / ``README.md``) — see the class docstring note below.
@@ -746,7 +748,9 @@ class CodeValidateStage:
     When the whole skill fits one batch (the common small-skill case), we do
     ONE LLM call with everything.  We shard only when the budget is genuinely
     exceeded.  No source is ever truncated — an oversized cluster forms its
-    own batch and is sent whole.  Verdicts are wrapped via
+    own batch.  If that batch's rendered prompt still exceeds
+    ``max_chars_per_batch``, it is degraded instead of being sent over budget.
+    Verdicts are wrapped via
     :func:`make_validator_finding` to honour the severity-preservation
     contract (§9.0.1).
 

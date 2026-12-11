@@ -263,6 +263,9 @@ def reduce_tp4_findings(findings: list[Finding]) -> list[Finding]:
     return [*others, max(mismatches, key=lambda f: f.confidence)]
 
 
+_TP4_DECLARATION_MARKER = "\n[DECLARATION TRUNCATED]"
+
+
 class LLMTP4Stage:
     """Async validator that cross-checks discovery findings vs the declaration.
 
@@ -410,9 +413,10 @@ class LLMTP4Stage:
         if not plan.fits:
             limits = _prompt_values("", "")
             code_reserve = 512 + 1_000
+            marker_chars = len(_TP4_DECLARATION_MARKER)
             fixed_size = budget.length(limits)
             declaration_limit = max(0, max_chars - fixed_size - code_reserve)
-            if declaration_limit == 0:
+            if declaration_limit <= marker_chars:
                 ctx.warnings.append(
                     "llm_tp4: fixed prompt consumes the whole budget "
                     f"({max_chars}); cannot shard remaining chunks"
@@ -430,7 +434,7 @@ class LLMTP4Stage:
             decl_fit = budget.fit_text(
                 declaration_doc,
                 limits,
-                reserve=code_reserve,
+                reserve=code_reserve + marker_chars,
                 minimum=0,
             )
             if decl_fit.truncated:
@@ -438,7 +442,7 @@ class LLMTP4Stage:
                     "llm_tp4: declaration document truncated to fit the prompt "
                     f"budget ({len(declaration_doc)} -> {len(decl_fit.text)} chars)"
                 )
-                declaration_doc = decl_fit.text
+                declaration_doc = f"{decl_fit.text}{_TP4_DECLARATION_MARKER}"
                 values = _prompt_values(declaration_doc, code_files)
 
         return await run_prompt_batches(

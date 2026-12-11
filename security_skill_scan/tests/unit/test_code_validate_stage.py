@@ -10,7 +10,8 @@ Coverage:
   ``make_validator_finding`` (severity-preservation contract §9.0.1).
 - Map-reduce sharding:
   - Multiple findings across multiple batches when budget exceeded.
-  - Single oversized finding forms its own batch — **never truncated**.
+  - Single oversized finding forms its own batch; if the rendered prompt still
+    exceeds the budget, it is degraded instead of sent over budget.
   - Batches are sent concurrently (``max_concurrency`` respected).
 - Schema validation: malformed LLM entries dropped (with warning), never abort.
 - JSON parsing tolerates markdown fences + leading/trailing prose.
