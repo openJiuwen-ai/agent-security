@@ -36,6 +36,7 @@ __all__ = [
     "creds_prefix",
     "handover_request_key",
     "handover_request_prefix",
+    "check_node_id",
     "check_segment",
     "prefix_upper_bound",
     "proxy_key_from_cred_key",
@@ -43,6 +44,7 @@ __all__ = [
     "record_key",
     "records_prefix",
     "rotation_key",
+    "schema_key",
 ]
 
 #: The subtree of pending DEK handover requests.
@@ -95,6 +97,19 @@ def check_segment(value: str, what: str) -> str:
     return value
 
 
+def check_node_id(node_id: str) -> str:
+    """Reject a node id that would break out of its key segment.
+
+    A node id is one path segment and one etcd key component: a slash
+    nests it under another subtree, whitespace makes it ambiguous in
+    logs and CLI output, and a NUL truncates it in some clients.
+    """
+    value = check_segment(node_id, "node id")
+    if any(ch.isspace() for ch in value):
+        raise InvalidValueError(f"node id must not contain whitespace: {node_id!r}")
+    return value
+
+
 def cred_key(ns: str, proxy_key: str) -> str:
     """The etcd key under which the credential record for a proxy key lives."""
     return posixpath.join(
@@ -118,6 +133,11 @@ def rotation_key(ns: str) -> str:
     acquired by ``acquire_rotation_lock`` is held on this key.
     """
     return posixpath.join(KEYSPACE_PREFIX, check_segment(ns, "namespace"), "rotation")
+
+
+def schema_key(ns: str) -> str:
+    """The cluster-wide schema watermark for a namespace."""
+    return posixpath.join(KEYSPACE_PREFIX, check_segment(ns, "namespace"), "schema")
 
 
 def record_key(ns: str, record_id: str) -> str:
@@ -172,7 +192,7 @@ def handover_request_key(ns: str, node_id: str, nonce: str) -> str:
         KEYSPACE_PREFIX,
         check_segment(ns, "namespace"),
         HANDOVER_REQ_SEGMENT,
-        check_segment(node_id, "node id"),
+        check_node_id(node_id),
         check_segment(nonce, "handover nonce"),
     )
 

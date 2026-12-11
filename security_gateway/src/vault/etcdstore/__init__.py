@@ -116,6 +116,7 @@ from .keys import (
     record_key,
     records_prefix,
     rotation_key,
+    schema_key,
 )
 from .lock import (
     ROTATION_STATE_ABORTED,
@@ -294,6 +295,7 @@ __all__ = [
     "remap_compacted",
     "renew_presence",
     "rotation_key",
+    "schema_key",
     "rotation_lock_held",
     "rotation_marker_key",
     "rotation_marker_prefix",

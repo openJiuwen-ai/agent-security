@@ -40,6 +40,8 @@ from .errors import InvalidValueError, NotFoundError, remap_compacted
 from .keys import (
     HANDOVER_REQ_SEGMENT,
     KEYSPACE_PREFIX,
+    check_node_id,
+    check_segment,
     handover_request_key,
     handover_request_prefix,
 )
@@ -71,7 +73,11 @@ _MAX_INT64 = 2**63 - 1
 
 def handover_sealed_key(ns: str, node_id: str, nonce: str) -> str:
     """The key under which the holder's answer to one request lives."""
-    return f"{KEYSPACE_PREFIX}{ns}/{HANDOVER_SEALED_SEGMENT}{node_id}/{nonce}"
+    return (
+        f"{KEYSPACE_PREFIX}{check_segment(ns, 'namespace')}/"
+        f"{HANDOVER_SEALED_SEGMENT}{check_node_id(node_id)}/"
+        f"{check_segment(nonce, 'handover nonce')}"
+    )
 
 
 def encode_generation(dek_version: int, sealed: bytes) -> bytes:

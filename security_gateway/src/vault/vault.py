@@ -28,6 +28,7 @@ and the data directory's own check in :mod:`.datadir`.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
@@ -712,6 +713,7 @@ class Vault(AuthorityMixin):
 
     def get(self, record_id: str) -> Record:
         """Load a record by record_id."""
+        self._ensure_open()
         if not record_id:
             raise InvalidRecordError("record_id is empty")
         self._cache_check()
@@ -748,6 +750,7 @@ class Vault(AuthorityMixin):
         raise AssertionError("unreachable")
 
     def _get_many(self, ids: list[str]) -> dict[str, Record]:
+        self._ensure_open()
         if any(not record_id for record_id in ids):
             raise InvalidRecordError("id is empty")
         self._cache_check()
@@ -799,6 +802,7 @@ class Vault(AuthorityMixin):
         records' plaintext fields; the encrypted ones are omitted, so a
         listing never decrypts anything.
         """
+        self._ensure_open()
         rows = list_records(self.db, prefix)
         out: list[Entry] = []
         for row in rows:
@@ -826,6 +830,7 @@ class Vault(AuthorityMixin):
         moved. Passing every field is therefore a record-level CAS; the
         version itself stays internal and is never exposed.
         """
+        self._ensure_open()
         if rec is None:
             raise InvalidRecordError("record is nil")
         if not rec.id:
@@ -981,7 +986,7 @@ class Vault(AuthorityMixin):
                 )
         cur = self.keys.cur()
         if cur is None:
-            raise ClosedError("the store has no key", whole=True)
+            raise StoreNotReadyError("the store has no key")
         return cur, int(cur.version)
 
     def _put_local(
@@ -1181,6 +1186,7 @@ class Vault(AuthorityMixin):
         :meth:`put`; a mismatch refuses the delete with
         :class:`ConflictError`.
         """
+        self._ensure_open()
         if not record_id:
             raise InvalidRecordError("record_id is empty")
         self._validate_expected(expected)
@@ -1219,6 +1225,7 @@ class Vault(AuthorityMixin):
 
     def status(self) -> Status:
         """The store's current state."""
+        self._ensure_open()
         digest = self._schema.hash()
         status = Status(
             schema_version=self._schema.version,
@@ -1254,6 +1261,11 @@ class Vault(AuthorityMixin):
         status.dek_version = target
         status.straggler_count = count_stragglers(self.db, target)
         return status
+
+    def _ensure_open(self) -> None:
+        """Refuse to touch SQLite after ``close()`` with a vault error."""
+        if self._closed:
+            raise ClosedError()
 
     def close(self) -> None:
         """Release the store's resources and zero its key material."""
@@ -1484,7 +1496,7 @@ class Vault(AuthorityMixin):
     def _encrypt_with(self, snap: KeySnapshot, plaintext: bytes) -> bytes:
         """Seal a value under a given key snapshot."""
         if snap is None:
-            raise ClosedError("the store has no key", whole=True)
+            raise StoreNotReadyError("the store has no key")
         return encrypt_credential(snap.mode, snap.dek_bytes(), plaintext)
 
     def _decrypt_for(self, version: int, blob: bytes) -> bytes:
@@ -1544,6 +1556,7 @@ class Vault(AuthorityMixin):
 
     def reload_snapshot(self) -> None:
         """Replace the key snapshot with one read from the store, unconditionally."""
+        self._ensure_open()
         with self._reload_lock:
             mgr, _km = load_snapshot(self.db, self.secrets_dir)
             self.keys.replace(mgr.cur(), mgr.prev(), mgr.pend())
@@ -1555,6 +1568,7 @@ class Vault(AuthorityMixin):
         behind can now rotate without waiting for the background wrap
         loop to hand it the newer key.
         """
+        self._ensure_open()
         missing_authority = (
             self.authority is None
             or self._etcd_cfg is None
@@ -1676,6 +1690,12 @@ class Vault(AuthorityMixin):
             s = parse_schema(e.definition)
             registry[e.version] = s
 
+        if self.authority is not None:
+            self.validate_cluster_schema(
+                declared, entries, registry, declared_hash
+            )
+            return
+
         if not entries:
             canonical = declared.canonical_json()
             insert_schema_entry(
@@ -1715,6 +1735,140 @@ class Vault(AuthorityMixin):
                 f"is v{declared.version}; schema upgrades are not supported"
             )
 
+        self._schemas = registry
+        self._schema = declared
+        self._fields = declared.field_lookup()
+
+    def validate_cluster_schema(
+        self,
+        declared: Schema,
+        entries: list[SchemaEntry],
+        registry: dict[int, Schema],
+        declared_hash: bytes,
+    ) -> None:
+        """Check the namespace-wide schema watermark, creating it once.
+
+        A new node's local database is empty, so validating only the
+        local SQLite would let it accept a newer schema while the rest of
+        the cluster still holds older records. The watermark is the
+        cluster's declared schema; every node compares against it.
+        """
+        from .etcdstore.keys import schema_key
+        from .etcdstore.protocol import PutOp, compare_create
+
+        # The watermark is an extra cluster constraint, not a replacement
+        # for the local invariants: a local store newer than the declared
+        # schema must not be silently downgraded, and an older one must
+        # not be silently upgraded.
+        if entries:
+            latest = entries[-1]
+            if latest.version > declared.version:
+                raise SchemaMismatchError(
+                    f"the local store is schema v{latest.version}, but the "
+                    f"declared schema is v{declared.version}; the data is newer "
+                    "than the code"
+                )
+            if latest.version != declared.version:
+                raise SchemaMismatchError(
+                    f"the local store is schema v{latest.version}, but the "
+                    f"declared schema is v{declared.version}; schema upgrades "
+                    "are not supported"
+                )
+            if latest.hash != declared_hash:
+                raise SchemaMismatchError(
+                    f"the local store's schema v{latest.version} does not match "
+                    "the declared schema"
+                )
+
+        kv = self.authority.store.kv
+        key = schema_key(self.authority.ns)
+        payload = json.dumps(
+            {
+                "version": declared.version,
+                "hash": declared_hash.hex(),
+                "definition": declared.canonical_json().decode("utf-8"),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+
+        found = kv.get(key)
+        if found is None:
+            if entries:
+                latest = entries[-1]
+                if (
+                    latest.version != declared.version
+                    or latest.hash != declared_hash
+                ):
+                    raise SchemaMismatchError(
+                        f"the local store is schema v{latest.version}, but the "
+                        f"declared schema is v{declared.version}; schema upgrades "
+                        "are not supported"
+                    )
+                payload = json.dumps(
+                    {
+                        "version": latest.version,
+                        "hash": latest.hash.hex(),
+                        "definition": latest.definition,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            else:
+                records, _ = self.authority.store.list_records(limit=1)
+                if records:
+                    cluster_version = int(records[0].entry.schema_version)
+                    if cluster_version != declared.version:
+                        raise SchemaMismatchError(
+                            f"the cluster holds records written with schema "
+                            f"v{cluster_version}, but the declared schema is "
+                            f"v{declared.version}; schema upgrades are not supported"
+                        )
+            created = kv.transaction([compare_create(key)], [PutOp(key, payload)])
+            if not created.succeeded:
+                found = kv.get(key)
+            else:
+                found = None
+
+        if found is not None:
+            try:
+                stored = json.loads(found.value)
+                stored_version = int(stored["version"])
+                stored_hash = str(stored["hash"])
+            except (ValueError, KeyError, TypeError) as exc:
+                raise SchemaMismatchError(
+                    f"the cluster's schema watermark is not readable: {exc}"
+                ) from exc
+            if stored_version != declared.version:
+                raise SchemaMismatchError(
+                    f"the cluster is on schema v{stored_version}, but the declared "
+                    f"schema is v{declared.version}; schema upgrades are not supported"
+                )
+            if stored_hash != declared_hash.hex():
+                raise SchemaMismatchError(
+                    f"the cluster's schema v{stored_version} does not match the "
+                    "declared schema; the schema changed without its version being bumped"
+                )
+            if (
+                declared.version in registry
+                and registry[declared.version].hash() != declared_hash
+            ):
+                raise SchemaMismatchError(
+                    f"the local store's schema v{declared.version} does not match "
+                    "the declared schema"
+                )
+
+        local_versions = {entry.version for entry in read_schema_entries(self.db)}
+        if declared.version not in local_versions:
+            insert_schema_entry(
+                self.db,
+                SchemaEntry(
+                    version=declared.version,
+                    hash=declared_hash,
+                    definition=declared.canonical_json().decode("utf-8"),
+                ),
+            )
+        registry[declared.version] = declared
         self._schemas = registry
         self._schema = declared
         self._fields = declared.field_lookup()
