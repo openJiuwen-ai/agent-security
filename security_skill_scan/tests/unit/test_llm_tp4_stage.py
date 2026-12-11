@@ -1103,6 +1103,26 @@ class TestTP4EstimateUsesRenderedPrompt:
 
 class TestTP4BudgetBoundaries:
     @pytest.mark.asyncio
+    async def test_huge_declaration_leaves_code_budget(
+        self, make_chunk: Any
+    ) -> None:
+        chunk = make_chunk(content="code\n" * 1_200)
+        ctx = _budget_ctx({"evil.py": [chunk]}, skill_md="D" * 40_000)
+        llm = _budget_llm('{"mismatch": false, "confidence": 0.9}')
+        stage = LLMTP4Stage()
+        setattr(stage, "_llm", llm)
+
+        await stage.run(ctx, upstream={}, max_chars_per_batch=20_000)
+
+        calls = _budget_calls(llm)
+        assert calls
+        assert all(
+            len(call.kwargs["system"]) + len(call.kwargs["user"]) <= 20_000
+            for call in calls
+        )
+        assert any("declaration document truncated" in w for w in ctx.warnings)
+
+    @pytest.mark.asyncio
     async def test_exact_budget_calls_model(self) -> None:
         stage = _BudgetTP4Stage()
         chunk = _budget_chunk("x" * 50)

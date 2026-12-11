@@ -154,9 +154,25 @@ async def run_prompt_batches(
     if plan.fits:
         return await scan_batch(list(chunks), ctx, **scan_kwargs)
 
-    minimum = min(1_000, max(1, budget.max_chars // 4))
-    real_budget = max(0, budget.max_chars - budget.length(split_values) - 512)
-    minimum = max(1, min(minimum, real_budget))
+    real_budget = budget.max_chars - budget.length(split_values) - 512
+    if real_budget <= 0:
+        ctx.warnings.append(
+            f"{stage_name}: fixed prompt consumes the whole budget "
+            f"({budget.max_chars}); cannot shard remaining chunks"
+        )
+        log.warning(
+            f"{log_prefix}_budget_exhausted",
+            stage=stage_name,
+            total=plan.total,
+            budget=budget.max_chars,
+        )
+        return [
+            prompt_over_budget_finding(
+                stage_name, [], plan.total, budget.max_chars
+            )
+        ]
+
+    minimum = min(1_000, max(1, budget.max_chars // 4), real_budget)
     body_budget = budget.remaining(split_values, reserve=512, minimum=minimum)
     sharded: list[FileChunk] = []
     for chunk in chunks:

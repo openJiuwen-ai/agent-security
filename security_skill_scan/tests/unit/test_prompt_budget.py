@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import random
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
-from security_skill_scan.stages.helpers.dedup import dedup_findings
 from security_skill_scan.core.types import FileChunk
+from security_skill_scan.stages.helpers.dedup import dedup_findings
 from security_skill_scan.stages.helpers.prompt_batches import (
     prompt_over_budget_finding,
+    run_prompt_batches,
 )
 from security_skill_scan.stages.helpers.prompt_budget import (
     PromptBudget,
@@ -124,6 +127,34 @@ class TestPromptBudget:
         assert "[CONTENT TRUNCATED]" in rendered
         assert budget.length({"<<<FILES>>>": rendered}) <= 1_000
 
+
+
+class TestRunPromptBatchesBudgetExhaustion:
+    @staticmethod
+    async def test_fixed_prompt_exhausting_budget_returns_one_gap() -> None:
+        ctx = SimpleNamespace(warnings=[])
+        scan_batch = AsyncMock(return_value=[])
+        budget = PromptBudget("x" * 100, "<<<FILES>>>", 50)
+
+        findings = await run_prompt_batches(
+            stage_name="llm_test",
+            ctx=ctx,  # type: ignore[arg-type]
+            chunks=[FileChunk("a.py", 1, 1, True, "a")],
+            budget=budget,
+            values={"<<<FILES>>>": ""},
+            split_values={"<<<FILES>>>": ""},
+            scan_batch=scan_batch,
+            scan_kwargs={},
+            max_concurrency=1,
+            log_prefix="llm_test",
+            truncate_marker="[TRUNCATED]",
+        )
+
+        scan_batch.assert_not_awaited()
+        assert len(findings) == 1
+        assert findings[0].rule_id == "coverage_gap.llm_test.prompt_over_budget"
+        assert len(ctx.warnings) == 1
+        assert "cannot shard" in ctx.warnings[0]
 
 
 class TestPromptPlan:

@@ -441,11 +441,8 @@ class TestSizeGuard:
         gap = findings[0]
         assert gap.rule_id == f"coverage_gap.{stage.name}.prompt_over_budget"
         assert gap.category == "coverage-gap"
-        assert "skipped" in (gap.evidence or "")
-        assert any(
-            "skipped" in warning and file_path in warning
-            for warning in ctx.warnings
-        )
+        assert "exceeds" in (gap.evidence or "")
+        assert any("consumes the whole budget" in warning for warning in ctx.warnings)
 
     @pytest.mark.asyncio
     async def test_custom_budget_raises_threshold(self, make_chunk: Any) -> None:
@@ -1269,7 +1266,7 @@ class TestDiscoveryBudgetBoundaries:
         await stage.run(ctx, upstream={}, max_chars_per_batch=max_chars)
 
         assert _budget_calls(llm) == []
-        assert any("skipped" in warning for warning in ctx.warnings)
+        assert any("cannot shard" in warning for warning in ctx.warnings)
 
     @pytest.mark.asyncio
     async def test_repeated_placeholder_cannot_bypass_the_guard(self) -> None:

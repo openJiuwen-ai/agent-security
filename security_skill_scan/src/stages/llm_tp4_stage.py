@@ -407,7 +407,11 @@ class LLMTP4Stage:
         # (it is the "promise" side); the shared runner splits code chunks and
         # performs the map-reduce.
         if not budget.plan(values).fits:
-            decl_fit = budget.fit_text(declaration_doc, reserve=512)
+            decl_fit = budget.fit_text(
+                declaration_doc,
+                _prompt_values("", ""),
+                reserve=512 + 1_000,
+            )
             if decl_fit.truncated:
                 ctx.warnings.append(
                     "llm_tp4: declaration document truncated to fit the prompt "

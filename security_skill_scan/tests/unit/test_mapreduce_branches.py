@@ -400,18 +400,19 @@ class TestDiscoveryShardingBranches:
         assert any("LLM call failed" in w for w in ctx.warnings)
 
     @pytest.mark.asyncio
-    async def test_batch_fallback_warns_without_a_coverage_gap(self) -> None:
+    async def test_batch_fallback_emits_coverage_gap_when_budget_exhausted(
+        self,
+    ) -> None:
         stage = LLMDiscoveryCodeStage()
         setattr(stage, "_llm", _llm("[]"))
         ctx = _discovery_ctx({"big.py": [_chunk("x" * 3000, "big.py")]})
 
         findings = await stage.run(ctx, upstream={}, max_chars_per_batch=9000)
 
-        assert not [
-            f for f in findings if f.rule_id.startswith("coverage_gap.")
-        ]
-        assert not any("omitted" in w for w in ctx.warnings)
-        assert all(len(c.kwargs["user"]) <= 9000 for c in cast(AsyncMock, getattr(stage, "_llm").chat).await_args_list)
+        assert len(findings) == 1
+        assert findings[0].rule_id == "coverage_gap.llm_discovery_code.prompt_over_budget"
+        assert any("cannot shard" in w for w in ctx.warnings)
+        assert not cast(AsyncMock, getattr(stage, "_llm").chat).await_args_list
 
 
 # ─── LLM TP4 sharding / declaration / reduce ───────────────────────────────
@@ -422,7 +423,7 @@ class TestTP4ShardingBranches:
     async def test_declaration_truncation_warns_and_still_scans(self) -> None:
         system, template = _load_prompt("tp4.txt")
         fixed = len(system) + len(template)
-        max_chars = fixed + 1000
+        max_chars = fixed + 5000
         skill_md = "HEAD" + "x" * 5000 + "TAIL"
 
         stage = LLMTP4Stage()
@@ -455,7 +456,9 @@ class TestTP4ShardingBranches:
         assert not [f for f in findings if f.rule_id.startswith("coverage_gap.")]
 
     @pytest.mark.asyncio
-    async def test_batch_fallback_warns_without_a_coverage_gap(self) -> None:
+    async def test_batch_fallback_emits_coverage_gap_when_budget_exhausted(
+        self,
+    ) -> None:
         system, template = _load_prompt("tp4.txt")
         fixed = len(system) + len(template)
         max_chars = fixed + 1000
