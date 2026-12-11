@@ -1096,7 +1096,7 @@ class TestTP4BudgetBoundaries:
         ctx = _budget_ctx({"a.py": [chunk]})
 
         max_chars = len(system) + len("u") - 1
-        await stage.scan_batch(
+        findings = await stage.scan_batch(
             [chunk],
             ctx,
             llm,
@@ -1108,6 +1108,11 @@ class TestTP4BudgetBoundaries:
         )
 
         assert _budget_calls(llm) == []
+        assert len(findings) == 1
+        gap = findings[0]
+        assert gap.rule_id == "coverage_gap.llm_tp4.prompt_over_budget"
+        assert gap.category == "coverage-gap"
+        assert "skipped" in (gap.evidence or "")
         assert any("skipped" in warning for warning in ctx.warnings)
 
     @pytest.mark.asyncio

@@ -75,6 +75,7 @@ from security_skill_scan.core.stages import UpstreamFindings
 from security_skill_scan.core.types import FileChunk, Finding, SkillContext
 from security_skill_scan.stages.helpers.dedup import dedup_findings
 from security_skill_scan.stages.helpers.prompt_batches import (
+    prompt_over_budget_finding,
     run_prompt_batches,
     send_prompt_batch,
 )
@@ -384,7 +385,7 @@ class _DiscoveryRunMixin:
         max_chars: int,
     ) -> list[Finding]:
         """Scan one map batch and return its findings (plus any gap)."""
-        raw = await send_prompt_batch(
+        result = await send_prompt_batch(
             stage_name=self.name,
             ctx=ctx,
             llm=llm,
@@ -395,6 +396,16 @@ class _DiscoveryRunMixin:
             log_prefix="llm_discovery",
             truncate_marker="[CONTENT TRUNCATED]",
         )
+        if result.skipped:
+            return [
+                prompt_over_budget_finding(
+                    self.name,
+                    batch,
+                    result.total,
+                    result.max_chars,
+                )
+            ]
+        raw = result.text
         if raw is None:
             return []
 

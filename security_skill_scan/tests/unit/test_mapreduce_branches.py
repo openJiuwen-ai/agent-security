@@ -38,7 +38,6 @@ from security_skill_scan.stages.llm_tp4_stage import LLMTP4Stage, _load_prompt
 from security_skill_scan.stages.llm_validate_stage import (
     LLMValidateStage,
     _compute_input_size,
-    _render_findings_block,
     _source_slices,
 )
 
@@ -549,11 +548,31 @@ class TestValidateBatchingBranches:
         finding = _finding("r1", file_path=None, line_number=None)
         skill = "# small"
         stage = LLMValidateStage()
-        fixed = _fixed_prompt_len(stage)
-        findings_block = _render_findings_block([finding])
-        # Keep enough room for SKILL.md + findings, but not for the AST
-        # section, so the stage must drop AST first.
-        max_chars = fixed + len(skill) + len(findings_block) - 200
+        # Measure the real rendered prompt without AST, then leave only a
+        # tiny margin.  The AST section must push the same prompt over budget.
+        measure_llm = _llm(
+            json.dumps(
+                [
+                    {
+                        "rule_id": "r1",
+                        "verdict": "AGREE",
+                        "severity": "critical",
+                        "confidence": 0.9,
+                        "reason": "ok",
+                    }
+                ]
+            )
+        )
+        measure_stage = LLMValidateStage()
+        setattr(measure_stage, "_llm", measure_llm)
+        await measure_stage.run(
+            ctx=_validate_ctx(skill_md=skill),
+            upstream={"llm_tp4": [finding], "regex_txt": []},
+            max_chars_per_batch=10_000_000,
+        )
+        call = cast(AsyncMock, measure_llm.chat).await_args
+        assert call is not None
+        max_chars = len(call.kwargs["system"]) + len(call.kwargs["user"]) + 10
 
         ast_chunk = _chunk("print(1)\n", "a.py")
         ast_chunk.ast_summary = {

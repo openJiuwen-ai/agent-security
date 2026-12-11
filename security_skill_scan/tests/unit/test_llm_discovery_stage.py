@@ -420,7 +420,7 @@ class TestSizeGuard:
 
         ``fit_parts_to_budget`` can remove every file and still leave the
         rendered system + user prompt over budget.  The final guard must
-        skip that batch and retain a coverage warning.
+        skip that batch and emit a coverage-gap finding.
         """
         chunk = make_chunk(
             file_path=file_path,
@@ -436,8 +436,12 @@ class TestSizeGuard:
         findings = await stage.run(ctx, upstream={}, max_chars_per_batch=8_000)
 
         chat = cast(AsyncMock, getattr(stage, "_llm").chat)
-        assert findings == []
         assert chat.await_count == 0
+        assert len(findings) == 1
+        gap = findings[0]
+        assert gap.rule_id == f"coverage_gap.{stage.name}.prompt_over_budget"
+        assert gap.category == "coverage-gap"
+        assert "skipped" in (gap.evidence or "")
         assert any(
             "skipped" in warning and file_path in warning
             for warning in ctx.warnings

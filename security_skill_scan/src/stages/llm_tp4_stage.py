@@ -67,6 +67,7 @@ from security_skill_scan.core.logging import get_logger
 from security_skill_scan.core.stages import UpstreamFindings
 from security_skill_scan.core.types import FileChunk, Finding, Severity, SkillContext
 from security_skill_scan.stages.helpers.prompt_batches import (
+    prompt_over_budget_finding,
     run_prompt_batches,
     send_prompt_batch,
 )
@@ -438,7 +439,7 @@ class LLMTP4Stage:
         thresholds: dict[str, float],
     ) -> list[Finding]:
         """Run one TP4 call over a batch and return its mismatch/gap."""
-        raw = await send_prompt_batch(
+        result = await send_prompt_batch(
             stage_name=self.name,
             ctx=ctx,
             llm=llm,
@@ -449,6 +450,16 @@ class LLMTP4Stage:
             log_prefix="llm_tp4",
             truncate_marker="[CODE FILES TRUNCATED]",
         )
+        if result.skipped:
+            return [
+                prompt_over_budget_finding(
+                    self.name,
+                    batch,
+                    result.total,
+                    result.max_chars,
+                )
+            ]
+        raw = result.text
         if raw is None:
             return []
 

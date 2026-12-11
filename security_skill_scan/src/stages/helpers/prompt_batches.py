@@ -8,6 +8,7 @@ and LLM-call error handling.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from security_skill_scan.core.logging import get_logger
@@ -22,6 +23,44 @@ log = get_logger(__name__)
 BatchScanner = Callable[..., Awaitable[list[Finding]]]
 
 
+@dataclass(frozen=True)
+class PromptBatchResult:
+    """Outcome of one budgeted prompt call."""
+
+    text: str | None
+    skipped: bool = False
+    total: int = 0
+    max_chars: int = 0
+
+
+def prompt_over_budget_finding(
+    stage_name: str,
+    batch: Sequence[FileChunk],
+    total: int,
+    max_chars: int,
+) -> Finding:
+    """Report a batch that was skipped because its prompt cannot fit."""
+    labels = ", ".join(
+        f"{chunk.file_path}:{chunk.start_line}-{chunk.end_line}"
+        for chunk in batch
+    )
+    return Finding(
+        rule_id=f"coverage_gap.{stage_name}.prompt_over_budget",
+        severity="low",
+        confidence=1.0,
+        evidence=(
+            f"prompt size {total} exceeds budget {max_chars}; "
+            f"skipped {len(batch)} file block(s): {labels}"
+        ),
+        risk_point=(
+            "Files were not analyzed because the prompt could not fit "
+            "the configured budget"
+        ),
+        category="coverage-gap",
+        stage=stage_name,
+    )
+
+
 async def send_prompt_batch(
     *,
     stage_name: str,
@@ -33,7 +72,7 @@ async def send_prompt_batch(
     parts: Sequence[tuple[str, str]],
     log_prefix: str,
     truncate_marker: str,
-) -> str | None:
+) -> PromptBatchResult:
     """Render one batch, enforce its budget, and call the model.
 
     Returns ``None`` when the prompt cannot fit or the LLM call fails; the
@@ -59,7 +98,12 @@ async def send_prompt_batch(
             blocks=len(parts),
             files=labels,
         )
-        return None
+        return PromptBatchResult(
+            text=None,
+            skipped=True,
+            total=plan.total,
+            max_chars=budget.max_chars,
+        )
 
     if plan.status is PromptStatus.TRIMMED:
         ctx.warnings.append(
@@ -76,11 +120,12 @@ async def send_prompt_batch(
         )
 
     try:
-        return await llm.chat(system=system, user=plan.user)
+        text = await llm.chat(system=system, user=plan.user)
     except Exception as exc:
         ctx.warnings.append(f"{stage_name}: LLM call failed: {exc}")
         log.warning(f"{log_prefix}_llm_failed", stage=stage_name, error=str(exc))
-        return None
+        return PromptBatchResult(text=None)
+    return PromptBatchResult(text=text)
 
 
 async def run_prompt_batches(
