@@ -259,6 +259,7 @@ class TestPromptBudgetEndToEnd:
             for call in calls
         )
 
+
 class TestCodeValidatePromptBudgetEndToEnd:
     """The public scan path must bound code_validate prompts too."""
 
