@@ -90,6 +90,9 @@ _PROMPT_DIR = Path(__file__).resolve().parent / "prompts"
 #: Prompt used when the flow does not name one.
 _DEFAULT_PROMPT_FILE = "tp4.txt"
 
+#: Rule id emitted for a declared-vs-actual mismatch.
+_TP4_MISMATCH_RULE_ID = "llm_tp4.declared_mismatch"
+
 _USER_SENTINEL = "<<<USER>>>"
 _SYSTEM_SENTINEL = "<<<SYSTEM>>>"
 
@@ -253,11 +256,12 @@ def _prompt_values(
 
 def reduce_tp4_findings(findings: list[Finding]) -> list[Finding]:
     """Collapse TP4 batches to one mismatch while preserving coverage gaps."""
-    mismatches = [f for f in findings if f.rule_id == LLMTP4Stage._RULE_ID_MISMATCH]
-    others = [f for f in findings if f.rule_id != LLMTP4Stage._RULE_ID_MISMATCH]
+    mismatches = [f for f in findings if f.rule_id == _TP4_MISMATCH_RULE_ID]
+    others = [f for f in findings if f.rule_id != _TP4_MISMATCH_RULE_ID]
     if not mismatches:
         return others
     return [*others, max(mismatches, key=lambda f: f.confidence)]
+
 
 class LLMTP4Stage:
     """Async validator that cross-checks discovery findings vs the declaration.
@@ -297,7 +301,7 @@ class LLMTP4Stage:
 
     #: Rule ID emitted on a confirmed mismatch.  Mirrors the original stub's
     #: documented contract so downstream consumers don't break.
-    _RULE_ID_MISMATCH: ClassVar[str] = "llm_tp4.declared_mismatch"
+    _RULE_ID_MISMATCH: ClassVar[str] = _TP4_MISMATCH_RULE_ID
 
     def __init__(self) -> None:
         self._llm: LLMClient | None = None

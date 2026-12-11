@@ -744,6 +744,7 @@ class TestShardingDesign:
         assert len(result) == len(findings)
         assert all(f.verdict == "uncertain" for f in result)
         assert sum("fixed prompt" in w for w in ctx.warnings) == 1
+
     @pytest.mark.asyncio
     async def test_rendered_prompt_boundary_accepts_exact_budget(
         self, make_finding: Any, make_chunk: Any
