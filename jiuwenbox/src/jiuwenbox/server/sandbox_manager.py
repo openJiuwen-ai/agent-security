@@ -1921,9 +1921,9 @@ class SandboxManager:
             raise FileNotFoundError(sandbox_path)
         if result.error == "bad_request":
             raise RequestFormatError(result.detail or "invalid search request")
-        if result.error in ("daemon_unavailable", "transport_failure"):
+        if result.error == "search_timeout":
             raise RuntimeUnavailableError(
-                result.detail or "sandbox search IPC unavailable"
+                result.detail or "File search timed out"
             )
         raise SandboxStateError(
             f"Failed to search files in '{sandbox_path}': "
@@ -1947,9 +1947,15 @@ class SandboxManager:
         )
         if result.ok:
             return list(result.items or [])
-        if result.error != "unsupported":
+        if result.error not in (
+            "unsupported",
+            "daemon_unavailable",
+            "transport_failure",
+        ):
             SandboxManager._raise_search_error(result, sandbox_path)
 
+        # ``unsupported`` / ``daemon_unavailable`` / ``transport_failure`` fall
+        # through to the in-sandbox exec fallback, matching list/read/write.
         script = textwrap.dedent(
             """
             import datetime

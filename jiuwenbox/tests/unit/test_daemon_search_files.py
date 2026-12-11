@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -168,6 +169,22 @@ class _NoFallbackManager:
         raise AssertionError("search must not fall back to exec")
 
 
+class _FallbackManager:
+    """Manager stand-in that records the exec fallback call."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def exec_in_sandbox(
+        self,
+        *_args: object,
+        **_kwargs: object,
+    ) -> SimpleNamespace:
+        """Return an empty list for the fallback search script."""
+        self.calls += 1
+        return SimpleNamespace(exit_code=0, stdout="[]", stderr="")
+
+
 @linux_only
 def test_process_search_files_ipc_roundtrip(tmp_path: Path) -> None:
     """The runtime client and daemon handler complete one IPC roundtrip."""
@@ -255,10 +272,12 @@ async def test_manager_maps_limit_exceeded() -> None:
         )
 
 
-@pytest.mark.parametrize("error", ["transport_failure", "daemon_unavailable"])
+@pytest.mark.parametrize(
+    "error", ["unsupported", "transport_failure", "daemon_unavailable"]
+)
 @pytest.mark.asyncio
-async def test_manager_does_not_fallback_on_ipc_failure(error: str) -> None:
-    """IPC failures surface directly instead of re-scanning via exec."""
+async def test_manager_falls_back_on_ipc_failure(error: str) -> None:
+    """IPC/unsupported failures fall back to exec like list/read/write."""
 
     class _FakeRuntime:
         """Runtime stub that returns an IPC failure."""
@@ -269,6 +288,30 @@ async def test_manager_does_not_fallback_on_ipc_failure(error: str) -> None:
         async def search_files(*_args: object, **_kwargs: object) -> RuntimeFileOpResult:
             """Return the configured IPC failure."""
             return RuntimeFileOpResult(ok=False, error=error, detail="ipc down")
+
+    manager = _FallbackManager()
+    result = await SandboxManager._search_files_in_sandbox_tracked(
+        manager, "sandbox", "/root", "*.log", None, _FakeRuntime(),
+    )
+    assert result == []
+    assert manager.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_manager_does_not_fallback_on_search_timeout() -> None:
+    """Search timeouts surface directly instead of re-scanning via exec."""
+
+    class _FakeRuntime:
+        """Runtime stub that returns search_timeout."""
+
+        runtime_name = "process"
+
+        @staticmethod
+        async def search_files(*_args: object, **_kwargs: object) -> RuntimeFileOpResult:
+            """Return a search_timeout file-op result."""
+            return RuntimeFileOpResult(
+                ok=False, error="search_timeout", detail="timed out",
+            )
 
     with pytest.raises(RuntimeUnavailableError):
         await SandboxManager._search_files_in_sandbox_tracked(
@@ -298,14 +341,14 @@ async def test_manager_maps_bad_request_to_request_error() -> None:
         )
 
 
-def test_search_timeout_response_maps_to_transport_failure() -> None:
-    """Daemon timeout responses are not treated as successful searches."""
+def test_search_timeout_response_stays_distinct() -> None:
+    """Daemon timeout responses keep their own error code."""
     runtime = process_runtime.ProcessRuntime.__new__(process_runtime.ProcessRuntime)
     result = runtime._search_files_result_from_response(
         {"ok": False, "error": "search_timeout", "detail": "timed out"},
     )
     assert result.ok is False
-    assert result.error == "transport_failure"
+    assert result.error == "search_timeout"
 
 
 @linux_only

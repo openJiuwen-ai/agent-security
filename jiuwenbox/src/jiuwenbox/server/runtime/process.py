@@ -3835,11 +3835,17 @@ class ProcessRuntime(RuntimeAdapter):
                 error="limit_exceeded",
                 detail=str(response.get("detail") or "File search result limit"),
             )
-        if error in ("search_timeout", "search_cancelled"):
+        if error == "search_timeout":
+            return RuntimeFileOpResult(
+                ok=False,
+                error="search_timeout",
+                detail=str(response.get("detail") or "File search timed out"),
+            )
+        if error == "search_cancelled":
             return RuntimeFileOpResult(
                 ok=False,
                 error="transport_failure",
-                detail=str(response.get("detail") or "File search aborted"),
+                detail=str(response.get("detail") or "File search cancelled"),
             )
         return self._file_op_result_from_response(response)
 
