@@ -34,6 +34,7 @@ import pytest
 from security_gateway.vault import rotate
 from security_gateway.vault.clusterkey.clusterkey import ClusterKeyError
 from security_gateway.vault.errors import KeyMismatchError
+from security_gateway.vault.certificates import NodeCredentials, PeerTrust
 from security_gateway.vault.etcd import EtcdConfig, FencedWriteError
 from security_gateway.vault.etcdstore.errors import NotFoundError as StoreNotFoundError
 from security_gateway.vault.record import Record, Value
@@ -112,9 +113,8 @@ def _etcd_cfg(tmp_path, namespace: str, node_id: str = "vault-test") -> EtcdConf
         endpoints=(_endpoint(),),
         namespace=namespace,
         node_id=node_id,
-        identity_cert_file=cert_file,
-        identity_key_file=key_file,
-        identity_ca_file=cert_file,
+        node=NodeCredentials(cert_file=cert_file, key_file=key_file),
+        trust=PeerTrust(ca_file=cert_file),
         fetch_timeout=3.0,
     )
 

@@ -32,7 +32,7 @@ from __future__ import annotations
 import logging
 import queue
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
 from security_gateway.vault.clusterdek import Anchor, Fingerprint
@@ -41,9 +41,6 @@ from security_gateway.vault.clusterkey.clusterkey import (
 )
 from security_gateway.vault.clusterkey.clusterkey import (
     HeldDEK,
-    Identity,
-    anchor_for,
-    load_identity,
     obtain_pair,
 )
 from security_gateway.vault.clusterkey.handover import (
@@ -56,6 +53,13 @@ from security_gateway.vault.clusterkey.wake import (
     wake,
 )
 
+from .certificates import (
+    Identity,
+    NodeCredentials,
+    PeerTrust,
+    TransportTLS,
+    anchor_for,
+)
 from .errors import InvalidError, KeyMismatchError
 from .keys import AdoptedDEK, KeySnapshot
 
@@ -65,7 +69,6 @@ __all__ = [
     "CLUSTER_WRAP_INTERVAL",
     "VAULT_NAMESPACE_SUFFIX",
     "EtcdConfig",
-    "TLSConfig",
     "cluster_anchor_for",
     "held_deks",
     "load_cluster_identity",
@@ -97,43 +100,22 @@ _ROUND_POLL_SECONDS = 0.25
 # -- the vault's own view of the etcd deployment ---------------------------
 
 
-@dataclass(frozen=True)
-class TLSConfig:
-    """The etcd TLS material the vault presents.
-
-    The certificate the node presents is also the keypair it seals the
-    vault's key with.
-    """
-
-    ca_file: str = ""
-    cert_file: str = ""
-    key_file: str = ""
-
-    def all_set(self) -> bool:
-        """Whether every TLS file was named."""
-        return bool(self.ca_file and self.cert_file and self.key_file)
-
-    def partially_set(self) -> bool:
-        """Whether some, but not all, of the TLS files were named."""
-        named = bool(self.ca_file or self.cert_file or self.key_file)
-        return named and not self.all_set()
-
-    # These two are here because this configuration and the vault's own are
-    # used interchangeably: the runtime builds one of these and the vault's
-    # dialer reads it as its own.
-
-
-@dataclass(frozen=True)
+@dataclass
 class EtcdConfig:
     """The vault's own view of the etcd deployment.
 
     It is *not* the router's platform configuration: the namespace here
-    is the vault's own, and the node id and the pinned certificates are
+    is the vault's own, and the node credentials and trust anchor are
     the ones the vault hands the vault's key over under.
     """
 
     #: The etcd endpoints.
     endpoints: tuple[str, ...] = ()
+
+    #: The wire client: ``"etcd3gw"`` (HTTP/JSON, no protobuf) or
+    #: ``"etcd3"`` (gRPC, needs the protobuf pin). Exactly one is
+    #: installed and this selects it; there is no automatic fallback.
+    client: str = "etcd3gw"
 
     #: The keyspace the vault keeps its records *and* its handover keys in.
     #: It is the operator's namespace plus :data:`VAULT_NAMESPACE_SUFFIX`.
@@ -145,27 +127,21 @@ class EtcdConfig:
     #: The identity this node answers requests under.
     node_id: str = ""
 
-    #: The identity used for the fleet's key handover. Both files are
-    #: required in cluster mode: the transport TLS certificate only
-    #: protects the etcd connection and is never reused as the identity.
-    identity_cert_file: str = ""
-    identity_key_file: str = ""
+    #: The keypair used for the fleet's key handover. It is separate from
+    #: the transport TLS certificate, which only protects the etcd
+    #: connection.
+    node: NodeCredentials = field(default_factory=NodeCredentials)
 
-    #: The CA that signs the fleet's node certificates, separate from the
-    #: transport CA. Exactly one of this and ``trusted_cert_sha256`` must
-    #: name the handover trust anchor.
-    identity_ca_file: str = ""
-
-    #: The SHA-256 fingerprints of the certificates the fleet's key may be
-    #: handed to, when no CA file is configured.
-    trusted_cert_sha256: tuple[str, ...] = ()
+    #: The CA or pins that decide which node certificates may receive the
+    #: vault's key. It is separate from the transport server CA.
+    trust: PeerTrust = field(default_factory=PeerTrust)
 
     #: Bounds how long this node waits for a peer to seal the vault's key
     #: before it gives up, in seconds.
-    fetch_timeout: float = 0.0
+    fetch_timeout: float = 30.0
 
     #: The TLS material, or ``None`` when the deployment has none.
-    tls: TLSConfig | None = None
+    tls: TransportTLS | None = None
 
 
 def vault_namespace(namespace: str) -> str:
@@ -193,35 +169,31 @@ def vault_etcd_config(cfg: Any) -> EtcdConfig:
         dial_timeout = dial_timeout.total_seconds()
     out = EtcdConfig(
         endpoints=tuple(etcd.endpoints or ()),
+        client=getattr(etcd, "client", "etcd3gw") or "etcd3gw",
         namespace=vault_namespace(getattr(etcd, "namespace", "") or ""),
         dial_timeout=dial_timeout,
         node_id=cluster.node_id,
-        trusted_cert_sha256=tuple(cluster.trusted_cert_sha256 or ()),
-        identity_ca_file=getattr(cluster, "identity_ca_file", "") or "",
-        identity_cert_file=getattr(cluster, "identity_cert_file", "") or "",
-        identity_key_file=getattr(cluster, "identity_key_file", "") or "",
+        node=NodeCredentials(
+            cert_file=getattr(cluster, "node_cert_file", "") or "",
+            key_file=getattr(cluster, "node_key_file", "") or "",
+        ),
+        trust=PeerTrust(
+            ca_file=getattr(cluster, "node_ca_file", "") or "",
+            fingerprints=tuple(
+                getattr(cluster, "trusted_peer_fingerprints", ()) or ()
+            ),
+        ),
         fetch_timeout=float(fetch_timeout or 0.0),
     )
     # The TLS material only when there is any: an empty set of paths handed
     # to the client is a FileNotFoundError on "".
-    tls_material = tls is not None and bool(
-        tls.ca_file or tls.cert_file or tls.key_file
-    )
-    if tls_material:
-        out = EtcdConfig(
-            endpoints=out.endpoints,
-            namespace=out.namespace,
-            dial_timeout=out.dial_timeout,
-            node_id=out.node_id,
-            trusted_cert_sha256=out.trusted_cert_sha256,
-            identity_ca_file=out.identity_ca_file,
-            identity_cert_file=out.identity_cert_file,
-            identity_key_file=out.identity_key_file,
-            fetch_timeout=out.fetch_timeout,
-            tls=TLSConfig(
-                ca_file=tls.ca_file or "",
-                cert_file=tls.cert_file or "",
-                key_file=tls.key_file or "",
+    if tls is not None and tls.any_set():
+        out = replace(
+            out,
+            tls=TransportTLS(
+                server_ca_file=tls.server_ca_file or "",
+                client_cert_file=tls.client_cert_file or "",
+                client_key_file=tls.client_key_file or "",
             ),
         )
     return out
@@ -231,16 +203,17 @@ def vault_etcd_config(cfg: Any) -> EtcdConfig:
 
 
 def load_cluster_identity(cfg: EtcdConfig) -> Identity:
-    """Read this node's wrapping keypair from its configured identity certificate."""
-    cert_file = cfg.identity_cert_file
-    key_file = cfg.identity_key_file
-    if not cert_file or not key_file:
+    """Read this node's wrapping keypair from its configured node certificate."""
+    has_cert = bool(cfg.node.cert_file or cfg.node.cert_pem)
+    has_key = bool(cfg.node.key_file or cfg.node.key_pem)
+    if not has_cert or not has_key:
         raise InvalidError(
-            "vault: cluster mode needs an explicit node identity: set both "
-            "etcd.identity_cert_file and etcd.identity_key_file; the etcd "
-            "client certificate is transport security, not the node's identity"
+            "vault: cluster mode needs an explicit node identity: provision a "
+            "node_identity record, or set both cluster.node_cert_file and "
+            "cluster.node_key_file; the etcd client certificate is transport "
+            "security, not the node's identity"
         )
-    identity = load_identity(cfg.node_id, cert_file, key_file)
+    identity = cfg.node.load(cfg.node_id)
     _log.info(
         "cluster identity ready",
         extra={
@@ -259,13 +232,13 @@ def cluster_anchor_for(cfg: EtcdConfig) -> Anchor | None:
     no way to tell a peer from an attacker, so the node refuses to start
     rather than quietly handing its key to anyone who can reach etcd.
     """
-    ca_file = (cfg.identity_ca_file or "").strip()
-    pins = list(cfg.trusted_cert_sha256 or [])
+    ca_file = (cfg.trust.ca_file or "").strip()
+    pins = list(cfg.trust.fingerprints or ())
     if ca_file == "" and not pins:
         raise InvalidError(
-            "vault: cluster mode needs either etcd.identity_ca_file or "
-            "etcd.trusted_cert_sha256; the handover must know which node "
-            "certificates it may trust"
+            "vault: cluster mode needs either cluster.node_ca_file or "
+            "cluster.trusted_peer_fingerprints; the handover must know which "
+            "node certificates it may trust"
         )
     anchor = anchor_for(ca_file, pins)
     if anchor is None:
@@ -274,7 +247,7 @@ def cluster_anchor_for(cfg: EtcdConfig) -> Anchor | None:
         raise InvalidError("vault: cluster mode has no usable trust anchor")
     if anchor.pins_take_over() and anchor.has_ca():
         _log.warning(
-            "both etcd.identity_ca_file and cluster.trusted_cert_sha256 are set; "
+            "both cluster.node_ca_file and cluster.trusted_peer_fingerprints are set; "
             "the pin list alone decides which certificates the vault's key is "
             "handed to, and the CA is not consulted",
             extra={"pinned_certificates": len(pins)},

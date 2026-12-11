@@ -35,7 +35,12 @@ from security_gateway.vault import (
     VaultError,
 )
 from security_gateway.vault.clusterdek import Fingerprint
-from security_gateway.vault.etcd import EtcdConfig, EtcdTLSConfig
+from security_gateway.vault.certificates import (
+    NodeCredentials,
+    PeerTrust,
+    TransportTLS,
+)
+from security_gateway.vault.etcd import EtcdConfig
 
 ETCD = "/tmp/etcd-deb/usr/bin/etcd"
 
@@ -187,14 +192,15 @@ def test_the_authority_works_over_mtls(tls_etcd, tmp_path):
             endpoints=(tls_etcd["endpoint"],),
             namespace=namespace,
             node_id="node-a",
-            tls=EtcdTLSConfig(
-                ca_file=tls_etcd["ca"],
-                cert_file=cert,
-                key_file=key,
+            tls=TransportTLS(
+                server_ca_file=tls_etcd["ca"],
+                client_cert_file=cert,
+                client_key_file=key,
             ),
-            identity_cert_file=cert,
-            identity_key_file=key,
-            trusted_cert_sha256=(tls_etcd["pin"],),
+            node=NodeCredentials(cert_file=cert, key_file=key),
+            trust=PeerTrust(
+                ca_file="", fingerprints=(tls_etcd["pin"],)
+            ),
             fetch_timeout=2.0,
         ),
     )
@@ -214,23 +220,27 @@ def test_a_client_without_the_trusted_ca_is_refused(tls_etcd, tmp_path):
             endpoints=(tls_etcd["endpoint"],),
             namespace=namespace,
             node_id="node-a",
-            tls=EtcdTLSConfig(
-                ca_file=tls_etcd["ca"],
+            tls=TransportTLS(
+                server_ca_file=tls_etcd["ca"],
+                client_cert_file=tls_etcd["client_cert"],
+                client_key_file=tls_etcd["client_key"],
+            ),
+            node=NodeCredentials(
                 cert_file=tls_etcd["client_cert"],
                 key_file=tls_etcd["client_key"],
             ),
-            identity_cert_file=tls_etcd["client_cert"],
-            identity_key_file=tls_etcd["client_key"],
-            trusted_cert_sha256=(tls_etcd["pin"],),
+            trust=PeerTrust(
+                ca_file="", fingerprints=(tls_etcd["pin"],)
+            ),
             fetch_timeout=0.5,
         ),
     )
     # A wrong CA is not a valid certificate chain; the client must not fall
     # back to plaintext.
-    config.etcd.tls = EtcdTLSConfig(
-        ca_file=str(tmp_path / "missing-ca.pem"),
-        cert_file=tls_etcd["client_cert"],
-        key_file=tls_etcd["client_key"],
+    config.etcd.tls = TransportTLS(
+        server_ca_file=str(tmp_path / "missing-ca.pem"),
+        client_cert_file=tls_etcd["client_cert"],
+        client_key_file=tls_etcd["client_key"],
     )
     with pytest.raises(VaultError):
         Vault.open(config, _schema()).close()

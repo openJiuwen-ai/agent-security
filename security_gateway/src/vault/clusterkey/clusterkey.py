@@ -34,15 +34,13 @@ import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
 
-from cryptography import x509
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ec
 
 from security_gateway.crypto import DEK_SIZE
 
-from ..clusterdek import Anchor, new_anchor, public_key_of
+from ..certificates import Identity, anchor_for, load_identity
+from ..clusterdek import Anchor
 
 __all__ = [
     "DEFAULT_FETCH_TIMEOUT",
@@ -116,27 +114,6 @@ class Config:
     fetch_timeout: float = DEFAULT_FETCH_TIMEOUT
 
 
-@dataclass(frozen=True)
-class Identity:
-    """A node's wrapping keypair.
-
-    It is the keypair the node presents to the authority, loaded from
-    the etcd client certificate rather than generated.
-    """
-
-    #: The identity this node answers requests under.
-    node_id: str = ""
-
-    #: The private half. It never leaves this process.
-    private: ec.EllipticCurvePrivateKey | None = None
-
-    #: The public half.
-    public: ec.EllipticCurvePublicKey | None = None
-
-    #: The client certificate the roster vouches for.
-    cert: x509.Certificate | None = None
-
-
 #: ``AdoptFunc`` is called with a generation of the fleet's key that is
 #: newer than the one the caller holds.
 #:
@@ -161,54 +138,6 @@ class HeldDEK:
 
     #: The generation it belongs to.
     generation: int = 0
-
-
-def load_identity(node_id: str, cert_file: str, key_file: str) -> Identity:
-    """Read a node's wrapping keypair from its client certificate."""
-    if not cert_file or not key_file:
-        raise ValueError(
-            "clusterkey: a client certificate and key are required to seal the fleet's key to this node"
-        )
-    try:
-        cert_pem = Path(cert_file).read_bytes()
-    except OSError as exc:
-        raise ValueError(f"clusterkey: load the client keypair: {exc}") from exc
-    try:
-        key_pem = Path(key_file).read_bytes()
-    except OSError as exc:
-        raise ValueError(f"clusterkey: load the client keypair: {exc}") from exc
-    try:
-        cert = x509.load_pem_x509_certificate(cert_pem)
-    except ValueError as exc:
-        raise ValueError(f"clusterkey: parse the client certificate: {exc}") from exc
-    try:
-        private = serialization.load_pem_private_key(key_pem, password=None)
-    except (ValueError, TypeError) as exc:
-        raise ValueError(f"clusterkey: load the client keypair: {exc}") from exc
-    if not isinstance(private, ec.EllipticCurvePrivateKey):
-        raise ValueError(
-            f"clusterkey: the client key {key_file} is {type(private).__name__}, but sealing needs ECDSA"
-        )
-    try:
-        public = public_key_of(cert)
-    except Exception as exc:
-        raise ValueError(f"clusterkey: client certificate: {exc}") from exc
-    if public.public_numbers() != private.public_key().public_numbers():
-        raise ValueError(
-            "clusterkey: the client certificate and the client key are not a pair"
-        )
-    return Identity(node_id=node_id, private=private, public=public, cert=cert)
-
-
-def anchor_for(ca_file: str | None, pins: list[str] | None) -> Anchor | None:
-    """Build the trust anchor deciding who may hold the fleet's key.
-
-    An anchor that *is* configured but cannot be built — an unreadable
-    CA file, a malformed pin — is an error, not a missing anchor.
-    """
-    if not ca_file and not pins:
-        return None
-    return new_anchor(ca_file, pins)
 
 
 @dataclass
@@ -422,7 +351,8 @@ def obtain(
         if anchor is None:
             hint = (
                 "no trust anchor is configured here, so this node did not mint "
-                "either; set etcd.tls.ca_file or cluster.trusted_cert_sha256 on "
+                "either; set etcd.tls.server_ca_file or "
+                "cluster.trusted_peer_fingerprints on "
                 "at least one node"
             )
         raise ErrNoPeerSealed(
@@ -499,6 +429,7 @@ def _register_node(etcd_store, self: Identity) -> None:
             self.cert.public_bytes(serialization.Encoding.DER)
         ).decode("ascii"),
         dek_version=0,
+        last_seen=int(time.time()),
     )
     try:
         existing = etcd_store.get_node(self.node_id)

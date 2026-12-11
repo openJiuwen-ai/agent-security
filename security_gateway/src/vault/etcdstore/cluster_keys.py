@@ -37,6 +37,11 @@ class NodeEntry:
     #: skip a stale registration.
     dek_version: int = 0
 
+    #: Unix seconds of the last time the node refreshed its entry. Zero
+    #: means an entry written before the field existed; the prune pass
+    #: leaves those alone rather than guessing.
+    last_seen: int = 0
+
 
 NODE_PREFIX_SEGMENT = "nodes/"
 
@@ -189,6 +194,7 @@ def _marshal_node_entry(entry: NodeEntry) -> bytes:
         "node_id": entry.node_id,
         "cert_der": entry.cert_der,
         "dek_version": int(entry.dek_version),
+        "last_seen": int(entry.last_seen),
     }
     return json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
@@ -220,4 +226,12 @@ def _unmarshal_node_entry(raw: bytes, node_id: str = "") -> NodeEntry:
         raise InvalidValueError(
             "etcdstore: a roster entry needs string node_id and cert_der"
         )
-    return NodeEntry(node_id=node_id, cert_der=cert_der, dek_version=version)
+    last_seen = document.get("last_seen", 0)
+    if not isinstance(last_seen, int) or isinstance(last_seen, bool):
+        last_seen = 0
+    return NodeEntry(
+        node_id=node_id,
+        cert_der=cert_der,
+        dek_version=version,
+        last_seen=last_seen,
+    )

@@ -37,6 +37,7 @@ from security_gateway.vault import (
     VaultError,
 )
 from security_gateway.vault.clusterdek import Fingerprint
+from security_gateway.vault.certificates import NodeCredentials, PeerTrust
 from security_gateway.vault.etcd import EtcdConfig
 from security_gateway.vault.rotate import rotate_dek
 
@@ -214,10 +215,8 @@ def _config(
             endpoints=(endpoint,),
             namespace=namespace,
             node_id=node,
-            trusted_cert_sha256=pins,
-            identity_cert_file=str(cert),
-            identity_key_file=str(key),
-            identity_ca_file=str(cert),
+            node=NodeCredentials(cert_file=str(cert), key_file=str(key)),
+            trust=PeerTrust(ca_file=str(cert), fingerprints=tuple(pins)),
             dial_timeout=0.5,
             fetch_timeout=10.0,
         ),

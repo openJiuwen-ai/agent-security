@@ -161,12 +161,19 @@ def test_the_vault_hands_the_client_names_it_takes(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "etcd3", _stub_etcd3())
 
-    tls = vault_etcd.EtcdTLSConfig(
-        ca_file="ca.pem", cert_file="cert.pem", key_file="key.pem"
+    from security_gateway.vault.certificates import TransportTLS
+
+    tls = TransportTLS(
+        server_ca_file="ca.pem",
+        client_cert_file="cert.pem",
+        client_key_file="key.pem",
     )
     authority = vault_etcd.dial_etcd(
         vault_etcd.EtcdConfig(
-            endpoints=("127.0.0.1:2379",), namespace="kwargcheck", tls=tls
+            endpoints=("127.0.0.1:2379",),
+            client="etcd3",
+            namespace="kwargcheck",
+            tls=tls,
         )
     )
     try:

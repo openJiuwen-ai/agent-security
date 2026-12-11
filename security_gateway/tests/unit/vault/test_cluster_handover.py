@@ -26,6 +26,11 @@ import types
 import pytest
 
 from security_gateway.crypto import KeyBytes, Mode
+from security_gateway.vault.certificates import (
+    NodeCredentials,
+    PeerTrust,
+    TransportTLS,
+)
 from security_gateway.vault.cluster import (
     cluster_anchor_for,
     held_deks,
@@ -37,15 +42,6 @@ from security_gateway.vault.errors import InvalidError
 from security_gateway.vault.keys import KeySnapshot
 
 
-class FakeTls:
-    def __init__(
-        self, ca_file: str = "", cert_file: str = "", key_file: str = ""
-    ) -> None:
-        self.ca_file = ca_file
-        self.cert_file = cert_file
-        self.key_file = key_file
-
-
 class FakeEtcdConfig:
     """The vault's own etcd configuration, as far as these tests read it."""
 
@@ -53,17 +49,15 @@ class FakeEtcdConfig:
         self,
         node_id: str = "node-a",
         pins=None,
-        tls: FakeTls | None = None,
-        identity_ca_file: str = "",
-        identity_cert_file: str = "",
-        identity_key_file: str = "",
+        tls: TransportTLS | None = None,
+        node_ca_file: str = "",
+        node_cert_file: str = "",
+        node_key_file: str = "",
     ) -> None:
         self.node_id = node_id
-        self.trusted_cert_sha256 = list(pins or [])
-        self.identity_cert_file = identity_cert_file
-        self.identity_key_file = identity_key_file
-        self.identity_ca_file = identity_ca_file
-        self.tls = tls if tls is not None else FakeTls()
+        self.node = NodeCredentials(cert_file=node_cert_file, key_file=node_key_file)
+        self.trust = PeerTrust(ca_file=node_ca_file, fingerprints=tuple(pins or ()))
+        self.tls = tls
         self.endpoints = ("http://127.0.0.1:2379",)
         self.namespace = "credential-router-vault"
         self.dial_timeout = 5.0
@@ -75,7 +69,7 @@ class FakeEtcdConfig:
 
 def test_a_missing_anchor_is_refused():
     """A node with neither a CA nor pins cannot verify a peer's identity."""
-    with pytest.raises(InvalidError, match="identity_ca_file"):
+    with pytest.raises(InvalidError, match="node_ca_file"):
         cluster_anchor_for(FakeEtcdConfig())
 
 
@@ -86,7 +80,7 @@ def test_an_unbuildable_anchor_is_refused():
     not quietly become a node that hands nothing over - that is how a
     broken CA file turns into a fleet that stops handing over.
     """
-    cfg = FakeEtcdConfig(tls=FakeTls(ca_file="/nonexistent/ca.pem"))
+    cfg = FakeEtcdConfig(tls=TransportTLS(server_ca_file="/nonexistent/ca.pem"))
     with pytest.raises(Exception):
         cluster_anchor_for(cfg)
 
@@ -106,7 +100,7 @@ def test_a_pin_list_is_an_anchor():
 
 def test_an_unreadable_ca_file_is_refused(tmp_path):
     """An anchor that is configured but cannot be built is an error."""
-    cfg = FakeEtcdConfig(identity_ca_file=str(tmp_path / "missing.pem"))
+    cfg = FakeEtcdConfig(node_ca_file=str(tmp_path / "missing.pem"))
     with pytest.raises(Exception):
         cluster_anchor_for(cfg)
 
@@ -117,7 +111,7 @@ def test_an_unreadable_ca_file_is_refused(tmp_path):
 def test_a_missing_identity_is_refused():
     """The transport TLS certificate is not the node's identity."""
     cfg = FakeEtcdConfig(
-        tls=FakeTls(cert_file="/etc/etcd/node.pem", key_file="/etc/etcd/node.key")
+        tls=TransportTLS(client_cert_file="/etc/etcd/node.pem", client_key_file="/etc/etcd/node.key")
     )
     with pytest.raises(InvalidError, match="explicit node identity"):
         load_cluster_identity(cfg)
@@ -125,7 +119,7 @@ def test_a_missing_identity_is_refused():
 
 def test_a_half_configured_identity_is_refused():
     """A certificate without its key cannot identify the node."""
-    cfg = FakeEtcdConfig(identity_cert_file="/etc/vault/node.pem")
+    cfg = FakeEtcdConfig(node_cert_file="/etc/vault/node.pem")
     with pytest.raises(InvalidError, match="explicit node identity"):
         load_cluster_identity(cfg)
 
@@ -134,9 +128,9 @@ def test_the_identity_is_read_from_its_own_files(tmp_path):
     """The identity paths win, even when TLS names a different keypair."""
     cfg = FakeEtcdConfig(
         node_id="node-b",
-        identity_cert_file=str(tmp_path / "id.pem"),
-        identity_key_file=str(tmp_path / "id.key"),
-        tls=FakeTls(cert_file="/etc/etcd/node.pem", key_file="/etc/etcd/node.key"),
+        node_cert_file=str(tmp_path / "id.pem"),
+        node_key_file=str(tmp_path / "id.key"),
+        tls=TransportTLS(client_cert_file="/etc/etcd/node.pem", client_key_file="/etc/etcd/node.key"),
     )
     with pytest.raises(ValueError, match="id.pem"):
         # The read fails at the identity file, not at the TLS one.

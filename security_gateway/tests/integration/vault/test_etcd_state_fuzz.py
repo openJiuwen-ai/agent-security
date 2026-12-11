@@ -32,6 +32,7 @@ from security_gateway.vault import (
 )
 from security_gateway.vault.clusterdek import Fingerprint
 from security_gateway.vault.clusterkey.clusterkey import ClusterKeyError
+from security_gateway.vault.certificates import NodeCredentials, PeerTrust
 from security_gateway.vault.etcd import EtcdConfig
 from security_gateway.vault.rotate import rotate_dek
 
@@ -115,9 +116,8 @@ def test_a_random_history_against_real_etcd_reopens_readable(tmp_path, seed):
                 endpoints=(_endpoint(),),
                 namespace=namespace,
                 node_id="node-a",
-                trusted_cert_sha256=(pin,),
-                identity_cert_file=str(cert),
-                identity_key_file=str(key),
+                node=NodeCredentials(cert_file=str(cert), key_file=str(key)),
+                trust=PeerTrust(ca_file="", fingerprints=(pin,)),
                 fetch_timeout=2.0,
             ),
         )
@@ -171,9 +171,11 @@ def test_a_node_id_cannot_swap_its_certificate(tmp_path):
                 endpoints=(_endpoint(),),
                 namespace=namespace,
                 node_id="node-a",
-                trusted_cert_sha256=(pin, pin2),
-                identity_cert_file=str(cert2 if use_second else cert),
-                identity_key_file=str(key2 if use_second else key),
+                node=NodeCredentials(
+                    cert_file=str(cert2 if use_second else cert),
+                    key_file=str(key2 if use_second else key),
+                ),
+                trust=PeerTrust(ca_file="", fingerprints=(pin, pin2)),
                 fetch_timeout=2.0,
             ),
         )

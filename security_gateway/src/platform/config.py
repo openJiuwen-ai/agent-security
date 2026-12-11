@@ -223,6 +223,7 @@ from .config_sections import (
     VaultSchemaConfig,
     VaultRotationConfig,
     VaultConfig,
+    NodeKeyStoreConfig,
 )
 
 # --- defaults ---------------------------------------------------------------
@@ -285,6 +286,7 @@ class Config:
     etcd: EtcdConfig = field(default_factory=EtcdConfig)
     cluster: ClusterConfig = field(default_factory=ClusterConfig)
     vault: VaultConfig = field(default_factory=VaultConfig)
+    node_key_store: NodeKeyStoreConfig = field(default_factory=NodeKeyStoreConfig)
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "Config":
@@ -311,6 +313,9 @@ class Config:
             etcd=EtcdConfig.from_dict(_get(raw, "etcd", {})),
             cluster=ClusterConfig.from_dict(_get(raw, "cluster", {})),
             vault=VaultConfig.from_dict(_get(raw, "vault", {})),
+            node_key_store=NodeKeyStoreConfig.from_dict(
+                _get(raw, "node_key_store", {})
+            ),
         )
 
     # --- paths --------------------------------------------------------------
@@ -367,40 +372,66 @@ class Config:
         self._validate_server()
         self._validate_etcd()
         self._validate_cluster()
+        self._validate_node_key_store()
         self._validate_vault(serving=serving)
 
-    def _validate_cluster(self) -> None:
-        """Check the three things that would otherwise fail late."""
-        node_id = self.cluster.node_id
-        if not node_id:
+    def _validate_node_key_store(self) -> None:
+        """Check the node-scoped identity store, when it is used."""
+        store = self.node_key_store
+        if not store.enabled():
             return
-        if "/" in node_id or " " in node_id or node_id in (".", ".."):
+        if not os.path.isabs(store.data_dir):
+            raise ConfigError("node_key_store.data_dir must be an absolute path")
+        if not store.logical_name.strip():
+            raise ConfigError("node_key_store.logical_name must not be empty")
+        store_dir = os.path.abspath(store.data_dir)
+        for label, directory in (
+            ("the router's data_dir", self.data_dir),
+            ("vault.data_dir", self.vault.data_dir),
+        ):
+            if not directory:
+                continue
+            guarded = os.path.abspath(directory)
+            if store_dir == guarded or store_dir.startswith(guarded + os.sep):
+                raise ConfigError(
+                    f"node_key_store.data_dir must not be inside {label}; losing "
+                    "the data directory would lose the identity too"
+                )
+
+    def _validate_cluster(self) -> None:
+        """Check the node identity and trust anchor, when etcd is on."""
+        legacy_id = self.cluster.node_id
+        if legacy_id and any(
+            ("/" in legacy_id, " " in legacy_id, legacy_id in (".", ".."))
+        ):
             raise ConfigError(
-                f"cluster.node_id {node_id!r} must not contain '/' or spaces; "
+                f"cluster.node_id {legacy_id!r} must not contain '/' or spaces; "
                 "it forms an etcd key"
             )
         if not self.etcd.enabled():
-            raise ConfigError(
-                "cluster.node_id is set but etcd.endpoints is empty; the peer "
-                "roster lives in etcd"
-            )
-        if (
-            not self.cluster.identity_cert_file.strip()
-            or not self.cluster.identity_key_file.strip()
+            if legacy_id:
+                raise ConfigError(
+                    "cluster.node_id is set but etcd.endpoints is empty; the "
+                    "peer roster lives in etcd"
+                )
+            return
+        if not self.node_key_store.enabled() and (
+            not self.cluster.node_cert_file.strip()
+            or not self.cluster.node_key_file.strip()
         ):
             raise ConfigError(
-                "cluster.node_id is set but cluster.identity_cert_file or "
-                "cluster.identity_key_file is empty; the node's wrapping key "
+                "etcd.endpoints is set but cluster.node_cert_file or "
+                "cluster.node_key_file is empty; the node's wrapping key "
                 "is its own identity certificate, not the etcd client one"
             )
         if (
-            not self.cluster.identity_ca_file.strip()
-            and not self.cluster.trusted_cert_sha256
+            not self.cluster.node_ca_file.strip()
+            and not self.cluster.trusted_peer_fingerprints
         ):
             raise ConfigError(
-                "cluster.node_id is set but neither cluster.identity_ca_file "
-                "nor cluster.trusted_cert_sha256 is configured; the handover "
-                "must know which node certificates it may trust"
+                "etcd.endpoints is set but neither cluster.node_ca_file "
+                "nor cluster.trusted_peer_fingerprints is configured; the "
+                "handover must know which node certificates it may trust"
             )
 
     def _validate_admin_addr(self) -> None:
@@ -461,12 +492,15 @@ class Config:
         namespace = self.etcd.namespace
         if "/" in namespace or any(ch.isspace() for ch in namespace):
             raise ConfigError("etcd.namespace must not contain a slash or whitespace")
-        tls = self.etcd.tls
-        if tls.any_set() and not tls.all_set():
+        if self.etcd.client not in ("etcd3gw", "etcd3"):
             raise ConfigError(
-                "etcd.tls needs all three of ca_file, cert_file and "
-                "key_file; a partial set is refused rather than silently "
-                "downgraded"
+                "etcd.client must be 'etcd3gw' (HTTP/JSON) or 'etcd3' (gRPC)"
+            )
+        tls = self.etcd.tls
+        if tls.client_partially_set():
+            raise ConfigError(
+                "etcd.tls.client_cert_file and etcd.tls.client_key_file must "
+                "be set together; the server CA may be named alone"
             )
         if self.etcd.list_limit < 0:
             raise ConfigError("etcd.list_limit must not be negative")
@@ -483,11 +517,8 @@ class Config:
         ):
             if value <= timedelta(0):
                 raise ConfigError(f"{name} must be positive")
-        if not self.cluster.node_id.strip():
-            raise ConfigError(
-                "etcd.endpoints is set but cluster.node_id is empty; an etcd "
-                "authority needs a stable node identity to share the DEK"
-            )
+        # The node id is generated and persisted in the vault's data
+        # directory on first open; it is no longer a configuration knob.
 
     def _validate_vault(self, *, serving: bool = True) -> None:
         vault = self.vault

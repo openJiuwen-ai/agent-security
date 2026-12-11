@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol, runtime_checkable
@@ -90,6 +91,7 @@ __all__ = [
     "NODE_PREFIX_SEGMENT",
     "PRESENCE_SEGMENT",
     "PRESENCE_TTL_SECONDS",
+    "ROSTER_GRACE_SECONDS",
     "ROTATION_MARKER_SEGMENT",
     "TAKEOVER_SEGMENT",
     "TAKEOVER_TTL_SECONDS",
@@ -104,6 +106,7 @@ __all__ = [
     "claim_mint",
     "claim_takeover",
     "count_entries_below_dek_version",
+    "delete_node",
     "delete_rotation_marker",
     "drop_presence",
     "ensure_generation",
@@ -124,6 +127,7 @@ __all__ = [
     "presence_key",
     "presence_prefix",
     "prefix_end",
+    "prune_roster",
     "put_presence",
     "put_rotation_marker",
     "read_generation",
@@ -131,6 +135,7 @@ __all__ = [
     "recover_mint",
     "release_takeover",
     "renew_presence",
+    "touch_node",
     "rotation_marker_key",
     "rotation_marker_prefix",
     "set_last_rotation_at",
@@ -156,6 +161,12 @@ LIST_NODES_LIMIT = 1024
 #: one slow etcd round trip is not mistaken for a death, short enough that a
 #: takeover does not sit waiting.
 PRESENCE_TTL_SECONDS = 15
+
+#: How long a roster entry survives after its node stops refreshing it.
+#: It must be much longer than the presence lease: a node that is merely
+#: partitioned must keep its identity, and its peers must still be able
+#: to seal a key to it when it returns.
+ROSTER_GRACE_SECONDS = 3600
 
 #: Bounds how long a single node may hold the takeover claim. It has to be
 #: short enough that a node which dies partway through does not block the
@@ -308,6 +319,47 @@ class Cluster:
             entries.append(entry)
         entries.sort(key=lambda item: item.node_id)
         return entries
+
+    def touch_node(self, node_id: str, now: int | None = None) -> bool:
+        """Refresh a roster entry's last-seen time, if it still exists."""
+        if not node_id:
+            raise InvalidValueError("etcdstore: touch node: empty node id")
+        try:
+            entry = self.get_node(node_id)
+        except NotFoundError:
+            return False
+        entry.last_seen = int(time.time() if now is None else now)
+        self._kv.put(node_key(self._ns, node_id), _marshal_node_entry(entry))
+        return True
+
+    def delete_node(self, node_id: str) -> None:
+        """Remove one roster entry."""
+        if not node_id:
+            raise InvalidValueError("etcdstore: delete node: empty node id")
+        self._kv.delete(node_key(self._ns, node_id))
+
+    def prune_roster(
+        self,
+        now: int | None = None,
+        grace_seconds: int = ROSTER_GRACE_SECONDS,
+    ) -> list[str]:
+        """Delete entries whose node has been absent longer than the grace.
+
+        Entries without a last-seen time (written before the field
+        existed) are left alone: guessing that they are old could delete a
+        live node that simply has not upgraded yet.
+        """
+        current = int(time.time() if now is None else now)
+        present = set(self.list_present())
+        removed: list[str] = []
+        for entry in self.list_nodes():
+            if entry.node_id in present or entry.last_seen <= 0:
+                continue
+            if current - entry.last_seen <= grace_seconds:
+                continue
+            self.delete_node(entry.node_id)
+            removed.append(entry.node_id)
+        return removed
 
     def claim_mint(self, node_id: str) -> bool:
         """Elect the node that mints the first DEK.
@@ -762,6 +814,26 @@ def get_node(kv: KV, ns: str, node_id: str) -> NodeEntry:
 def list_nodes(kv: KV, ns: str) -> list[NodeEntry]:
     """List the roster."""
     return Cluster(kv, ns, _NullLeases()).list_nodes()
+
+
+def touch_node(kv: KV, ns: str, node_id: str, now: int | None = None) -> bool:
+    """Refresh a roster entry's last-seen time."""
+    return Cluster(kv, ns, _NullLeases()).touch_node(node_id, now)
+
+
+def delete_node(kv: KV, ns: str, node_id: str) -> None:
+    """Remove one roster entry."""
+    Cluster(kv, ns, _NullLeases()).delete_node(node_id)
+
+
+def prune_roster(
+    kv: KV,
+    ns: str,
+    now: int | None = None,
+    grace_seconds: int = ROSTER_GRACE_SECONDS,
+) -> list[str]:
+    """Delete roster entries whose node has been absent past the grace."""
+    return Cluster(kv, ns, _NullLeases()).prune_roster(now, grace_seconds)
 
 
 def claim_mint(kv: KV, ns: str, node_id: str) -> bool:

@@ -28,6 +28,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from tests._fuzz_rng import FuzzRandom
 from security_gateway.crypto import Mode
+from security_gateway.vault.certificates import NodeCredentials, PeerTrust, TransportTLS
 from security_gateway.vault.etcd import EtcdConfig
 from security_gateway.vault.clusterdek.anchor import ClusterDekError
 from security_gateway.vault.etcdstore.errors import EtcdStoreError
@@ -541,9 +542,8 @@ def test_api_fuzz_an_unreachable_etcd_does_not_open(tmp_path):
     cfg = EtcdConfig(
         endpoints=("127.0.0.1:1",),
         node_id="fuzz-node",
-        identity_cert_file=cert_file,
-        identity_key_file=key_file,
-        identity_ca_file=cert_file,
+        node=NodeCredentials(cert_file=cert_file, key_file=key_file),
+        trust=PeerTrust(ca_file=cert_file),
         dial_timeout=0.2,
         fetch_timeout=1.0,
     )
@@ -562,25 +562,39 @@ def test_api_fuzz_malformed_etcd_config_is_refused(tmp_path, seed):
         cert = rng.choice(["", "/missing/cert.pem"])
         key = rng.choice(["", "/missing/key.pem"])
         identity_ca = rng.choice(["", "/missing/ca.pem"])
-        trusted = rng.choice([(), [], None, [""], [1]])
         dial = rng.choice([0.0, -1.0, float("nan"), float("inf"), "1"])
         fetch = rng.choice([0.0, -1.0, float("nan"), float("inf"), "1"])
+        node = rng.choice(
+            [
+                None,
+                NodeCredentials(cert_file=cert, key_file=key),
+                NodeCredentials(cert_file=cert),
+                1,
+            ]
+        )
+        trust = rng.choice(
+            [
+                None,
+                PeerTrust(ca_file=identity_ca),
+                PeerTrust(fingerprints=("a" * 64,)),
+                1,
+            ]
+        )
         tls = rng.choice(
             [
                 None,
-                types.SimpleNamespace(ca_file="", cert_file="", key_file=""),
-                types.SimpleNamespace(ca_file="ca", cert_file="", key_file=""),
-                types.SimpleNamespace(ca_file="", cert_file="cert", key_file="key"),
+                TransportTLS(),
+                TransportTLS(server_ca_file="ca"),
+                TransportTLS(client_cert_file="cert", client_key_file="key"),
+                1,
             ]
         )
         cfg = types.SimpleNamespace(
             endpoints=endpoints,
             namespace=rng.choice(["ns", "", None, 1]),
             node_id=node_id,
-            identity_cert_file=cert,
-            identity_key_file=key,
-            identity_ca_file=rng.choice([identity_ca, None, 1]),
-            trusted_cert_sha256=trusted,
+            node=node,
+            trust=trust,
             dial_timeout=dial,
             fetch_timeout=fetch,
             tls=tls,
@@ -729,20 +743,38 @@ def test_api_fuzz_etcd_identity_and_transport_combinations_are_typed(tmp_path, s
         tls = rng.choice(
             (
                 None,
-                EtcdConfig.__dataclass_fields__["tls"].default,
-                types.SimpleNamespace(ca_file=cert_file, cert_file=cert_file, key_file=key_file),
-                types.SimpleNamespace(ca_file="", cert_file=cert_file, key_file=key_file),
-                types.SimpleNamespace(ca_file=1, cert_file=cert_file, key_file=key_file),
+                TransportTLS(),
+                TransportTLS(
+                    server_ca_file=cert_file,
+                    client_cert_file=cert_file,
+                    client_key_file=key_file,
+                ),
+                TransportTLS(server_ca_file=cert_file),
+                TransportTLS(server_ca_file=1, client_cert_file=cert_file, client_key_file=key_file),
+            )
+        )
+        node = rng.choice(
+            (
+                None,
+                NodeCredentials(cert_file=cert_file, key_file=key_file),
+                NodeCredentials(cert_file=cert_file),
+                NodeCredentials(cert_file=1, key_file=key_file),
+            )
+        )
+        trust = rng.choice(
+            (
+                None,
+                PeerTrust(ca_file=cert_file),
+                PeerTrust(fingerprints=("a" * 64,)),
+                PeerTrust(ca_file=1),
             )
         )
         cfg = EtcdConfig(
             endpoints=cast(Any, rng.choice(endpoints)),
             namespace=cast(Any, rng.choice(namespaces)),
             node_id=cast(Any, rng.choice(nodes)),
-            identity_cert_file=cast(Any, rng.choice((cert_file, "", 1))),
-            identity_key_file=cast(Any, rng.choice((key_file, "", 1))),
-            identity_ca_file=cast(Any, rng.choice((cert_file, "", 1))),
-            trusted_cert_sha256=cast(Any, rng.choice(((), ("a" * 64,), ("",), (1,)))),
+            node=cast(Any, node),
+            trust=cast(Any, trust),
             dial_timeout=cast(Any, rng.choice((0.01, 0.0, -1.0, float("nan"), "1"))),
             fetch_timeout=cast(Any, rng.choice((0.1, 0.0, -1.0, float("nan"), "1"))),
             tls=cast(Any, tls),

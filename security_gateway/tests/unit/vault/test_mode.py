@@ -17,13 +17,13 @@ def _cfg(
         endpoints=("http://127.0.0.1:2379",),
         namespace=namespace,
         node_id=node_id,
-        identity_cert_file="",
-        identity_key_file="",
-        identity_ca_file="/id-ca.pem",
-        trusted_cert_sha256=(),
+        node=types.SimpleNamespace(cert_file="", key_file=""),
+        trust=types.SimpleNamespace(ca_file="/id-ca.pem", fingerprints=()),
         fetch_timeout=30.0,
         tls=types.SimpleNamespace(
-            ca_file="/ca.pem", cert_file="/c.pem", key_file="/k.pem"
+            server_ca_file="/ca.pem",
+            client_cert_file="/c.pem",
+            client_key_file="/k.pem",
         ),
     )
     return types.SimpleNamespace(
