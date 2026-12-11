@@ -307,6 +307,22 @@ class TestAuditStream:
         sequences = [json.loads(item["data"])["sequence"] for item in received]
         assert sequences == [1, 0]
 
+    @staticmethod
+    def test_event_signature_matches_between_event_and_payload() -> None:
+        from security_skill_scan.api.sse import _event_signature
+
+        event = AuditEvent(
+            timestamp=1.0,
+            event_type="finding_emitted",
+            scan_id="s",
+            skill_dir_hash="h",
+            stage_name="regex",
+            payload={"rule_id": "x"},
+            sequence=7,
+        )
+
+        assert _event_signature(event) == _event_signature(asdict(event))
+
     async def test_snapshot_signature_failure_still_unregisters(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

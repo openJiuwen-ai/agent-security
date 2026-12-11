@@ -406,11 +406,31 @@ class LLMTP4Stage:
         # Over budget: keep the declaration as complete as the budget allows
         # (it is the "promise" side); the shared runner splits code chunks and
         # performs the map-reduce.
-        if not budget.plan(values).fits:
+        plan = budget.plan(values)
+        if not plan.fits:
+            limits = _prompt_values("", "")
+            code_reserve = 512 + 1_000
+            fixed_size = budget.length(limits)
+            declaration_limit = max(0, max_chars - fixed_size - code_reserve)
+            if declaration_limit == 0:
+                ctx.warnings.append(
+                    "llm_tp4: fixed prompt consumes the whole budget "
+                    f"({max_chars}); cannot shard remaining chunks"
+                )
+                log.warning(
+                    "llm_tp4_budget_exhausted",
+                    total=plan.total,
+                    budget=max_chars,
+                )
+                return [
+                    prompt_over_budget_finding(
+                        self.name, [], plan.total, max_chars
+                    )
+                ]
             decl_fit = budget.fit_text(
                 declaration_doc,
-                _prompt_values("", ""),
-                reserve=512 + 1_000,
+                limits,
+                reserve=code_reserve,
                 minimum=0,
             )
             if decl_fit.truncated:

@@ -34,7 +34,17 @@ def _event_signature(event: object) -> str:
     Compare the complete event instead: only exact snapshot entries are
     suppressed.
     """
-    data = event if isinstance(event, dict) else asdict(event)  # type: ignore[arg-type]
+    if isinstance(event, dict):
+        data = event
+    else:
+        try:
+            data = asdict(event)  # type: ignore[arg-type]
+        except Exception:
+            data = {
+                "event_type": getattr(event, "event_type", "unknown"),
+                "timestamp": str(getattr(event, "timestamp", "")),
+                "error": "event serialization failed",
+            }
     return json.dumps(data, sort_keys=True, default=str, separators=(",", ":"))
 
 

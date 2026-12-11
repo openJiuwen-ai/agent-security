@@ -6,6 +6,7 @@ import random
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
 from security_skill_scan.core.types import FileChunk
 from security_skill_scan.stages.helpers.dedup import dedup_findings
 from security_skill_scan.stages.helpers.prompt_batches import (
@@ -131,6 +132,7 @@ class TestPromptBudget:
 
 class TestRunPromptBatchesBudgetExhaustion:
     @staticmethod
+    @pytest.mark.asyncio
     async def test_fixed_prompt_exhausting_budget_returns_one_gap() -> None:
         ctx = SimpleNamespace(warnings=[])
         scan_batch = AsyncMock(return_value=[])
