@@ -1366,13 +1366,18 @@ BOOL WINAPI Hook_CreateProcessA(LPCSTR application, LPSTR command, LPSECURITY_AT
         cmd = wide_command;
     }
     return spawn(app, cmd, flags, information, [&](DWORD next_flags, PROCESS_INFORMATION* out, const wchar_t* image) {
-        (void)image; /* P2-1: keep the ANSI call ANSI. The original STARTUPINFOA,
-                        environment block, command line and directory are passed
-                        untouched to the real A-version API; the wide image is
-                        used for the policy decision only. */
-        return Real_CreateProcessA(application, command, process_attributes,
+        char ansi_image[SANDBOX_PATH_CAP * 2 + 2];
+        if (WideCharToMultiByte(CP_ACP, 0, image, -1, ansi_image, (int)sizeof(ansi_image), nullptr, nullptr) <= 0) {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        STARTUPINFOA bound_startup = startup != nullptr ? *startup : STARTUPINFOA{};
+        bound_startup.cb = bound_startup.cb == 0 ? (DWORD)sizeof(bound_startup) : bound_startup.cb;
+        bound_startup.cbReserved2 = 0;      /* P3: CRT 私有句柄数组不透传 */
+        bound_startup.lpReserved2 = nullptr;
+        return Real_CreateProcessA(ansi_image, command, process_attributes,
                                    thread_attributes, inherit, next_flags,
-                                   environment, directory, startup, out);
+                                   environment, directory, &bound_startup, out);
     });
 }
 
@@ -1412,10 +1417,18 @@ BOOL WINAPI Hook_CreateProcessAsUserA(HANDLE token, LPCSTR application, LPSTR co
         return FALSE;
     }
     return spawn(app, cmd, flags, information, [&](DWORD next_flags, PROCESS_INFORMATION* out, const wchar_t* image) {
-        (void)image; /* P2-1: keep the ANSI call ANSI; see Hook_CreateProcessA. */
-        return real_as_user(token, application, command, process_attributes,
+        char ansi_image[SANDBOX_PATH_CAP * 2 + 2];
+        if (WideCharToMultiByte(CP_ACP, 0, image, -1, ansi_image, (int)sizeof(ansi_image), nullptr, nullptr) <= 0) {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        STARTUPINFOA bound_startup = startup != nullptr ? *startup : STARTUPINFOA{};
+        bound_startup.cb = bound_startup.cb == 0 ? (DWORD)sizeof(bound_startup) : bound_startup.cb;
+        bound_startup.cbReserved2 = 0;      /* P3: CRT 私有句柄数组不透传 */
+        bound_startup.lpReserved2 = nullptr;
+        return real_as_user(token, ansi_image, command, process_attributes,
                             thread_attributes, inherit, next_flags,
-                            environment, directory, startup, out);
+                            environment, directory, &bound_startup, out);
     });
 }
 
