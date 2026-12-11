@@ -1126,7 +1126,7 @@ class TestTP4BudgetBoundaries:
     async def test_exact_budget_calls_model(self) -> None:
         stage = _BudgetTP4Stage()
         chunk = _budget_chunk("x" * 50)
-        block = llm_tp4_stage.render_chunks_block([chunk])
+        block = _render_chunks_block([chunk])
         system, template, declaration = "S", "U<<<SKILL_MD>>>F<<<FILES>>>", "D"
         llm = _budget_llm()
         max_chars = _tp4_expected(system, template, declaration, block)
@@ -1178,7 +1178,7 @@ class TestTP4BudgetBoundaries:
     async def test_repeated_files_placeholder_is_guarded(self) -> None:
         stage = _BudgetTP4Stage()
         chunk = _budget_chunk("x" * 400)
-        block = llm_tp4_stage.render_chunks_block([chunk])
+        block = _render_chunks_block([chunk])
         system = "S" * 10
         template = "A<<<FILES>>>B<<<FILES>>>"
         declaration = "D" * 5

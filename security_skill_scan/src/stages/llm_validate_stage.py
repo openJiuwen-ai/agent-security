@@ -497,7 +497,7 @@ class LLMValidateStage:
         if pinned_size(skill_md, ast_summary) > max_chars:
             ast_summary = ""
             if pinned_size(skill_md, "") > max_chars and skill_md:
-                keep = budget.remaining(empty_values, reserve=512)
+                keep = max(0, budget.remaining(empty_values, reserve=512))
                 if keep < len(skill_md):
                     ctx.warnings.append(
                         "llm_validate: SKILL.md truncated to fit the prompt "

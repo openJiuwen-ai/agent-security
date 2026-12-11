@@ -461,7 +461,7 @@ class TestTP4ShardingBranches:
     ) -> None:
         system, template = _load_prompt("tp4.txt")
         fixed = len(system) + len(template)
-        max_chars = fixed + 1000
+        max_chars = fixed + 500
         skill_md = "D" * 400
 
         stage = LLMTP4Stage()

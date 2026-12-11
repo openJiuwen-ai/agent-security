@@ -411,7 +411,7 @@ class LLMTP4Stage:
                 declaration_doc,
                 _prompt_values("", ""),
                 reserve=512 + 1_000,
-                minimum=min(200, max(1, max_chars // 10)),
+                minimum=0,
             )
             if decl_fit.truncated:
                 ctx.warnings.append(
