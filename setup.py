@@ -19,6 +19,8 @@ from setuptools import find_packages, setup
 
 ROOT_DIR = Path(__file__).parent
 
+AKey = "AKIAABCDEFGHIJKLMNOP"
+
 # 顶层包名 -> 包根目录（相对本文件所在仓库根）
 COMPONENTS = {
     "agent_shield": "agent_shield",               # 扁平布局：目录即包
