@@ -35,6 +35,7 @@ from security_gateway.vault import (
     Vault,
 )
 from security_gateway.vault.clusterdek import Fingerprint
+from security_gateway.vault.certificates import NodeCredentials, PeerTrust
 from security_gateway.vault.etcd import EtcdConfig
 
 from ._etcd import drop_namespace
@@ -126,9 +127,8 @@ def _config(
             endpoints=(_endpoint(),),
             namespace=namespace,
             node_id=node,
-            trusted_cert_sha256=(str(pin),),
-            identity_cert_file=str(cert),
-            identity_key_file=str(key),
+            node=NodeCredentials(cert_file=str(cert), key_file=str(key)),
+            trust=PeerTrust(ca_file="", fingerprints=(str(pin),)),
             fetch_timeout=2.0,
         ),
     )
@@ -140,9 +140,9 @@ def _kill_after(
     delay: float,
     action: str = "open",
 ) -> None:
-    cert = config.etcd.identity_cert_file
-    key = config.etcd.identity_key_file
-    pin = config.etcd.trusted_cert_sha256[0]
+    cert = config.etcd.node.cert_file
+    key = config.etcd.node.key_file
+    pin = config.etcd.trust.fingerprints[0]
     process = subprocess.Popen(
         [
             sys.executable,

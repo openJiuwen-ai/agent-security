@@ -61,9 +61,18 @@ class FakeAuthority:
 
 
 class FakeTls:
-    ca_file = ""
-    cert_file = ""
-    key_file = ""
+    def __init__(
+        self,
+        server_ca_file: str = "",
+        client_cert_file: str = "",
+        client_key_file: str = "",
+    ) -> None:
+        self.server_ca_file = server_ca_file
+        self.client_cert_file = client_cert_file
+        self.client_key_file = client_key_file
+
+    def any_set(self):
+        return bool(self.server_ca_file or self.client_cert_file or self.client_key_file)
 
 
 class FakeEtcd:
@@ -80,9 +89,9 @@ class FakeEtcd:
 
 class FakeCluster:
     node_id = "node-a"
-    trusted_cert_sha256 = ["aa:bb"]
-    identity_cert_file = "/etc/vault/node.pem"
-    identity_key_file = "/etc/vault/node.key"
+    trusted_peer_fingerprints = ["aa:bb"]
+    node_cert_file = "/etc/vault/node.pem"
+    node_key_file = "/etc/vault/node.key"
     fetch_timeout = 30.0
 
 
@@ -116,9 +125,9 @@ def test_the_mapping_carries_the_operator_settings():
     assert cfg.namespace == "credential-router-vault"
     assert tuple(cfg.endpoints) == ("http://127.0.0.1:2379",)
     assert cfg.node_id == "node-a"
-    assert tuple(cfg.trusted_cert_sha256) == ("aa:bb",)
-    assert cfg.identity_cert_file == "/etc/vault/node.pem"
-    assert cfg.identity_key_file == "/etc/vault/node.key"
+    assert tuple(cfg.trust.fingerprints) == ("aa:bb",)
+    assert cfg.node.cert_file == "/etc/vault/node.pem"
+    assert cfg.node.key_file == "/etc/vault/node.key"
     assert cfg.fetch_timeout == 30.0
 
 
@@ -126,25 +135,25 @@ def test_the_mapping_does_not_turn_the_tls_certificate_into_the_identity():
     """A transport certificate is never reused as the node identity."""
 
     class TlsOnlyCluster(FakeCluster):
-        identity_cert_file = ""
-        identity_key_file = ""
+        node_cert_file = ""
+        node_key_file = ""
 
     class TlsOnlyConfig(FakePlatformConfig):
         cluster = TlsOnlyCluster()
 
         etcd = types.SimpleNamespace(
             endpoints=FakeEtcd.endpoints,
-            tls=types.SimpleNamespace(
-                ca_file="ca.pem", cert_file="cert.pem", key_file="key.pem"
+            tls=FakeTls(
+                server_ca_file="ca.pem", client_cert_file="cert.pem", client_key_file="key.pem"
             ),
         )
 
     cfg = vault_etcd_config(TlsOnlyConfig())
 
     assert cfg.tls is not None
-    assert cfg.tls.cert_file == "cert.pem"
-    assert cfg.identity_cert_file == ""
-    assert cfg.identity_key_file == ""
+    assert cfg.tls.client_cert_file == "cert.pem"
+    assert cfg.node.cert_file == ""
+    assert cfg.node.key_file == ""
 
 
 # -- the write path --------------------------------------------------------
@@ -265,19 +274,19 @@ def test_the_mapping_carries_the_tls_when_there_is_some():
     class WithTls(FakePlatformConfig):
         etcd = types.SimpleNamespace(
             endpoints=FakeEtcd.endpoints,
-            tls=types.SimpleNamespace(
-                ca_file="ca.pem", cert_file="cert.pem", key_file="key.pem"
+            tls=FakeTls(
+                server_ca_file="ca.pem", client_cert_file="cert.pem", client_key_file="key.pem"
             ),
         )
 
     cfg = vault_etcd_config(WithTls())
 
     assert cfg.tls is not None
-    assert cfg.tls.ca_file == "ca.pem"
-    assert cfg.tls.cert_file == "cert.pem"
-    assert cfg.tls.key_file == "key.pem"
-    assert cfg.tls.all_set() is True
-    assert cfg.tls.partially_set() is False
+    assert cfg.tls.server_ca_file == "ca.pem"
+    assert cfg.tls.client_cert_file == "cert.pem"
+    assert cfg.tls.client_key_file == "key.pem"
+    assert cfg.tls.configured() is True
+    assert cfg.tls.client_configured() is True
 
 
 def test_the_endpoint_splitter_understands_both_spellings():

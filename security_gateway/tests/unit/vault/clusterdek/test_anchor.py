@@ -15,6 +15,7 @@ from security_gateway.vault.clusterdek.anchor import (
     ErrNoTrustAnchor,
     Fingerprint,
     new_anchor,
+    new_roster_anchor,
 )
 
 #: The only extended key usage a node's etcd client certificate carries.
@@ -166,3 +167,21 @@ def test_fingerprint_is_over_the_certificate_not_the_key(anchor_pki, leaf) -> No
     """Test fingerprint is over the certificate not the key."""
     reissued = leaf(anchor_pki.ca_cert, anchor_pki.ca_key, "router-a", CLIENT_AUTH)
     assert Fingerprint(reissued) != Fingerprint(anchor_pki.client)
+
+
+def test_roster_anchor_accepts_a_valid_client_certificate(anchor_pki, leaf) -> None:
+    """mTLS fallback trusts a valid roster client certificate without a CA."""
+    anchor = new_roster_anchor()
+    assert anchor.trusts_roster() is True
+    assert anchor.pins_take_over() is False
+    assert anchor.has_ca() is False
+    anchor.validate()
+    anchor.verify(anchor_pki.client)
+
+    server_only = leaf(
+        anchor_pki.ca_cert, anchor_pki.ca_key, "some-unrelated-service", SERVER_AUTH
+    )
+    with pytest.raises(AnchorError, match="not a usable client"):
+        anchor.verify(server_only)
+    with pytest.raises(AnchorError, match="no certificate"):
+        anchor.verify(None)

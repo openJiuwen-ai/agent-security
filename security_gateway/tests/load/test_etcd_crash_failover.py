@@ -30,6 +30,7 @@ from cryptography.x509.oid import NameOID
 
 from security_gateway.vault import Config, Record, Schema, Type, Value, Vault, rotate_dek
 from security_gateway.vault.clusterdek import Fingerprint
+from security_gateway.vault.certificates import NodeCredentials, PeerTrust
 from security_gateway.vault.etcd import EtcdConfig
 from security_gateway.vault.errors import RotationInProgressError
 from security_gateway.vault.rotate import count_stragglers
@@ -109,9 +110,8 @@ def _config(
             endpoints=(endpoint,),
             namespace=namespace,
             node_id=node,
-            trusted_cert_sha256=pins,
-            identity_cert_file=str(cert),
-            identity_key_file=str(key),
+            node=NodeCredentials(cert_file=str(cert), key_file=str(key)),
+            trust=PeerTrust(ca_file="", fingerprints=tuple(pins)),
             fetch_timeout=15.0,
         ),
     )

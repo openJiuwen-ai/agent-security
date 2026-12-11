@@ -5,16 +5,20 @@ The Go original is ``internal/credmgr/clusterkey/handover_test.go``.
 
 from __future__ import annotations
 
+import base64
+
 from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.serialization import Encoding
 import pytest
 
 from security_gateway.vault.clusterdek import (
     HandoverRequest,
     marshal_public_key,
     marshal_request,
+    new_roster_anchor,
     unwrap,
 )
-from security_gateway.vault.clusterkey.authority import KVClusterStore
+from security_gateway.vault.clusterkey.authority import KVClusterStore, NodeEntry
 from security_gateway.vault.clusterkey.clusterkey import ErrNoPredecessor, HeldDEK
 from security_gateway.vault.clusterkey.handover import (
     answer_requests,
@@ -114,6 +118,55 @@ def test_a_handover_request_signed_by_another_key_is_refused(
     )
     with pytest.raises(Exception):
         store.get_handover_sealed(requester.identity().node_id, request.nonce)
+
+
+def test_a_roster_anchor_still_refuses_a_forged_signature(
+    store: KVClusterStore,
+) -> None:
+    """The mTLS roster fallback still verifies the request signature."""
+    holder = make_test_node("router-a")
+    requester = make_test_node("router-b")
+    rogue = make_test_node("router-rogue")
+    for member in (holder, requester, rogue):
+        store.register_node(
+            NodeEntry(
+                node_id=member.id,
+                cert_der=base64.b64encode(
+                    member.cert.public_bytes(Encoding.DER)
+                ).decode("ascii"),
+                dek_version=1,
+            )
+        )
+    anchor = new_roster_anchor()
+    dek = handover_test_dek(0x34)
+
+    nonce, one_shot, _lease = publish_request(store, requester.identity(), 0)
+    assert (
+        answer_requests(
+            store, holder.identity(), anchor, [HeldDEK(dek=dek, generation=1)]
+        )
+        == 1
+    )
+    assert await_answer(store, requester.identity(), nonce, one_shot) == (1, dek)
+
+    one_shot_rogue = ec.generate_private_key(ec.SECP256R1())
+    forged = HandoverRequest(
+        node_id=requester.identity().node_id,
+        generation=0,
+        nonce="forged-nonce",
+        public_key=marshal_public_key(one_shot_rogue.public_key()),
+    )
+    forged.sign(rogue.identity().private)
+    store.put_handover_request(
+        requester.identity().node_id, forged.nonce, marshal_request(forged)
+    )
+
+    assert (
+        answer_requests(
+            store, holder.identity(), anchor, [HeldDEK(dek=dek, generation=1)]
+        )
+        == 0
+    )
 
 
 def test_a_holder_of_the_same_generation_does_not_answer(

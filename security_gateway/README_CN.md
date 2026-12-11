@@ -72,10 +72,114 @@ vault.put(record)
 secret = vault.get("some/record/id").get_bytes("secret")
 ```
 
+## etcd 与集群
+
+etcd 是 vault 的写权威；不配 `etcd` 就是单机模式。
+
+### 客户端
+
+`etcd.client` 选择后端。两个后端是互斥的可选 extra，**不会自动回落**：
+
+```sh
+pip install "security-gateway[etcd3gw]"   # 默认；HTTP/JSON gateway，无 protobuf 依赖
+pip install "security-gateway[etcd3]"     # gRPC；需要 protobuf<4
+```
+
+`etcd3gw` 要求 etcd 开放 `/v3/*` HTTP gateway，且 Python 3.11 以上。选中的后端没装时，
+连接会直接报错，不会静默换另一个。
+
+### 节点身份
+
+节点 id 不再配置：首次打开 etcd 模式时在 `<data_dir>/node-id` 生成并持久化一个 UUID；
+data_dir 丢失即视为新节点。旧部署可以用 `cluster.node_id` 作为一次性的迁移 seed，文件
+生成后就不再读取。
+
+身份私钥建议放进节点密钥库（独立单机 vault，路径不在任何 vault 的 data_dir 下）：
+
+```yaml
+node_key_store:
+  data_dir: /var/lib/security-gateway/node-keys
+  logical_name: vault
+cluster:
+  node_ca_file: /etc/security-gateway/node-ca.pem
+```
+
+```sh
+python -m security_gateway.vault.provision \
+  --store /var/lib/security-gateway/node-keys \
+  --logical vault \
+  --cert /etc/security-gateway/node.pem \
+  --key /etc/security-gateway/node.key
+```
+
+路由器自己的凭据库使用 `--logical credentials`。运行时只读密钥库，不写记录。
+
+### 四组证书
+
+| 配置 | 作用 |
+|---|---|
+| `etcd.tls.server_ca_file` | 验证 etcd 服务端证书 |
+| `etcd.tls.client_cert_file` / `client_key_file` | 本节点向 etcd 出示的客户端证书（mTLS） |
+| `cluster.node_cert_file` / `node_key_file` | 节点 handover 身份，必须是 ECDSA（也可由 `node_key_store` 提供） |
+| `cluster.node_ca_file` / `trusted_peer_fingerprints` / `trust_roster` | 决定哪些节点证书可以接收集群密钥；配置 CA 或指纹时两者只能选一个，或配置 `trust_roster: true` 并开启 etcd mTLS |
+
+`etcd.tls.server_ca_file` 可以单独存在；client 证书和私钥必须成对。节点身份和
+etcd 客户端证书是两套材料，不能互相替代。
+
+只有在显式设置 `cluster.trust_roster: true`、同时开启 etcd mTLS
+（`etcd.tls.server_ca_file` + `client_cert_file`/`client_key_file`）且所有 endpoint
+都是 `https://` 时，才可以用 etcd roster 代替集群信任锚。仅仅配置 mTLS 不会隐式切换信任策略：
+没有 `trust_roster` 时缺少信任锚仍会拒绝启动。此时节点信任 etcd roster 里有效且可用于客户端认证的证书，
+前提是 etcd 服务端确实开启了 `--client-cert-auth` 和 RBAC，并且只有受信任的集群节点
+持有 etcd 客户端证书。明文 etcd 和只验证服务端的普通 TLS 仍必须配置
+`cluster.node_ca_file` 或 `cluster.trusted_peer_fingerprints` 二者之一。
+`platform.Config.validate()` 从显式 `etcd.tls` 文件判断 mTLS，或在启用
+`node_key_store` 时交给 vault 层在打开时校验证书库里保存的客户端证书对；
+直接打开 vault `Config` 时，由 `node_key_store` 提供的客户端证书对也算开启 mTLS。
+
+三套示例：
+
+```yaml
+# 1. 明文 etcd
+etcd:
+  endpoints: ["http://127.0.0.1:2379"]
+  namespace: credential-router
+  client: etcd3gw
+cluster:
+  node_ca_file: /etc/security-gateway/node-ca.pem
+node_key_store:
+  data_dir: /var/lib/security-gateway/node-keys
+```
+
+```yaml
+# 2. 只验证 etcd 服务端
+etcd:
+  endpoints: ["https://etcd.example:2379"]
+  tls:
+    server_ca_file: /etc/etcd/ca.pem
+```
+
+```yaml
+# 3. mTLS
+etcd:
+  endpoints: ["https://etcd.example:2379"]
+  tls:
+    server_ca_file: /etc/etcd/ca.pem
+    client_cert_file: /etc/etcd/client.pem
+    client_key_file: /etc/etcd/client.key
+```
+
+> 示例 2、3 只列出 `etcd` 段；实际配置还要合并 `cluster` 身份，以及 `node_key_store`（或 `cluster.node_cert_file`/`node_key_file`）。示例 1、2 还必须有 `cluster` 信任锚；示例 3 要省略信任锚，还必须同时设置 `cluster.trust_roster: true`（`https://` endpoint 上的 etcd mTLS 是前提，不是隐式切换），否则 `validate()` 会拒绝。
+
+### 下线节点
+
+每个节点定期刷新 roster 的 `last_seen`。超过 `ROSTER_GRACE_SECONDS`（当前 1 小时）
+既没有 presence、也没有刷新 last_seen 的节点，其 roster 记录会被清掉；宽限期远长于
+15 秒的 presence 租约，短暂分区不会误删。
+
 ## 当前范围
 
 - 本包不监听端口，也不实现 UDS 服务。HTTP 接口、凭据路由和 LLM 网关集成由调用方实现。
-- etcd 与集群同步目前只是移植骨架，还无法导入：它们引用包内未随附的 `security_gateway.credmgr` 子包。这些模块尚不可用；当前只有单机 vault 可用。
 - `VREC` 容器、包裹后的 DEK、密钥快照文件、SQLite DDL 与密钥派生参数都属于兼容性契约；改动需要两侧一起迁移。
 
 ## 兼容性规则

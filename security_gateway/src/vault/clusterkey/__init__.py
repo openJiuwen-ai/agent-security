@@ -7,10 +7,11 @@ exchange, a holder seals the fleet's key to it, and the node throws the
 key away afterwards.  Nothing in the authority can open the answer, so
 the copy the write-ahead log keeps is inert.
 
-A node identifies itself with the keypair it already presents to the
-authority as its client certificate, so cluster participation requires
-no new secret: whoever can issue a node a client certificate can
-already make it a member.
+A node identifies itself with its own handover certificate and key
+(``cluster.node_cert_file``/``node_key_file`` or the node key store),
+which is separate from the certificate it presents to etcd for
+transport TLS. A cluster trust anchor or etcd mutual TLS decides which
+node certificates may participate.
 
 This package is deliberately independent of what the fleet is keeping:
 it produces and consumes a key, and it does not know whether the key

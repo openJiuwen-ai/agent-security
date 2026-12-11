@@ -67,15 +67,6 @@ def test_the_same_data_dir_with_a_different_db_path_fails(
         )
 
 
-def test_etcd_without_a_node_id_is_refused(tmp_path):
-    etcd = EtcdConfig(endpoints=("http://127.0.0.1:2379",))
-    with pytest.raises(InvalidError, match="node_id"):
-        Vault.open(
-            Config(data_dir=str(tmp_path), etcd=etcd),
-            make_test_schema(),
-        )
-
-
 def test_an_empty_namespace_means_the_default_namespace(tmp_path):
     """Leaving the namespace out and naming the default are one keyspace."""
     schema = make_test_schema()

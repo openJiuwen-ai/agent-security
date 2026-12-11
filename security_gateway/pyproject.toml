@@ -16,6 +16,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Exactly one etcd backend, selected by ``etcd.client``. There is no
+# automatic fallback: installing both would reintroduce the protobuf
+# conflict the default avoids.
+etcd3gw = ["etcd3gw>=2.4"]
+etcd3 = ["etcd3>=0.12", "protobuf>=3.20,<4"]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
