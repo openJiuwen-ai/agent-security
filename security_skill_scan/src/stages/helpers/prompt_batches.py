@@ -149,7 +149,8 @@ async def run_prompt_batches(
     if plan.fits:
         return await scan_batch(list(chunks), ctx, **scan_kwargs)
 
-    body_budget = budget.remaining(split_values, reserve=512, minimum=1_000)
+    minimum = min(1_000, max(1, budget.max_chars // 4))
+    body_budget = budget.remaining(split_values, reserve=512, minimum=minimum)
     sharded: list[FileChunk] = []
     for chunk in chunks:
         sharded.extend(

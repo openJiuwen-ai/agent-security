@@ -864,9 +864,19 @@ class CodeValidateStage:
             batch_indices = [all_indices]
             send_ast = False
         else:
-            source_budget = max(
-                1, max_chars - _fixed_prompt_chars(self._prompt_template, ast_summary)
-            )
+            fixed_prompt = _fixed_prompt_chars(self._prompt_template, ast_summary)
+            if fixed_prompt > max_chars:
+                ctx.warnings.append(
+                    f"code_validate: fixed prompt of {fixed_prompt} chars "
+                    f"exceeds budget max_chars_per_batch {max_chars}; degrading all "
+                    "findings to uncertain"
+                )
+                return findings + self._degrade(
+                    upstream_findings,
+                    ctx,
+                    reason="fixed prompt exceeds max_chars_per_batch",
+                )
+            source_budget = max(1, max_chars - fixed_prompt)
             batch_indices = _merge_overlapping_clusters(
                 finding_ranges,
                 findings=upstream_findings,

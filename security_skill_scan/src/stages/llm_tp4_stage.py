@@ -251,6 +251,14 @@ def _prompt_values(
 # ─── Stage ─────────────────────────────────────────────────────────────────
 
 
+def reduce_tp4_findings(findings: list[Finding]) -> list[Finding]:
+    """Collapse TP4 batches to one mismatch while preserving coverage gaps."""
+    mismatches = [f for f in findings if f.rule_id == LLMTP4Stage._RULE_ID_MISMATCH]
+    others = [f for f in findings if f.rule_id != LLMTP4Stage._RULE_ID_MISMATCH]
+    if not mismatches:
+        return others
+    return [*others, max(mismatches, key=lambda f: f.confidence)]
+
 class LLMTP4Stage:
     """Async validator that cross-checks discovery findings vs the declaration.
 
@@ -500,19 +508,8 @@ class LLMTP4Stage:
 
     @classmethod
     def _reduce_mismatches(cls, findings: list[Finding]) -> list[Finding]:
-        """Keep the highest-confidence mismatch.
-
-        A batch can only see part of the code, so several batches may report
-        a mismatch.  The stage contract is one mismatch finding per scan;
-        keeping the highest-confidence one preserves that contract without
-        double-counting the same declared-vs-actual gap.
-        """
-        mismatches = [
-            f for f in findings if f.rule_id == cls._RULE_ID_MISMATCH
-        ]
-        if not mismatches:
-            return []
-        return [max(mismatches, key=lambda f: f.confidence)]
+        """Keep one mismatch and preserve every coverage gap."""
+        return reduce_tp4_findings(findings)
 
     # ─── Helpers ─────────────────────────────────────────────────────────────
 

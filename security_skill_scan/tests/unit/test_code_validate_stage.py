@@ -710,6 +710,41 @@ class TestShardingDesign:
         assert any("exceeds budget" in w for w in ctx.warnings)
 
     @pytest.mark.asyncio
+    async def test_fixed_prompt_over_budget_degrades_all_findings_once(
+        self, make_finding: Any, make_chunk: Any
+    ) -> None:
+        findings = [
+            make_finding(rule_id="regex.rce", file_path="a.py"),
+            make_finding(rule_id="regex.ssti", file_path="b.py"),
+        ]
+        ctx = _build_ctx(
+            chunks={
+                "a.py": [make_chunk(file_path="a.py")],
+                "b.py": [make_chunk(file_path="b.py")],
+            }
+        )
+        calls: list[tuple[str, str]] = []
+
+        async def _chat(system: str, user: str) -> str:
+            calls.append((system, user))
+            return "[]"
+
+        llm = MagicMock()
+        llm.chat = _chat
+        stage = CodeValidateStage()
+        setattr(stage, "_llm", llm)
+
+        result = await stage.run(
+            ctx=ctx,
+            upstream={"regex_code": findings, "semgrep": []},
+            max_chars_per_batch=200,
+        )
+
+        assert calls == []
+        assert len(result) == len(findings)
+        assert all(f.verdict == "uncertain" for f in result)
+        assert sum("fixed prompt" in w for w in ctx.warnings) == 1
+    @pytest.mark.asyncio
     async def test_rendered_prompt_boundary_accepts_exact_budget(
         self, make_finding: Any, make_chunk: Any
     ) -> None:

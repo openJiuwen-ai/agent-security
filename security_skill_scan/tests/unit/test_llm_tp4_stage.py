@@ -39,6 +39,7 @@ from security_skill_scan.stages.llm_tp4_stage import (
     _render_chunks_block,
     _severity_from_confidence,
     _validate_tp4,
+    reduce_tp4_findings,
 )
 
 PROMPTS_DIR = (
@@ -1044,6 +1045,44 @@ def _tp4_expected(
     return PromptBudget(system, template, 0).length(
         _tp4_values(declaration, block)
     )
+
+
+class TestReduceTP4Findings:
+    @staticmethod
+    def test_keeps_highest_confidence_mismatch_and_coverage_gap() -> None:
+        low = Finding(
+            "llm_tp4.declared_mismatch", "medium", 0.4, None, None, "low"
+        )
+        high = Finding(
+            "llm_tp4.declared_mismatch", "high", 0.9, None, None, "high"
+        )
+        gap = Finding(
+            "coverage_gap.llm_tp4.prompt_over_budget",
+            "low",
+            1.0,
+            None,
+            None,
+            "skipped",
+        )
+
+        result = reduce_tp4_findings([low, gap, high])
+
+        assert len(result) == 2
+        assert high in result
+        assert gap in result
+        assert low not in result
+
+    @staticmethod
+    def test_keeps_only_coverage_gaps_when_no_mismatch() -> None:
+        gap = Finding(
+            "coverage_gap.llm_tp4.prompt_over_budget",
+            "low",
+            1.0,
+            None,
+            None,
+            "skipped",
+        )
+        assert reduce_tp4_findings([gap]) == [gap]
 
 
 class TestTP4EstimateUsesRenderedPrompt:
