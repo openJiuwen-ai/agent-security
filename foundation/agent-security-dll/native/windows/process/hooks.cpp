@@ -1346,10 +1346,8 @@ BOOL WINAPI Hook_CreateProcessW(LPCWSTR application, LPWSTR command, LPSECURITY_
 BOOL WINAPI Hook_CreateProcessA(LPCSTR application, LPSTR command, LPSECURITY_ATTRIBUTES process_attributes, LPSECURITY_ATTRIBUTES thread_attributes, BOOL inherit, DWORD flags, LPVOID environment, LPCSTR directory, LPSTARTUPINFOA startup, LPPROCESS_INFORMATION information) {
     wchar_t wide_application[SANDBOX_PATH_CAP];
     wchar_t wide_command[SANDBOX_TEXT_CAP];
-    wchar_t wide_directory[SANDBOX_PATH_CAP];
     const wchar_t* app = nullptr;
     wchar_t* cmd = nullptr;
-    const wchar_t* dir = nullptr;
     if (depth() > 0) {
         return Real_CreateProcessA(application, command, process_attributes, thread_attributes, inherit, flags, environment, directory, startup, information);
     }
@@ -1367,21 +1365,14 @@ BOOL WINAPI Hook_CreateProcessA(LPCSTR application, LPSTR command, LPSECURITY_AT
         }
         cmd = wide_command;
     }
-    if (directory != nullptr) {
-        if (!ansi_to_wide(directory, wide_directory, SANDBOX_PATH_CAP)) {
-            SetLastError(ERROR_ACCESS_DENIED);
-            return FALSE;
-        }
-        dir = wide_directory;
-    }
     return spawn(app, cmd, flags, information, [&](DWORD next_flags, PROCESS_INFORMATION* out, const wchar_t* image) {
-        STARTUPINFOW wide_startup = {};
-        wide_startup.cb = sizeof(wide_startup);
-        if (startup != nullptr) {
-            wide_startup.dwFlags = startup->dwFlags;
-            wide_startup.wShowWindow = startup->wShowWindow;
-        }
-        return Real_CreateProcessW(image, cmd, process_attributes, thread_attributes, inherit, next_flags, nullptr, dir, &wide_startup, out);
+        (void)image; /* P2-1: keep the ANSI call ANSI. The original STARTUPINFOA,
+                        environment block, command line and directory are passed
+                        untouched to the real A-version API; the wide image is
+                        used for the policy decision only. */
+        return Real_CreateProcessA(application, command, process_attributes,
+                                   thread_attributes, inherit, next_flags,
+                                   environment, directory, startup, out);
     });
 }
 
@@ -1394,10 +1385,8 @@ BOOL WINAPI Hook_CreateProcessAsUserW(HANDLE token, LPCWSTR application, LPWSTR 
 BOOL WINAPI Hook_CreateProcessAsUserA(HANDLE token, LPCSTR application, LPSTR command, LPSECURITY_ATTRIBUTES process_attributes, LPSECURITY_ATTRIBUTES thread_attributes, BOOL inherit, DWORD flags, LPVOID environment, LPCSTR directory, LPSTARTUPINFOA startup, LPPROCESS_INFORMATION information) {
     wchar_t wide_application[SANDBOX_PATH_CAP];
     wchar_t wide_command[SANDBOX_TEXT_CAP];
-    wchar_t wide_directory[SANDBOX_PATH_CAP];
     const wchar_t* app = nullptr;
     wchar_t* cmd = nullptr;
-    const wchar_t* dir = nullptr;
     if (depth() > 0) {
         CreateProcessAsUserA_t real = Real_CreateProcessAsUserA != nullptr ? Real_CreateProcessAsUserA : Real_CreateProcessAsUserA_Kernel;
         return real(token, application, command, process_attributes, thread_attributes, inherit, flags, environment, directory, startup, information);
@@ -1416,25 +1405,17 @@ BOOL WINAPI Hook_CreateProcessAsUserA(HANDLE token, LPCSTR application, LPSTR co
         }
         cmd = wide_command;
     }
-    if (directory != nullptr) {
-        if (!ansi_to_wide(directory, wide_directory, SANDBOX_PATH_CAP)) {
-            SetLastError(ERROR_ACCESS_DENIED);
-            return FALSE;
-        }
-        dir = wide_directory;
-    }
-    if (Real_CreateProcessAsUserW == nullptr) {
+    CreateProcessAsUserA_t real_as_user = Real_CreateProcessAsUserA != nullptr
+        ? Real_CreateProcessAsUserA : Real_CreateProcessAsUserA_Kernel;
+    if (real_as_user == nullptr) {
         SetLastError(ERROR_ACCESS_DENIED);
         return FALSE;
     }
     return spawn(app, cmd, flags, information, [&](DWORD next_flags, PROCESS_INFORMATION* out, const wchar_t* image) {
-        STARTUPINFOW wide_startup = {};
-        wide_startup.cb = sizeof(wide_startup);
-        if (startup != nullptr) {
-            wide_startup.dwFlags = startup->dwFlags;
-            wide_startup.wShowWindow = startup->wShowWindow;
-        }
-        return Real_CreateProcessAsUserW(token, image, cmd, process_attributes, thread_attributes, inherit, next_flags, nullptr, dir, &wide_startup, out);
+        (void)image; /* P2-1: keep the ANSI call ANSI; see Hook_CreateProcessA. */
+        return real_as_user(token, application, command, process_attributes,
+                            thread_attributes, inherit, next_flags,
+                            environment, directory, startup, out);
     });
 }
 
