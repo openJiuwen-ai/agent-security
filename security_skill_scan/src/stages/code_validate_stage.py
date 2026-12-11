@@ -50,6 +50,7 @@ from security_skill_scan.core.types import (
     Verdict,
     make_validator_finding,
 )
+
 # Re-use the helpers' semaphore-bounded gather (§11: stages should NOT
 # reimplement concurrency control).  Imported at module top so the symbol is
 # available before the class body is evaluated.
@@ -409,6 +410,7 @@ def _trace_call_chain(
 def _merge_overlapping_clusters(
     finding_ranges: list[list[SourceRange]],
     *,
+    findings: list[Finding],
     max_chars_per_batch: int,
     ctx: SkillContext,
 ) -> list[list[int]]:
@@ -427,7 +429,8 @@ def _merge_overlapping_clusters(
 
     Args:
         finding_ranges: Per-finding list of traced ranges (indices align with findings).
-        max_chars_per_batch: Prompt-char budget per LLM call.
+        findings: Full findings list (used to price the rendered findings block).
+        max_chars_per_batch: Prompt-char budget per LLM call, including source and findings JSON.
         ctx: Scan context (to measure actual dedup'd source cost per cluster).
 
     Returns:
@@ -459,13 +462,13 @@ def _merge_overlapping_clusters(
 
     for f, spans in by_file.items():
         spans.sort()
-        cur_s, cur_e, cur_owner = spans[0]
+        cur_e, cur_owner = spans[0][1], spans[0][2]
         for s, e, idx in spans[1:]:
             if s <= cur_e:  # overlap → union owners
                 union(cur_owner, idx)
                 cur_e = max(cur_e, e)
             else:
-                cur_s, cur_e, cur_owner = s, e, idx
+                cur_e, cur_owner = e, idx
 
     # Group findings by cluster root.
     clusters: dict[int, list[int]] = {}
@@ -480,7 +483,10 @@ def _merge_overlapping_clusters(
         for i in cl:
             all_ranges.extend(finding_ranges[i])
         deduped = _dedup_ranges(all_ranges)
-        cluster_chars.append(len(_slice_source(ctx, deduped)))
+        cluster_chars.append(
+            len(_slice_source(ctx, deduped))
+            + len(_render_findings_block(findings, cl))
+        )
 
     # Greedy pack clusters into budget-bounded batches.  A cluster larger than
     # budget still forms its own batch (no truncation).
@@ -863,6 +869,7 @@ class CodeValidateStage:
             )
             batch_indices = _merge_overlapping_clusters(
                 finding_ranges,
+                findings=upstream_findings,
                 max_chars_per_batch=source_budget,
                 ctx=ctx,
             )
@@ -1014,7 +1021,8 @@ class CodeValidateStage:
         parsed = self._parse_llm_response(raw)
         if parsed is None:
             ctx.warnings.append(
-                f"code_validate: LLM returned non-JSON response for batch of {len(indices)} findings"
+                "code_validate: LLM returned non-JSON response for batch "
+                f"of {len(indices)} findings"
             )
             return self._degrade(
                 [findings[i] for i in indices],

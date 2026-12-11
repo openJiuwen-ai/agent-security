@@ -47,6 +47,7 @@ from security_skill_scan.stages.code_validate_stage import (
     _dedup_ranges,
     _load_prompt,
     _merge_overlapping_clusters,
+    _render_findings_block,
     _render_prompt,
     _render_user_prompt,
     _slice_source,
@@ -587,7 +588,14 @@ class TestShardingDesign:
             "b.py": [FileChunk("b.py", 1, 3, True, "y" * 10)],
         })
         batches = _merge_overlapping_clusters(
-            finding_ranges, max_chars_per_batch=100_000, ctx=ctx,
+            finding_ranges,
+            findings=[
+                Finding("r0", "critical", 0.9, "a.py", 1, "x"),
+                Finding("r1", "critical", 0.9, "a.py", 5, "x"),
+                Finding("r2", "critical", 0.9, "b.py", 1, "x"),
+            ],
+            max_chars_per_batch=100_000,
+            ctx=ctx,
         )
         # All three in one batch (budget easily holds).
         assert len(batches) == 1
@@ -607,7 +615,14 @@ class TestShardingDesign:
             "b.py": [FileChunk("b.py", 1, 3, True, "y" * 10)],
         })
         batches = _merge_overlapping_clusters(
-            finding_ranges, max_chars_per_batch=5, ctx=ctx,
+            finding_ranges,
+            findings=[
+                Finding("r0", "critical", 0.9, "a.py", 1, "x"),
+                Finding("r1", "critical", 0.9, "a.py", 5, "x"),
+                Finding("r2", "critical", 0.9, "b.py", 1, "x"),
+            ],
+            max_chars_per_batch=5,
+            ctx=ctx,
         )
         # Cluster {0,1} exceeds tiny budget → own batch; {2} another.
         assert len(batches) == 2
@@ -615,9 +630,37 @@ class TestShardingDesign:
         assert sorted(flat) == [0, 1, 2]
 
     @staticmethod
+    def test_merge_clusters_prices_the_findings_block() -> None:
+        findings = [
+            Finding("r0", "critical", 0.9, "a.py", 1, "x" * 200),
+            Finding("r1", "critical", 0.9, "b.py", 1, "x" * 200),
+        ]
+        finding_ranges: list[list[SourceRange]] = [
+            [("a.py", 1, 1)],
+            [("b.py", 1, 1)],
+        ]
+        ctx = _build_ctx(chunks={
+            "a.py": [FileChunk("a.py", 1, 1, True, "x" * 50)],
+            "b.py": [FileChunk("b.py", 1, 1, True, "y" * 50)],
+        })
+        source_a = _slice_source(ctx, finding_ranges[0])
+        source_b = _slice_source(ctx, finding_ranges[1])
+        block = _render_findings_block(findings, [0])
+        budget = max(len(source_a), len(source_b)) + len(block)
+
+        batches = _merge_overlapping_clusters(
+            finding_ranges,
+            findings=findings,
+            max_chars_per_batch=budget,
+            ctx=ctx,
+        )
+
+        assert len(batches) == 2
+
+    @staticmethod
     def test_merge_clusters_empty() -> None:
         ctx = _build_ctx()
-        assert _merge_overlapping_clusters([], max_chars_per_batch=100, ctx=ctx) == []
+        assert _merge_overlapping_clusters([], findings=[], max_chars_per_batch=100, ctx=ctx) == []
 
     @staticmethod
     def test_rendered_prompt_includes_fixed_template_and_payload() -> None:
