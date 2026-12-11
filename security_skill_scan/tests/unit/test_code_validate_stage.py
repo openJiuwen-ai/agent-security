@@ -24,12 +24,12 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import random
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-
 from security_skill_scan.core.context import SkillContextBuilder
 from security_skill_scan.core.stages import AsyncStage, UpstreamFindings
 from security_skill_scan.core.types import (
@@ -45,7 +45,6 @@ from security_skill_scan.stages.code_validate_stage import (
     SourceRange,
     _aggregate_ast_summary,
     _dedup_ranges,
-    _fixed_prompt_chars,
     _load_prompt,
     _merge_overlapping_clusters,
     _render_prompt,
@@ -54,7 +53,6 @@ from security_skill_scan.stages.code_validate_stage import (
     _trace_call_chain,
     _validate_entry,
 )
-
 
 # ─── Fixtures ───────────────────────────────────────────────────────────────
 
@@ -629,7 +627,6 @@ class TestShardingDesign:
         ]
         ranges: list[SourceRange] = [("a.py", 1, 2)]
         ctx = _build_ctx(chunks={"a.py": [FileChunk("a.py", 1, 2, True, "x" * 50)]})
-        stage = CodeValidateStage()
         source = _slice_source(ctx, ranges)
         system, user = _render_prompt(
             _load_prompt(), findings, [0, 1], source, ""
@@ -765,6 +762,41 @@ class TestShardingDesign:
             max_chars_per_batch=budget,
         )
         assert all(n <= budget for n in calls)
+
+    @pytest.mark.asyncio
+    async def test_rendered_prompt_budget_fuzz(
+        self,
+        make_finding: Any,
+        make_chunk: Any,
+    ) -> None:
+        finding = make_finding(rule_id="regex.rce")
+        chunk = make_chunk()
+        ctx = _build_ctx(chunks={finding.file_path: [chunk]})
+        ranges = _dedup_ranges(_trace_call_chain(finding, "", ctx))
+        source = _slice_source(ctx, ranges)
+        system, user = _render_prompt(_load_prompt(), [finding], [0], source, "")
+        exact = len(system) + len(user)
+        rng = random.Random(0xB0A7D)
+        calls: list[int] = []
+
+        async def _chat(system: str, user: str) -> str:
+            calls.append(len(system) + len(user))
+            return "[]"
+
+        llm = MagicMock()
+        llm.chat = _chat
+        stage = CodeValidateStage()
+        setattr(stage, "_llm", llm)
+
+        for _ in range(20):
+            budget = rng.randint(100, exact + 2_000)
+            calls.clear()
+            await stage.run(
+                ctx=ctx,
+                upstream={"regex_code": [finding], "semgrep": []},
+                max_chars_per_batch=budget,
+            )
+            assert all(n <= budget for n in calls)
 
     @pytest.mark.asyncio
     async def test_run_single_batch_when_skill_fits_budget(
@@ -1303,7 +1335,9 @@ class TestPromptSubstitution:
 
         await stage.run(
             ctx=ctx, upstream={"regex_code": [f1, f2], "semgrep": []},
-            max_chars_per_batch=_sharding_budget(stage, ctx, f1, (f2,)),  # force shard → send_ast=True
+            max_chars_per_batch=_sharding_budget(
+                stage, ctx, f1, (f2,)
+            ),  # force shard -> send_ast=True
         )
 
         assert len(captured) == 2  # two batches

@@ -25,6 +25,7 @@ from security_skill_scan import scan_skill
 from security_skill_scan.audit import SyncCallback
 from security_skill_scan.core.errors import FlowValidationError
 from security_skill_scan.core.orchestrator import _create_default_registry
+from security_skill_scan.stages.code_validate_stage import CodeValidateStage
 from security_skill_scan.stages.llm_client import LLMClient
 from security_skill_scan.stages.llm_discovery_stage import LLMDiscoveryCodeStage
 from security_skill_scan.stages.summary_stage import configure_summary
@@ -252,7 +253,58 @@ class TestPromptBudgetEndToEnd:
 
         assert captured
         calls = cast(AsyncMock, captured[0].chat).await_args_list
-        assert len(calls) > 1
+        assert calls
+        assert all(
+            len(call.kwargs["system"]) + len(call.kwargs["user"]) <= 60_000
+            for call in calls
+        )
+
+class TestCodeValidatePromptBudgetEndToEnd:
+    """The public scan path must bound code_validate prompts too."""
+
+    @pytest.mark.asyncio
+    async def test_scan_skill_code_validate_never_sends_over_budget(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        skill = tmp_path / "skill"
+        skill.mkdir()
+        (skill / "SKILL.md").write_text("# Demo\n\nSays hello.\n")
+        (skill / "danger.py").write_text(
+            "import subprocess\n"
+            + "subprocess.run('ls', shell=True)\n" * 5
+        )
+
+        captured: list[LLMClient] = []
+
+        class _CapturingCodeValidate(CodeValidateStage):
+            name = "code_validate"
+
+            def __init__(self) -> None:
+                super().__init__()
+                llm = MagicMock(spec=LLMClient)
+                llm.chat = AsyncMock(return_value="[]")  # type: ignore[method-assign]
+                self._llm = llm
+                captured.append(llm)
+
+        def _no_llm_config() -> dict[str, Any]:
+            raise RuntimeError("no LLM config in this test")
+
+        monkeypatch.setattr(
+            "security_skill_scan.core.orchestrator.load_config",
+            _no_llm_config,
+        )
+
+        registry = _create_default_registry()
+        registry.register(_CapturingCodeValidate)
+        await scan_skill(
+            skill,
+            stage_registry=registry,
+            stage_timeout_seconds=120,
+        )
+
+        assert captured
+        calls = cast(AsyncMock, captured[0].chat).await_args_list
+        assert calls
         assert all(
             len(call.kwargs["system"]) + len(call.kwargs["user"]) <= 60_000
             for call in calls

@@ -26,7 +26,6 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-
 from security_skill_scan.core.stages import AsyncStage, UpstreamFindings
 from security_skill_scan.core.types import (
     FileChunk,
@@ -43,7 +42,6 @@ from security_skill_scan.stages.llm_validate_stage import (
     _parse_llm_response,
     _render_findings_block,
 )
-
 
 # ─── Fixtures ───────────────────────────────────────────────────────────────
 
@@ -889,6 +887,96 @@ class TestSizeLimit:
     @staticmethod
     def test_compute_input_size_includes_fixed_template_overhead() -> None:
         assert _compute_input_size([], None, "", fixed=15_040) >= 15_040
+
+
+class TestRenderedPromptBoundary:
+    """The final rendered prompt, not an estimate, is the hard budget."""
+
+    @pytest.mark.asyncio
+    async def test_exact_budget_calls_and_one_over_degrades(
+        self, make_finding: Any
+    ) -> None:
+        finding = make_finding(file_path=None, line_number=None, evidence="x")
+        ctx = _build_ctx(skill_md="# small")
+        ctx.chunks = {}
+        calls: list[int] = []
+
+        async def _chat(system: str, user: str) -> str:
+            calls.append(len(system) + len(user))
+            return "[]"
+
+        llm = MagicMock()
+        llm.chat = _chat
+        stage = LLMValidateStage()
+        setattr(stage, "_llm", llm)
+        upstream: UpstreamFindings = {"llm_tp4": [finding], "regex_txt": []}
+
+        await stage.run(
+            ctx=ctx,
+            upstream=upstream,
+            max_chars_per_batch=200_000,
+        )
+        assert len(calls) == 1
+        exact = calls[0]
+
+        calls.clear()
+        await stage.run(
+            ctx=ctx,
+            upstream=upstream,
+            max_chars_per_batch=exact,
+        )
+        assert calls == [exact]
+
+        calls.clear()
+        await stage.run(
+            ctx=ctx,
+            upstream=upstream,
+            max_chars_per_batch=exact - 1,
+        )
+        assert calls == []
+        assert any(
+            "max_chars" in warning or "exceeds" in warning
+            for warning in ctx.warnings
+        )
+
+    @pytest.mark.asyncio
+    async def test_budget_fuzz_never_sends_over_budget(
+        self, make_finding: Any
+    ) -> None:
+        import random
+
+        finding = make_finding(file_path=None, line_number=None, evidence="x")
+        ctx = _build_ctx(skill_md="# small")
+        ctx.chunks = {}
+        upstream: UpstreamFindings = {"llm_tp4": [finding], "regex_txt": []}
+        rng = random.Random(0xB0A7D)
+
+        calls: list[int] = []
+
+        async def _chat(system: str, user: str) -> str:
+            calls.append(len(system) + len(user))
+            return "[]"
+
+        llm = MagicMock()
+        llm.chat = _chat
+        stage = LLMValidateStage()
+        setattr(stage, "_llm", llm)
+        await stage.run(
+            ctx=ctx,
+            upstream=upstream,
+            max_chars_per_batch=200_000,
+        )
+        exact = calls[0]
+
+        for _ in range(20):
+            budget = rng.randint(100, exact + 2_000)
+            calls.clear()
+            await stage.run(
+                ctx=ctx,
+                upstream=upstream,
+                max_chars_per_batch=budget,
+            )
+            assert all(length <= budget for length in calls)
 
 
 # ─── Prompt content ─────────────────────────────────────────────────────────

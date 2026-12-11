@@ -491,13 +491,8 @@ class LLMValidateStage:
         }
 
         def pinned_size(md: str | None, ast: str) -> int:
-            return budget.length(
-                {
-                    **empty_values,
-                    "<<<SKILL_MD>>>": md or "",
-                    "<<<AST_SUMMARY>>>": ast,
-                }
-            )
+            system, user = self._build_prompt(md, ast, [], "")
+            return len(system) + len(user)
 
         if pinned_size(skill_md, ast_summary) > max_chars:
             ast_summary = ""
@@ -509,6 +504,8 @@ class LLMValidateStage:
                         f"budget ({len(skill_md)} -> {keep} chars)"
                     )
                     skill_md = skill_md[:keep]
+
+        fixed_prompt = pinned_size(None, "")
 
         if pinned_size(skill_md, ast_summary) > max_chars:
             ctx.warnings.append(
@@ -528,10 +525,10 @@ class LLMValidateStage:
         #    the budget is genuinely exceeded, so small skills keep the
         #    original single-call behaviour.
         source = _source_slices(ctx, upstream_findings, window=self._SOURCE_WINDOW)
-        estimated = _compute_input_size(
-            upstream_findings, skill_md, ast_summary, source, fixed=budget.length(empty_values)
+        system_prompt, user = self._build_prompt(
+            skill_md, ast_summary, upstream_findings, source
         )
-        if estimated <= max_chars:
+        if len(system_prompt) + len(user) <= max_chars:
             return findings + await self._scan_batch(
                 upstream_findings,
                 ctx,
@@ -539,7 +536,7 @@ class LLMValidateStage:
                 skill_md,
                 ast_summary,
                 max_chars=max_chars,
-                fixed=budget.length(empty_values),
+                fixed=fixed_prompt,
             )
 
         # 7. Batch findings greedily.  A single finding whose own evidence
@@ -551,7 +548,7 @@ class LLMValidateStage:
             skill_md,
             ast_summary,
             max_chars,
-            fixed=budget.length(empty_values),
+            fixed=fixed_prompt,
         )
         for original in too_big:
             ctx.warnings.append(
@@ -568,7 +565,7 @@ class LLMValidateStage:
                 skill_md,
                 ast_summary,
                 max_chars=max_chars,
-                fixed=budget.length(empty_values),
+                fixed=fixed_prompt,
             )
             for batch in batches
         ]

@@ -551,7 +551,9 @@ class TestValidateBatchingBranches:
         stage = LLMValidateStage()
         fixed = _fixed_prompt_len(stage)
         findings_block = _render_findings_block([finding])
-        max_chars = fixed + len(skill) + len(findings_block) + 10
+        # Keep enough room for SKILL.md + findings, but not for the AST
+        # section, so the stage must drop AST first.
+        max_chars = fixed + len(skill) + len(findings_block) - 200
 
         ast_chunk = _chunk("print(1)\n", "a.py")
         ast_chunk.ast_summary = {
