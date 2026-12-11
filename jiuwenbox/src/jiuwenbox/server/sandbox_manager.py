@@ -111,6 +111,9 @@ from jiuwenbox.server.workspace import JIUWENBOX_HOME
 from jiuwenbox.supervisor.win_acl_ownership import WindowsAclCleanupError, WindowsAclOwnershipConflict
 from jiuwenbox.server.policy_update_store import PolicyUpdateStore
 from jiuwenbox.server.runtime.errors import (
+    LimitExceededError,
+    RequestFormatError,
+    RuntimeUnavailableError,
     SandboxConflictError,
     SandboxCreateError,
     SandboxNotFoundError,
@@ -1909,6 +1912,24 @@ class SandboxManager:
                 runtime,
             )
 
+    @staticmethod
+    def _raise_search_error(result: RuntimeFileOpResult, sandbox_path: str) -> None:
+        """Translate a failed search result into the public exception type."""
+        if result.error == "limit_exceeded":
+            raise LimitExceededError(result.detail or "File search result limit")
+        if result.error == "not_found":
+            raise FileNotFoundError(sandbox_path)
+        if result.error == "bad_request":
+            raise RequestFormatError(result.detail or "invalid search request")
+        if result.error == "search_timeout":
+            raise RuntimeUnavailableError(
+                result.detail or "File search timed out"
+            )
+        raise SandboxStateError(
+            f"Failed to search files in '{sandbox_path}': "
+            f"{result.detail or result.error}"
+        )
+
     async def _search_files_in_sandbox_tracked(
         self,
         sandbox_id: str,
@@ -1926,14 +1947,15 @@ class SandboxManager:
         )
         if result.ok:
             return list(result.items or [])
-        if result.error != "unsupported":
-            if result.error == "not_found":
-                raise FileNotFoundError(sandbox_path)
-            raise SandboxStateError(
-                f"Failed to search files in '{sandbox_path}': "
-                f"{result.detail or result.error}"
-            )
+        if result.error not in (
+            "unsupported",
+            "daemon_unavailable",
+            "transport_failure",
+        ):
+            SandboxManager._raise_search_error(result, sandbox_path)
 
+        # ``unsupported`` / ``daemon_unavailable`` / ``transport_failure`` fall
+        # through to the in-sandbox exec fallback, matching list/read/write.
         script = textwrap.dedent(
             """
             import datetime
