@@ -240,10 +240,7 @@ done:
 
 static int run(int argc, wchar_t** argv) {
     wchar_t command[32768];
-    if (argc < 3) {
-        return 2;
-    }
-    if (_wcsicmp(argv[1], L"ansi-self") == 0) {
+    if (argc >= 2 && _wcsicmp(argv[1], L"ansi-self") == 0) {
         char buffer[1024] = {};
         char module[MAX_PATH] = {};
         char output[2304] = {};
@@ -263,6 +260,9 @@ static int run(int argc, wchar_t** argv) {
             return 3;
         }
         return 0;
+    }
+    if (argc < 3) {
+        return 2;
     }
     if (_wcsicmp(argv[1], L"exec-a") == 0 && argc >= 4) {
         const wchar_t* application = _wcsicmp(argv[2], L"-") == 0 ? nullptr : argv[2];
