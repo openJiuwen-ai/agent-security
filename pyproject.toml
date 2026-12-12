@@ -120,6 +120,7 @@ security-skill-scan = { path = "security_skill_scan", editable = true }
 members = [
     "agent_shield",
     "agent_ssas",
+    "foundation/security-accel",
     "foundation/security-mask",
     "foundation/agent-security-dll",
     "jiuwenbox",

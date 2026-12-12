@@ -24,6 +24,7 @@ COMPONENTS = {
     "agent_shield": "agent_shield",               # 扁平布局：目录即包
     "agent_ssas": "agent_ssas/src/agent_ssas",   # src 布局
     "agent_security_dll": "foundation/agent-security-dll/src/agent_security_dll",  # src 布局；Windows 二进制随 wheel 内置
+    "security_accel": "foundation/security-accel/src/security_accel",
     "security_mask": "foundation/security-mask/src/security_mask",
     "jiuwenbox": "jiuwenbox/src/jiuwenbox",      # src 布局
     "security_gateway": "security_gateway/src",  # src 目录即包（同其成员 pyproject 的 package-dir）
@@ -38,6 +39,7 @@ package_data = {
     "agent_shield.tool_permission.runtime": ["defaults.yaml"],
     "agent_ssas": ["**/*.yaml"],
     "agent_security_dll": ["bin/*/*.dll", "bin/*/*.exe", "bin/*/*.manifest.json"],
+    "security_accel": ["*.pyd", "*.so", "*.dylib"],
     "jiuwenbox": ["configs/*.yaml"],
     "security_skill_scan": [
         "configs/flow/*.yaml",
