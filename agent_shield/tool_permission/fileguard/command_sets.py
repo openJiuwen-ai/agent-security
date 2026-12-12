@@ -26,6 +26,11 @@ PATH_AWARE_COMMANDS = frozenset({
     "remove-item", "ri", "new-item", "ni",
     "copy-item", "cpi", "move-item", "mi", "rename-item", "rni",
     "expand-archive", "compress-archive",
+    # Download / network-transfer commands with file outputs
+    "invoke-webrequest", "iwr", "invoke-restmethod", "irm",
+    "curl", "wget", "start-bitstransfer", "certutil", "bitsadmin",
+    # Process launchers with file redirection parameters
+    "start-process", "saps", "start",
 })
 
 NT_CMD_SWITCH_COMMANDS = frozenset({
@@ -90,6 +95,23 @@ PS_NAMED_PATH_CMDS = frozenset({
 # Tree wipers handled as delete/write (also listed for destructive analysis).
 WIPE_CMDS = frozenset({"rimraf", "deltree"})
 
+# Network download / transfer tools that write to explicit output operands.
+DOWNLOAD_CMDS = frozenset({
+    "invoke-webrequest", "iwr", "invoke-restmethod", "irm",
+    "curl", "wget", "start-bitstransfer", "certutil", "bitsadmin",
+})
+
+# Process launchers that accept file-redirection parameters.
+PROCESS_REDIRECT_CMDS = frozenset({"start-process", "saps", "start"})
+
+PS_DOWNLOAD_WRITE_FLAGS = frozenset({"-outfile"})
+PS_DOWNLOAD_READ_FLAGS = frozenset({"-infile"})
+PS_PROCESS_WRITE_FLAGS = frozenset({
+    "-redirectstandardoutput", "-redirectstandarderror",
+})
+PS_PROCESS_READ_FLAGS = frozenset({"-redirectstandardinput"})
+PS_PROCESS_EXEC_FLAGS = frozenset({"-filepath"})
+
 __all__ = [
     "PATH_AWARE_COMMANDS",
     "NT_CMD_SWITCH_COMMANDS",
@@ -104,4 +126,11 @@ __all__ = [
     "SYNC_CMDS",
     "PS_NAMED_PATH_CMDS",
     "WIPE_CMDS",
+    "DOWNLOAD_CMDS",
+    "PROCESS_REDIRECT_CMDS",
+    "PS_DOWNLOAD_WRITE_FLAGS",
+    "PS_DOWNLOAD_READ_FLAGS",
+    "PS_PROCESS_WRITE_FLAGS",
+    "PS_PROCESS_READ_FLAGS",
+    "PS_PROCESS_EXEC_FLAGS",
 ]

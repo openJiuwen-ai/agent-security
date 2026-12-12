@@ -45,8 +45,22 @@ def test_every_registered_cmdlet_alias_is_path_aware():
 
 @pytest.mark.parametrize(
     "table",
-    [sets.READ_CMDS, sets.WRITE_CMDS, sets.DELETE_CMDS, sets.PS_NAMED_PATH_CMDS],
-    ids=["READ_CMDS", "WRITE_CMDS", "DELETE_CMDS", "PS_NAMED_PATH_CMDS"],
+    [
+        sets.READ_CMDS,
+        sets.WRITE_CMDS,
+        sets.DELETE_CMDS,
+        sets.PS_NAMED_PATH_CMDS,
+        sets.DOWNLOAD_CMDS,
+        sets.PROCESS_REDIRECT_CMDS,
+    ],
+    ids=[
+        "READ_CMDS",
+        "WRITE_CMDS",
+        "DELETE_CMDS",
+        "PS_NAMED_PATH_CMDS",
+        "DOWNLOAD_CMDS",
+        "PROCESS_REDIRECT_CMDS",
+    ],
 )
 def test_axis_tables_are_subset_of_path_aware_commands(table):
     assert table - sets.PATH_AWARE_COMMANDS == set()

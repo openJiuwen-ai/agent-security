@@ -23,9 +23,11 @@ from ..toolguard.command_canonicalize import (
 )
 from .command_sets import (
     DELETE_CMDS as _DELETE_CMDS,
+    DOWNLOAD_CMDS as _DOWNLOAD_CMDS,
     MOVE_CMDS as _MOVE_CMDS,
     NT_CMD_SWITCH_COMMANDS as _NT_CMD_SWITCH_COMMANDS,
     PATH_AWARE_COMMANDS as _PATH_AWARE_COMMANDS,
+    PROCESS_REDIRECT_CMDS as _PROCESS_REDIRECT_CMDS,
     PS_DEST_FLAGS as _PS_DEST_FLAGS,
     PS_NAMED_PATH_CMDS as _PS_NAMED_PATH_CMDS,
     PS_PATH_FLAGS as _PS_PATH_FLAGS,
@@ -35,6 +37,7 @@ from .command_sets import (
     TRANSFER_CMDS as _TRANSFER_CMDS,
     WRITE_CMDS as _WRITE_CMDS,
 )
+from .download_extract import extract_download_or_process_accesses
 from .file_tool_specs import (
     FileToolSpec,
     lookup_file_tool_specs,
@@ -679,6 +682,14 @@ def _path_aware_one_segment(
     if cmd0 not in _PATH_AWARE_COMMANDS:
         return [], None
     base = _resolve_extract_path(cwd) if cwd is not None else None
+    if cmd0 in _DOWNLOAD_CMDS or cmd0 in _PROCESS_REDIRECT_CMDS:
+        accesses = extract_download_or_process_accesses(
+            cmd0,
+            tokens,
+            lambda tok, bare: _resolve_shell_operand(tok, base, shell_type, bare=bare),
+            base=base,
+        )
+        return list(dict.fromkeys(accesses)), None
     path_tokens: list[tuple[Path, int]] = []
 
     def _append_path_token(tok: str, idx: int, *, require_path_shape: bool) -> None:
