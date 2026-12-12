@@ -138,10 +138,150 @@ static int execute(const wchar_t* application, wchar_t* command) {
     return 0;
 }
 
+/* P2-1/A-系冒烟：验证 CreateProcessA 钩子下 STARTF_USESTDHANDLES 管道句柄
+ * 不被丢弃（子进程能经 stdin 读到字节并回写 stdout）。子进程以 ansi-self
+ * 模式运行，同时回传其 GetModuleFileNameA（实际加载镜像），供父进程核对
+ * "决策镜像 == 执行镜像"。
+ * 注意：application 必须传绝对路径（spawn 对含 \ / 的 source 原样拷贝为
+ * 决策 image，此时才与执行镜像严格相等）；相对路径或无路径时决策经
+ * SearchPathW 解析，父进程无法预测，应传 "-" 仅验证管道。
+ * 需在 process_guard 注入环境中手动执行：
+ *   probe.exe exec-a <绝对路径或 -> "<child> ansi-self" */
+static int execute_ansi_pipe(const wchar_t* application, wchar_t* command) {
+    SECURITY_ATTRIBUTES attributes = {};
+    HANDLE input_read = INVALID_HANDLE_VALUE;
+    HANDLE input_write = INVALID_HANDLE_VALUE;
+    HANDLE output_read = INVALID_HANDLE_VALUE;
+    HANDLE output_write = INVALID_HANDLE_VALUE;
+    STARTUPINFOA startup = {};
+    PROCESS_INFORMATION information = {};
+    char input[128] = "probe-ansi-stdhandle";
+    char output[1024] = {};
+    char expected[MAX_PATH] = {};
+    char ansi_application[MAX_PATH] = {};
+    char ansi_command[32768];
+    DWORD written = 0;
+    DWORD got = 0;
+    DWORD total = 0;
+    DWORD code = 3;
+    BOOL ok;
+    attributes.nLength = sizeof(attributes);
+    attributes.bInheritHandle = TRUE;
+    if (!CreatePipe(&input_read, &input_write, &attributes, 0)) {
+        return 3;
+    }
+    if (!CreatePipe(&output_read, &output_write, &attributes, 0)) {
+        CloseHandle(input_read);
+        CloseHandle(input_write);
+        return 3;
+    }
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = input_read;
+    startup.hStdOutput = output_write;
+    startup.hStdError = output_write;
+    if (WideCharToMultiByte(CP_ACP, 0, command, -1, ansi_command, (int)sizeof(ansi_command), nullptr, nullptr) <= 0) {
+        CloseHandle(input_read);
+        CloseHandle(input_write);
+        CloseHandle(output_read);
+        CloseHandle(output_write);
+        return 3;
+    }
+    if (application != nullptr &&
+        (WideCharToMultiByte(CP_ACP, 0, application, -1, ansi_application, (int)sizeof(ansi_application), nullptr, nullptr) <= 0 ||
+         GetFullPathNameA(ansi_application, MAX_PATH, expected, nullptr) == 0)) {
+        CloseHandle(input_read);
+        CloseHandle(input_write);
+        CloseHandle(output_read);
+        CloseHandle(output_write);
+        return 3;
+    }
+    ok = CreateProcessA(application != nullptr ? ansi_application : nullptr, ansi_command,
+                        nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &information);
+    CloseHandle(input_read);
+    CloseHandle(output_write);
+    if (!ok) {
+        CloseHandle(input_write);
+        CloseHandle(output_read);
+        return denied_or_other();
+    }
+    if (!WriteFile(input_write, input, (DWORD)strlen(input), &written, nullptr)) {
+        code = 3;
+        goto done;
+    }
+    CloseHandle(input_write);
+    input_write = INVALID_HANDLE_VALUE;
+    while (total + 1 < sizeof(output) &&
+           ReadFile(output_read, output + total, (DWORD)(sizeof(output) - 1 - total), &got, nullptr) && got > 0) {
+        total += got;
+    }
+    output[total] = '\0';
+    if (strstr(output, input) == nullptr) {
+        code = 3; /* 管道数据未回传：STARTF_USESTDHANDLES 句柄丢失 */
+        goto done;
+    }
+    if (application != nullptr) {
+        char reported[MAX_PATH] = {};
+        const char* marker = strstr(output, "EXE:");
+        size_t index = 0;
+        if (marker == nullptr) {
+            code = 4;
+            goto done;
+        }
+        marker += 4;
+        while (marker[index] != '\0' && marker[index] != '\n' && index + 1 < sizeof(reported)) {
+            reported[index] = marker[index];
+            ++index;
+        }
+        if (_stricmp(reported, expected) != 0) {
+            code = 4; /* 执行镜像 != 策略决策镜像 */
+            goto done;
+        }
+    }
+    WaitForSingleObject(information.hProcess, 8000);
+    GetExitCodeProcess(information.hProcess, &code);
+done:
+    if (input_write != INVALID_HANDLE_VALUE) {
+        CloseHandle(input_write);
+    }
+    CloseHandle(output_read);
+    CloseHandle(information.hThread);
+    CloseHandle(information.hProcess);
+    return (int)code;
+}
+
 static int run(int argc, wchar_t** argv) {
     wchar_t command[32768];
+    if (argc >= 2 && _wcsicmp(argv[1], L"ansi-self") == 0) {
+        char buffer[1024] = {};
+        char module[MAX_PATH] = {};
+        char output[2304] = {};
+        DWORD count = 0;
+        DWORD written = 0;
+        if (!ReadFile(GetStdHandle(STD_INPUT_HANDLE), buffer, sizeof(buffer) - 1, &count, nullptr)) {
+            return 3;
+        }
+        buffer[count] = '\0';
+        if (GetModuleFileNameA(nullptr, module, MAX_PATH) == 0) {
+            return 3;
+        }
+        if (_snprintf_s(output, sizeof(output), _TRUNCATE, "%s\nEXE:%s\n", buffer, module) < 0) {
+            return 3;
+        }
+        if (!WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), output, (DWORD)strlen(output), &written, nullptr)) {
+            return 3;
+        }
+        return 0;
+    }
     if (argc < 3) {
         return 2;
+    }
+    if (_wcsicmp(argv[1], L"exec-a") == 0 && argc >= 4) {
+        const wchar_t* application = _wcsicmp(argv[2], L"-") == 0 ? nullptr : argv[2];
+        if (wcscpy_s(command, 32768, argv[3]) != 0) {
+            return 2;
+        }
+        return execute_ansi_pipe(application, command);
     }
     if (_wcsicmp(argv[1], L"check-file-policy") == 0 && argc == 4) {
         FILETIME created, exited, kernel, user;
