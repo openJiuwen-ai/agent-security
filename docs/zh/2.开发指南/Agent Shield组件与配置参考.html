@@ -430,6 +430,7 @@ key = <span class="s">"group:&lt;g&gt;/bot:&lt;b&gt;/user:&lt;u&gt;"</span>
             <div class="cand-row">
               <div class="cand"><b>原文</b><small>完整 command</small></div>
               <div class="cand"><b>剥壳</b><small>去掉 bash -c / pwsh -Command 等一层</small></div>
+              <div class="cand"><b>视图</b><small>剥零宽/不可见字符与命令位赋值反解<br>command_views.enabled（默认 true）应急关闭</small></div>
               <div class="cand"><b>子命令</b><small>AST 拆出的叶子</small></div>
             </div>
           </div>
@@ -715,6 +716,31 @@ key = <span class="s">"group:&lt;g&gt;/bot:&lt;b&gt;/user:&lt;u&gt;"</span>
         <li>⑤ 串内 <code>bash -c</code> → UNWRAPPED = <code>ls; rm x</code>。</li>
         <li>⑥ 方言 unknown（或显式 posix）→ bash AST → SUBCOMMAND <code>ls</code>、<code>rm x</code>。</li>
       </ul>
+    </div>
+  </section>
+
+  <section class="sec" id="command-views">
+    <h2>1.2 框架 · command_views 视图候选</h2>
+    <p class="sub">默认开启 · 纯文本变换不改写执行 · 判定只允许单向变严</p>
+    <div class="panel" style="margin-top:12px">
+      <div class="ph orange">配置项</div>
+      <table class="ref">
+        <tr><th>键</th><th>默认</th><th>说明</th></tr>
+        <tr>
+          <td class="k">command_views.enabled</td>
+          <td><code>true</code></td>
+          <td>视图候选总开关（<b>应急开关</b>）：false 时引擎只产出 原文/剥壳/子命令 候选，check_permission 与 evaluate_tiered_policy_directly 等平行 API 行为一致。判定语义不变——关闭只是少一类候选视图。</td>
+        </tr>
+        <tr>
+          <td class="k">command_views.max_command_chars</td>
+          <td><code>10240</code></td>
+          <td>性能旋钮：超过该长度的命令跳过视图变换（原文候选照常判定）。正整数；非法值在 update_config/install 时抛 ValueError。</td>
+        </tr>
+      </table>
+      <pre class="ex" style="margin-top:8px;font-size:11px"><span class="k">command_views</span>:
+  <span class="k">enabled</span>: <span class="n">true</span>              <span class="c"># 应急开关：判定异常时可关视图层排查</span>
+  <span class="k">max_command_chars</span>: <span class="n">10240</span>   <span class="c"># 超长命令跳过视图变换</span></pre>
+      <p style="margin-top:10px;font-size:12px;color:#666">视图候选 = 剥零宽/不可见字符、有界迭代剥壳（≤3 轮）、命令位字面赋值反解。产物标 NORMALIZED/RESOLVED，不进 AST 拆子命令；只会让判定变严或不变（test_command_views.py 的单调性差分用例做 CI 门禁验收）。</p>
     </div>
   </section>
 
@@ -1590,6 +1616,9 @@ flowchart TD
   permission_mode: normal                <span class="c"># normal | strict</span>
   package_builtin_rules: true            <span class="c"># true | false | "0"|"false"|"no"|"off"</span>
   shell_allowlist: null                  <span class="c"># 缺键=默认名单；null/[]=关闭；或 ["echo","ls"]</span>
+  command_views:                        <span class="c"># 视图候选（剥零宽/赋值反解）；enabled=应急开关</span>
+    enabled: true
+    max_command_chars: 10240
 
   tools:                                 <span class="c"># allow | ask | deny</span>
     bash: allow

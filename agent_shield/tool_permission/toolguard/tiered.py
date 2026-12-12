@@ -388,7 +388,17 @@ class TieredPolicyComponent:
         command = _command_text(tool_args)
         is_shell = bool(route is not None and route.is_shell) or tool_name in self._shell_tools
         sink = self._interpreter_sink_hit(command, route, is_shell)
-        judged = self._judge(tool_name, command, baseline, is_shell=is_shell)
+        # 派生视图候选不消费审批记录（检视 P2/maxmadmax）：engine 两处
+        # 审批短路已排除视图，但本入口的 _judge→_approval 仍会命中派生
+        # 文本——视图「只参与限制判断」必须覆盖组件级审批匹配。限制
+        # 规则（_rules_only/baseline/defaults）不受影响。
+        use_approval = route is None or route.kind not in (
+            CandidateKind.NORMALIZED,
+            CandidateKind.RESOLVED,
+        )
+        judged = self._judge(
+            tool_name, command, baseline, is_shell=is_shell, use_approval=use_approval
+        )
         if sink is None:
             return None if judged is None else self._result(*judged)
         sink_result = self._result(*sink)
@@ -603,11 +613,13 @@ class TieredPolicyComponent:
         baseline: tuple[PermissionLevel, str] | None,
         *,
         is_shell: bool,
+        use_approval: bool = True,
     ) -> tuple[PermissionLevel, str] | None:
         """One judgement: overrides, rules, tool baseline, defaults; shell ASK fallback."""
-        approval = self._approval(tool_name, command)
-        if approval is not None:
-            return approval
+        if use_approval:
+            approval = self._approval(tool_name, command)
+            if approval is not None:
+                return approval
         hit = self._rules_only(tool_name, command)
         if hit is not None:
             return hit

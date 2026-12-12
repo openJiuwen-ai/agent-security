@@ -87,6 +87,8 @@ def test_r02_injection_is_denied(tool: str, command: str, rule: str) -> None:
     ("tool", "command", "blocked"),
     [
         # Patterns are the original ones: unclosed, multi-line and nested forms still block.
+        # (-enc/-e 短拼两行按 flag 段词法修复翻转为 True：短拼即
+        # -EncodedCommand 的合法缩写，旧 False 正是本修复关闭的 fail-open。)
         ("bash", "echo $(", True),
         ("bash", "echo $((1+2))", True),
         ("bash", "echo $(\nrm -rf /\n)", True),
@@ -94,8 +96,8 @@ def test_r02_injection_is_denied(tool: str, command: str, rule: str) -> None:
         ("bash", "cat <(\nls\n)", True),
         ("bash", "echo '`ls`'", False),
         ("powershell", "Foo-iex", True),
-        ("powershell", "pwsh -enc AAA", False),
-        ("powershell", "pwsh -e AAA", False),
+        ("powershell", "pwsh -enc AAA", True),
+        ("powershell", "pwsh -e AAA", True),
         ("powershell", "x&($y)", False),
         ("powershell", "a & ($y)", True),
         ("powershell", "(& $y)", True),
