@@ -1,0 +1,3 @@
+# CredVault SG backend Python runtime.
+# security_gateway and its etcd HTTP client are provided by openjiuwen-security.
+openjiuwen-security==0.0.1b2
