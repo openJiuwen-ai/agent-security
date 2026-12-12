@@ -1,0 +1,30 @@
+# Claude / agent local state
+.claude
+.agents
+
+# Rust build output
+/target/
+
+# Python caches and virtualenvs
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# Packaging output
+/dist/
+/wheelhouse/
+
+# Local / test CA material
+/ca/
+/credsvault-ca*/
+
+# Runtime artifacts
+*.log
+
+# Editor and OS files
+.idea/
+.vscode/
+*.swp
+.DS_Store
