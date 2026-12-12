@@ -167,8 +167,12 @@ static int execute_ansi_pipe(const wchar_t* application, wchar_t* command) {
     BOOL ok;
     attributes.nLength = sizeof(attributes);
     attributes.bInheritHandle = TRUE;
-    if (!CreatePipe(&input_read, &input_write, &attributes, 0) ||
-        !CreatePipe(&output_read, &output_write, &attributes, 0)) {
+    if (!CreatePipe(&input_read, &input_write, &attributes, 0)) {
+        return 3;
+    }
+    if (!CreatePipe(&output_read, &output_write, &attributes, 0)) {
+        CloseHandle(input_read);
+        CloseHandle(input_write);
         return 3;
     }
     startup.cb = sizeof(startup);
@@ -177,11 +181,19 @@ static int execute_ansi_pipe(const wchar_t* application, wchar_t* command) {
     startup.hStdOutput = output_write;
     startup.hStdError = output_write;
     if (WideCharToMultiByte(CP_ACP, 0, command, -1, ansi_command, (int)sizeof(ansi_command), nullptr, nullptr) <= 0) {
+        CloseHandle(input_read);
+        CloseHandle(input_write);
+        CloseHandle(output_read);
+        CloseHandle(output_write);
         return 3;
     }
     if (application != nullptr &&
         (WideCharToMultiByte(CP_ACP, 0, application, -1, ansi_application, (int)sizeof(ansi_application), nullptr, nullptr) <= 0 ||
          GetFullPathNameA(ansi_application, MAX_PATH, expected, nullptr) == 0)) {
+        CloseHandle(input_read);
+        CloseHandle(input_write);
+        CloseHandle(output_read);
+        CloseHandle(output_write);
         return 3;
     }
     ok = CreateProcessA(application != nullptr ? ansi_application : nullptr, ansi_command,
