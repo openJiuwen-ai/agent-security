@@ -20,7 +20,6 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-
 from security_skill_scan.core.types import (
     CompressionStatus,
     FileChunk,
@@ -31,15 +30,14 @@ from security_skill_scan.stages.helpers.batch import (
     batch_chunks_by_budget,
     split_chunk_for_budget,
 )
-from security_skill_scan.stages.helpers.coverage_gap import fit_parts_to_budget
 from security_skill_scan.stages.helpers.map_reduce import map_reduce_chunks
+from security_skill_scan.stages.helpers.prompt_budget import fit_parts_to_budget
 from security_skill_scan.stages.llm_client import LLMClient
 from security_skill_scan.stages.llm_discovery_stage import LLMDiscoveryCodeStage
 from security_skill_scan.stages.llm_tp4_stage import LLMTP4Stage, _load_prompt
 from security_skill_scan.stages.llm_validate_stage import (
     LLMValidateStage,
     _compute_input_size,
-    _render_findings_block,
     _source_slices,
 )
 
@@ -402,18 +400,19 @@ class TestDiscoveryShardingBranches:
         assert any("LLM call failed" in w for w in ctx.warnings)
 
     @pytest.mark.asyncio
-    async def test_batch_fallback_warns_without_a_coverage_gap(self) -> None:
+    async def test_batch_fallback_emits_coverage_gap_when_budget_exhausted(
+        self,
+    ) -> None:
         stage = LLMDiscoveryCodeStage()
         setattr(stage, "_llm", _llm("[]"))
         ctx = _discovery_ctx({"big.py": [_chunk("x" * 3000, "big.py")]})
 
-        findings = await stage.run(ctx, upstream={}, max_chars_per_batch=1200)
+        findings = await stage.run(ctx, upstream={}, max_chars_per_batch=9000)
 
-        assert not [
-            f for f in findings if f.rule_id.startswith("coverage_gap.")
-        ]
-        assert any("omitted" in w for w in ctx.warnings)
-        assert all(len(c.kwargs["user"]) <= 1200 for c in cast(AsyncMock, getattr(stage, "_llm").chat).await_args_list)
+        assert len(findings) == 1
+        assert findings[0].rule_id == "coverage_gap.llm_discovery_code.prompt_over_budget"
+        assert any("cannot shard" in w for w in ctx.warnings)
+        assert not cast(AsyncMock, getattr(stage, "_llm").chat).await_args_list
 
 
 # ─── LLM TP4 sharding / declaration / reduce ───────────────────────────────
@@ -424,7 +423,7 @@ class TestTP4ShardingBranches:
     async def test_declaration_truncation_warns_and_still_scans(self) -> None:
         system, template = _load_prompt("tp4.txt")
         fixed = len(system) + len(template)
-        max_chars = fixed + 1000
+        max_chars = fixed + 5000
         skill_md = "HEAD" + "x" * 5000 + "TAIL"
 
         stage = LLMTP4Stage()
@@ -457,10 +456,12 @@ class TestTP4ShardingBranches:
         assert not [f for f in findings if f.rule_id.startswith("coverage_gap.")]
 
     @pytest.mark.asyncio
-    async def test_batch_fallback_warns_without_a_coverage_gap(self) -> None:
+    async def test_batch_fallback_emits_coverage_gap_when_budget_exhausted(
+        self,
+    ) -> None:
         system, template = _load_prompt("tp4.txt")
         fixed = len(system) + len(template)
-        max_chars = fixed + 1000
+        max_chars = fixed + 500
         skill_md = "D" * 400
 
         stage = LLMTP4Stage()
@@ -469,10 +470,9 @@ class TestTP4ShardingBranches:
 
         findings = await stage.run(ctx, upstream={}, max_chars_per_batch=max_chars)
 
-        assert not any(
-            f.rule_id.startswith("coverage_gap.")
-            for f in findings
-        )
+        assert len(findings) == 1
+        assert findings[0].rule_id == "coverage_gap.llm_tp4.prompt_over_budget"
+        assert any("cannot shard" in w for w in ctx.warnings)
 
     @staticmethod
     def test_reduce_keeps_highest_confidence_mismatch() -> None:
@@ -550,9 +550,31 @@ class TestValidateBatchingBranches:
         finding = _finding("r1", file_path=None, line_number=None)
         skill = "# small"
         stage = LLMValidateStage()
-        fixed = _fixed_prompt_len(stage)
-        findings_block = _render_findings_block([finding])
-        max_chars = fixed + len(skill) + len(findings_block) + 10
+        # Measure the real rendered prompt without AST, then leave only a
+        # tiny margin.  The AST section must push the same prompt over budget.
+        measure_llm = _llm(
+            json.dumps(
+                [
+                    {
+                        "rule_id": "r1",
+                        "verdict": "AGREE",
+                        "severity": "critical",
+                        "confidence": 0.9,
+                        "reason": "ok",
+                    }
+                ]
+            )
+        )
+        measure_stage = LLMValidateStage()
+        setattr(measure_stage, "_llm", measure_llm)
+        await measure_stage.run(
+            ctx=_validate_ctx(skill_md=skill),
+            upstream={"llm_tp4": [finding], "regex_txt": []},
+            max_chars_per_batch=10_000_000,
+        )
+        call = cast(AsyncMock, measure_llm.chat).await_args
+        assert call is not None
+        max_chars = len(call.kwargs["system"]) + len(call.kwargs["user"]) + 10
 
         ast_chunk = _chunk("print(1)\n", "a.py")
         ast_chunk.ast_summary = {

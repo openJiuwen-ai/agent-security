@@ -22,23 +22,24 @@ from __future__ import annotations
 
 import inspect
 import json
+import random
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-
 from security_skill_scan.core.stages import AsyncStage
 from security_skill_scan.core.types import FileChunk, Finding, SkillContext
 from security_skill_scan.stages import llm_tp4_stage
+from security_skill_scan.stages.helpers.prompt_budget import PromptBudget
 from security_skill_scan.stages.llm_client import LLMClient
 from security_skill_scan.stages.llm_tp4_stage import (
     LLMTP4Stage,
-    _estimate_prompt_chars,
     _load_prompt,
     _render_chunks_block,
     _severity_from_confidence,
     _validate_tp4,
+    reduce_tp4_findings,
 )
 
 PROMPTS_DIR = (
@@ -770,12 +771,9 @@ class TestModuleHelpers:
 
     @staticmethod
     def test_estimate_prompt_chars_sums() -> None:
-        total = _estimate_prompt_chars(
-            system="sys",
-            user_template="user",
-            skill_md="skill",
-            code_files="code",
-        )
+        total = PromptBudget(
+            "sys", "user<<<SKILL_MD>>><<<FILES>>>", 0
+        ).length(_tp4_values("skill", "code"))
         assert total == len("sys") + len("user") + len("skill") + len("code")
 
 
@@ -983,3 +981,270 @@ class TestPromptFiles:
         text = (PROMPTS_DIR / "tp4_package.txt").read_text(encoding="utf-8")
         assert "benign extras" in text
         assert "Logging, caching, performance instrumentation" in text
+
+
+# ─── Prompt-budget boundaries ───────────────────────────────────────────────
+
+_TP4_BUDGET_RESPONSE = json.dumps({"mismatch": False, "confidence": 0.5})
+
+
+def _budget_chunk(content: str, file_path: str = "a.py") -> FileChunk:
+    return FileChunk(
+        file_path=file_path,
+        start_line=1,
+        end_line=max(1, len(content.splitlines())),
+        is_code=True,
+        content=content,
+    )
+
+
+def _budget_ctx(
+    chunks: dict[str, list[FileChunk]], skill_md: str = "# skill"
+) -> SkillContext:
+    return SkillContext(
+        skill_path=Path("/fake"),
+        files=[],
+        raw_files={"SKILL.md": skill_md},
+        chunks=chunks,
+        chunks_by_ext={},
+        dir_hash="",
+        config=None,
+        warnings=[],
+        declaration_doc="SKILL.md",
+    )
+
+
+def _budget_llm(response: str = _TP4_BUDGET_RESPONSE) -> LLMClient:
+    llm = MagicMock(spec=LLMClient)
+    llm.chat = AsyncMock(return_value=response)  # type: ignore[method-assign]
+    return llm
+
+
+def _budget_calls(llm: LLMClient) -> list[Any]:
+    return cast(AsyncMock, llm.chat).await_args_list
+
+
+class _BudgetTP4Stage(LLMTP4Stage):
+    """TP4 stage exposing its batch scanner for boundary tests."""
+
+    async def scan_batch(self, *args: Any, **kwargs: Any) -> list[Any]:
+        return await self._scan_batch(*args, **kwargs)
+
+
+def _tp4_values(declaration: str, block: str) -> dict[str, str]:
+    return {
+        "<<<DECLARATION>>>": declaration,
+        "<<<SKILL_MD>>>": declaration,
+        "<<<FILES>>>": block,
+    }
+
+
+def _tp4_expected(
+    system: str, template: str, declaration: str, block: str
+) -> int:
+    return PromptBudget(system, template, 0).length(
+        _tp4_values(declaration, block)
+    )
+
+
+class TestReduceTP4Findings:
+    @staticmethod
+    def test_keeps_highest_confidence_mismatch_and_coverage_gap() -> None:
+        low = Finding(
+            "llm_tp4.declared_mismatch", "medium", 0.4, None, None, "low"
+        )
+        high = Finding(
+            "llm_tp4.declared_mismatch", "high", 0.9, None, None, "high"
+        )
+        gap = Finding(
+            "coverage_gap.llm_tp4.prompt_over_budget",
+            "low",
+            1.0,
+            None,
+            None,
+            "skipped",
+        )
+
+        result = reduce_tp4_findings([low, gap, high])
+
+        assert len(result) == 2
+        assert high in result
+        assert gap in result
+        assert low not in result
+
+    @staticmethod
+    def test_keeps_only_coverage_gaps_when_no_mismatch() -> None:
+        gap = Finding(
+            "coverage_gap.llm_tp4.prompt_over_budget",
+            "low",
+            1.0,
+            None,
+            None,
+            "skipped",
+        )
+        assert reduce_tp4_findings([gap]) == [gap]
+
+
+class TestTP4EstimateUsesRenderedPrompt:
+    @staticmethod
+    def test_tp4_counts_every_declaration_and_files_placeholder() -> None:
+        system = "S"
+        template = (
+            "a<<<DECLARATION>>>b<<<SKILL_MD>>>c"
+            "<<<FILES>>>d<<<FILES>>>"
+        )
+        declaration = "DOC"
+        block = "CODE"
+
+        assert PromptBudget(system, template, 0).length(
+            _tp4_values(declaration, block)
+        ) == len(system) + len("aDOCbDOCcCODEdCODE")
+
+
+class TestTP4BudgetBoundaries:
+    @pytest.mark.asyncio
+    async def test_huge_declaration_leaves_code_budget(
+        self, make_chunk: Any
+    ) -> None:
+        chunk = make_chunk(content="code\n" * 1_200)
+        ctx = _budget_ctx({"evil.py": [chunk]}, skill_md="D" * 40_000)
+        llm = _budget_llm('{"mismatch": false, "confidence": 0.9}')
+        stage = LLMTP4Stage()
+        setattr(stage, "_llm", llm)
+
+        await stage.run(ctx, upstream={}, max_chars_per_batch=20_000)
+
+        calls = _budget_calls(llm)
+        assert calls
+        assert all(
+            len(call.kwargs["system"]) + len(call.kwargs["user"]) <= 20_000
+            for call in calls
+        )
+        assert any("declaration document truncated" in w for w in ctx.warnings)
+        assert any(
+            "[DECLARATION TRUNCATED]" in call.kwargs["user"] for call in calls
+        )
+
+    @pytest.mark.asyncio
+    async def test_exact_budget_calls_model(self) -> None:
+        stage = _BudgetTP4Stage()
+        chunk = _budget_chunk("x" * 50)
+        block = _render_chunks_block([chunk])
+        system, template, declaration = "S", "U<<<SKILL_MD>>>F<<<FILES>>>", "D"
+        llm = _budget_llm()
+        max_chars = _tp4_expected(system, template, declaration, block)
+
+        await stage.scan_batch(
+            [chunk],
+            _budget_ctx({"a.py": [chunk]}),
+            llm,
+            prompt_system=system,
+            prompt_user_template=template,
+            declaration_doc=declaration,
+            max_chars=max_chars,
+            thresholds={"high": 0.8, "medium": 0.5},
+        )
+
+        calls = _budget_calls(llm)
+        assert len(calls) == 1
+        assert len(calls[0].kwargs["system"]) + len(calls[0].kwargs["user"]) == max_chars
+
+    @pytest.mark.asyncio
+    async def test_fixed_prompt_over_budget_skips_batch(self) -> None:
+        stage = _BudgetTP4Stage()
+        chunk = _budget_chunk("x" * 50)
+        system, template = "s" * 100, "u<<<FILES>>>"
+        llm = _budget_llm()
+        ctx = _budget_ctx({"a.py": [chunk]})
+
+        max_chars = len(system) + len("u") - 1
+        findings = await stage.scan_batch(
+            [chunk],
+            ctx,
+            llm,
+            prompt_system=system,
+            prompt_user_template=template,
+            declaration_doc="D",
+            max_chars=max_chars,
+            thresholds={"high": 0.8, "medium": 0.5},
+        )
+
+        assert _budget_calls(llm) == []
+        assert len(findings) == 1
+        gap = findings[0]
+        assert gap.rule_id == "coverage_gap.llm_tp4.prompt_over_budget"
+        assert gap.category == "coverage-gap"
+        assert "skipped" in (gap.evidence or "")
+        assert any("skipped" in warning for warning in ctx.warnings)
+
+    @pytest.mark.asyncio
+    async def test_repeated_files_placeholder_is_guarded(self) -> None:
+        stage = _BudgetTP4Stage()
+        chunk = _budget_chunk("x" * 400)
+        block = _render_chunks_block([chunk])
+        system = "S" * 10
+        template = "A<<<FILES>>>B<<<FILES>>>"
+        declaration = "D" * 5
+        llm = _budget_llm()
+        ctx = _budget_ctx({"a.py": [chunk]})
+
+        max_chars = 600
+        assert _tp4_expected(system, template, declaration, block) > max_chars
+        await stage.scan_batch(
+            [chunk],
+            ctx,
+            llm,
+            prompt_system=system,
+            prompt_user_template=template,
+            declaration_doc=declaration,
+            max_chars=max_chars,
+            thresholds={"high": 0.8, "medium": 0.5},
+        )
+
+        calls = _budget_calls(llm)
+        assert all(
+            len(call.kwargs["system"]) + len(call.kwargs["user"]) <= max_chars
+            for call in calls
+        )
+        assert any("omitted" in warning for warning in ctx.warnings) or not calls
+
+    @pytest.mark.asyncio
+    async def test_fuzz_never_sends_an_over_budget_prompt(self) -> None:
+        rng = random.Random(0xBAD5EED)
+        for _ in range(30):
+            system = "S" * rng.randint(0, 200)
+            declaration = "D" * rng.randint(0, 100)
+            placeholders = rng.randint(0, 3)
+            template = "".join(
+                "pre"
+                + rng.choice(
+                    ("<<<FILES>>>", "<<<SKILL_MD>>>", "<<<DECLARATION>>>")
+                )
+                + "mid" * rng.randint(0, 3)
+                for _ in range(placeholders)
+            )
+            chunk = _budget_chunk("x" * rng.randint(0, 600))
+            max_chars = rng.randint(1, 2_500)
+
+            stage = _BudgetTP4Stage()
+            llm = _budget_llm()
+            await stage.scan_batch(
+                [chunk],
+                _budget_ctx({"a.py": [chunk]}),
+                llm,
+                prompt_system=system,
+                prompt_user_template=template,
+                declaration_doc=declaration,
+                max_chars=max_chars,
+                thresholds={"high": 0.8, "medium": 0.5},
+            )
+
+            for call in _budget_calls(llm):
+                assert (
+                    len(call.kwargs["system"]) + len(call.kwargs["user"])
+                    <= max_chars
+                ), (
+                    f"over-budget tp4 prompt: system={len(system)} "
+                    f"template={template!r} declaration={len(declaration)} "
+                    f"budget={max_chars}"
+                )

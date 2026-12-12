@@ -53,6 +53,7 @@ from security_skill_scan.stages.code_validate_stage import (
 )
 from security_skill_scan.stages.helpers.dedup import dedup_findings
 from security_skill_scan.stages.helpers.map_reduce import _run_with_concurrency
+from security_skill_scan.stages.helpers.prompt_budget import PromptBudget, render_prompt
 from security_skill_scan.stages.llm_client import LLMClient
 
 log = get_logger(__name__)
@@ -61,10 +62,6 @@ log = get_logger(__name__)
 # ─── Prompt loading ────────────────────────────────────────────────────────
 
 _PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "llm_validate.txt"
-
-_PROMPT_PLACEHOLDER = re.compile(
-    r"<<<(?:SKILL_MD|SOURCE|AST_SUMMARY|FINDINGS)>>>"
-)
 
 
 def _load_prompt() -> str:
@@ -484,12 +481,23 @@ class LLMValidateStage:
         #    degrading every finding.  AST is a structural convenience; the
         #    declaration is the "documented purpose" evidence, so drop AST
         #    first and only truncate SKILL.md as a last resort.
-        system_prompt, _unused = self._split_template()
-        fixed = len(system_prompt) + len(self._user_template())
-        if fixed + len(ast_summary) + (len(skill_md) if skill_md else 0) > max_chars:
+        system_prompt, user_template = self._split_template()
+        budget = PromptBudget(system_prompt, user_template, max_chars)
+        empty_values = {
+            "<<<SKILL_MD>>>": "",
+            "<<<SOURCE>>>": "",
+            "<<<AST_SUMMARY>>>": "",
+            "<<<FINDINGS>>>": "",
+        }
+
+        def pinned_size(md: str | None, ast: str) -> int:
+            system, user = self._build_prompt(md, ast, [], "")
+            return len(system) + len(user)
+
+        if pinned_size(skill_md, ast_summary) > max_chars:
             ast_summary = ""
-            if fixed + (len(skill_md) if skill_md else 0) > max_chars and skill_md:
-                keep = max(0, max_chars - fixed - 512)
+            if pinned_size(skill_md, "") > max_chars and skill_md:
+                keep = max(0, budget.remaining(empty_values, reserve=512))
                 if keep < len(skill_md):
                     ctx.warnings.append(
                         "llm_validate: SKILL.md truncated to fit the prompt "
@@ -497,7 +505,13 @@ class LLMValidateStage:
                     )
                     skill_md = skill_md[:keep]
 
-        if fixed + len(ast_summary) + (len(skill_md) if skill_md else 0) > max_chars:
+        # Conservative: the template includes the section wrappers that
+        # _build_prompt strips when their values are empty.  Using the raw
+        # template length keeps batch packing from under-counting the fixed
+        # prompt when SKILL.md/AST sections are present.
+        fixed_prompt = len(system_prompt) + len(user_template)
+
+        if pinned_size(skill_md, ast_summary) > max_chars:
             ctx.warnings.append(
                 "llm_validate: pinned context alone exceeds "
                 f"max_chars_per_batch {max_chars}; degrading to uncertain"
@@ -515,10 +529,10 @@ class LLMValidateStage:
         #    the budget is genuinely exceeded, so small skills keep the
         #    original single-call behaviour.
         source = _source_slices(ctx, upstream_findings, window=self._SOURCE_WINDOW)
-        estimated = _compute_input_size(
-            upstream_findings, skill_md, ast_summary, source, fixed=fixed
+        system_prompt, user = self._build_prompt(
+            skill_md, ast_summary, upstream_findings, source
         )
-        if estimated <= max_chars:
+        if len(system_prompt) + len(user) <= max_chars:
             return findings + await self._scan_batch(
                 upstream_findings,
                 ctx,
@@ -526,7 +540,7 @@ class LLMValidateStage:
                 skill_md,
                 ast_summary,
                 max_chars=max_chars,
-                fixed=fixed,
+                fixed=fixed_prompt,
             )
 
         # 7. Batch findings greedily.  A single finding whose own evidence
@@ -538,7 +552,7 @@ class LLMValidateStage:
             skill_md,
             ast_summary,
             max_chars,
-            fixed=fixed,
+            fixed=fixed_prompt,
         )
         for original in too_big:
             ctx.warnings.append(
@@ -555,7 +569,7 @@ class LLMValidateStage:
                 skill_md,
                 ast_summary,
                 max_chars=max_chars,
-                fixed=fixed,
+                fixed=fixed_prompt,
             )
             for batch in batches
         ]
@@ -628,9 +642,7 @@ class LLMValidateStage:
             "<<<AST_SUMMARY>>>": ast_summary,
             "<<<FINDINGS>>>": _render_findings_block(findings),
         }
-        user = _PROMPT_PLACEHOLDER.sub(
-            lambda match: values.get(match.group(0), match.group(0)), prompt
-        )
+        user = render_prompt(prompt, values)
         return system_prompt, user
 
     @staticmethod
@@ -724,14 +736,14 @@ class LLMValidateStage:
             system_prompt, user = self._build_prompt(
                 skill_md, ast_summary, batch, source
             )
-            rendered_size = len(system_prompt) + len(user)
-            if rendered_size <= max_chars or window == 0:
+            plan = PromptBudget(system_prompt, user, max_chars).plan()
+            if plan.fits or window == 0:
                 break
             window //= 2
             source = _source_slices(ctx, batch, window=window)
-        if rendered_size > max_chars:
+        if not plan.fits:
             ctx.warnings.append(
-                f"llm_validate: rendered prompt of {rendered_size} chars still "
+                f"llm_validate: rendered prompt of {plan.total} chars still "
                 f"exceeds max_chars_per_batch {max_chars}; degrading this batch"
             )
             return self._degrade(

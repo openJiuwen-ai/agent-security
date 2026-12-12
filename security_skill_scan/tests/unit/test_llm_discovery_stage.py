@@ -21,20 +21,20 @@ from __future__ import annotations
 
 import inspect
 import json
+import random
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-
 from security_skill_scan.core.stages import AsyncStage
 from security_skill_scan.core.types import FileChunk, Finding, SkillContext
+from security_skill_scan.stages.helpers.prompt_budget import PromptBudget
 from security_skill_scan.stages.llm_client import LLMClient
 from security_skill_scan.stages.llm_discovery_stage import (
-    LLMDiscoveryCodeStage,
     _MAX_MESSAGE_CHARS,
+    LLMDiscoveryCodeStage,
     LLMDiscoveryTextStage,
-    _estimate_prompt_chars,
     _render_chunks_block,
     _validate_entry,
 )
@@ -400,6 +400,49 @@ class TestSizeGuard:
             f for f in findings
             if f.rule_id == "coverage_gap.llm_discovery_code.prompt_truncated"
         ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("stage_cls", "file_path", "is_code"),
+        [
+            (LLMDiscoveryCodeStage, "code.py", True),
+            (LLMDiscoveryTextStage, "notes.md", False),
+        ],
+    )
+    async def test_fixed_prompt_over_budget_skips_batch(
+        self,
+        stage_cls: type[LLMDiscoveryCodeStage] | type[LLMDiscoveryTextStage],
+        file_path: str,
+        is_code: bool,
+        make_chunk: Any,
+    ) -> None:
+        """If the fixed template alone exceeds the budget, do not call the LLM.
+
+        ``fit_parts_to_budget`` can remove every file and still leave the
+        rendered system + user prompt over budget.  The final guard must
+        skip that batch and emit a coverage-gap finding.
+        """
+        chunk = make_chunk(
+            file_path=file_path,
+            content="x" * 2_000,
+            is_code=is_code,
+        )
+        stage = stage_cls()
+        setattr(stage, "_prompt_system", "s" * 8_000)
+        setattr(stage, "_prompt_user_template", ("u" * 500) + "<<<FILES>>>")
+        setattr(stage, "_llm", _make_llm_mock("[]"))
+        ctx = _ctx_with_llm({file_path: [chunk]})
+
+        findings = await stage.run(ctx, upstream={}, max_chars_per_batch=8_000)
+
+        chat = cast(AsyncMock, getattr(stage, "_llm").chat)
+        assert chat.await_count == 0
+        assert len(findings) == 1
+        gap = findings[0]
+        assert gap.rule_id == f"coverage_gap.{stage.name}.prompt_over_budget"
+        assert gap.category == "coverage-gap"
+        assert "exceeds" in (gap.evidence or "")
+        assert any("consumes the whole budget" in warning for warning in ctx.warnings)
 
     @pytest.mark.asyncio
     async def test_custom_budget_raises_threshold(self, make_chunk: Any) -> None:
@@ -976,10 +1019,8 @@ class TestModuleHelpers:
 
     @staticmethod
     def test_estimate_prompt_chars_sums() -> None:
-        total = _estimate_prompt_chars(
-            system="sys",
-            user_template="user",
-            chunks_block="code",
+        total = PromptBudget("sys", "user<<<FILES>>>", 0).length(
+            {"<<<FILES>>>": "code"}
         )
         assert total == len("sys") + len("user") + len("code")
 
@@ -1122,3 +1163,160 @@ class TestMessageTruncation:
         assert parsed is not None
         assert parsed["message_truncated"] is False
         assert parsed["message"] == "short"
+
+
+# ─── Prompt-budget boundaries ───────────────────────────────────────────────
+
+_FILE_TOKEN = "<<<FILES>>>"
+
+
+def _budget_chunk(content: str, file_path: str = "a.py") -> FileChunk:
+    return FileChunk(
+        file_path=file_path,
+        start_line=1,
+        end_line=max(1, len(content.splitlines())),
+        is_code=True,
+        content=content,
+    )
+
+
+def _budget_ctx(
+    chunks: dict[str, list[FileChunk]], skill_md: str = "# skill"
+) -> SkillContext:
+    return SkillContext(
+        skill_path=Path("/fake"),
+        files=[],
+        raw_files={"SKILL.md": skill_md},
+        chunks=chunks,
+        chunks_by_ext={},
+        dir_hash="",
+        config=None,
+        warnings=[],
+        declaration_doc="SKILL.md",
+    )
+
+
+def _budget_llm(response: str = "[]") -> LLMClient:
+    llm = MagicMock(spec=LLMClient)
+    llm.chat = AsyncMock(return_value=response)  # type: ignore[method-assign]
+    return llm
+
+
+def _budget_calls(llm: LLMClient) -> list[Any]:
+    return cast(AsyncMock, llm.chat).await_args_list
+
+
+class _BudgetDiscoveryStage(LLMDiscoveryCodeStage):
+    """Discovery stage with deterministic prompt text and a mock client."""
+
+    def __init__(self, system: str, template: str, llm: LLMClient) -> None:
+        super().__init__()
+        self._prompt_system = system
+        self._prompt_user_template = template
+        self._llm = llm
+
+
+def _discovery_expected(system: str, template: str, block: str) -> int:
+    return PromptBudget(system, template, 0).length({"<<<FILES>>>": block})
+
+
+class TestEstimateUsesRenderedPrompt:
+    """The estimate must equal ``len(system) + len(rendered_user)``."""
+
+    @staticmethod
+    def test_discovery_counts_every_files_placeholder() -> None:
+        system = "S"
+        template = "a<<<FILES>>>b<<<FILES>>>"
+        block = "123"
+
+        assert PromptBudget(system, template, 0).length(
+            {"<<<FILES>>>": block}
+        ) == len(system) + len("a123b123")
+
+
+class TestDiscoveryBudgetBoundaries:
+    @pytest.mark.asyncio
+    async def test_exact_budget_calls_model(self) -> None:
+        chunk = _budget_chunk("x" * 50)
+        block = _render_chunks_block([chunk])
+        system, template = "S", "U<<<FILES>>>"
+        llm = _budget_llm()
+        stage = _BudgetDiscoveryStage(system, template, llm)
+
+        max_chars = _discovery_expected(system, template, block)
+        await stage.run(
+            _budget_ctx({"a.py": [chunk]}),
+            upstream={},
+            max_chars_per_batch=max_chars,
+        )
+
+        calls = _budget_calls(llm)
+        assert len(calls) == 1
+        assert len(calls[0].kwargs["system"]) + len(calls[0].kwargs["user"]) == max_chars
+
+    @pytest.mark.asyncio
+    async def test_fixed_prompt_one_char_over_budget_never_calls_model(self) -> None:
+        chunk = _budget_chunk("x" * 50)
+        system, template = "s" * 100, "u<<<FILES>>>"
+        llm = _budget_llm()
+        stage = _BudgetDiscoveryStage(system, template, llm)
+        ctx = _budget_ctx({"a.py": [chunk]})
+
+        max_chars = len(system) + len("u") - 1
+        await stage.run(ctx, upstream={}, max_chars_per_batch=max_chars)
+
+        assert _budget_calls(llm) == []
+        assert any("cannot shard" in warning for warning in ctx.warnings)
+
+    @pytest.mark.asyncio
+    async def test_repeated_placeholder_cannot_bypass_the_guard(self) -> None:
+        chunk = _budget_chunk("x" * 400)
+        system = "S" * 10
+        template = "A<<<FILES>>>B<<<FILES>>>"
+        llm = _budget_llm()
+        stage = _BudgetDiscoveryStage(system, template, llm)
+
+        max_chars = 600
+        await stage.run(
+            _budget_ctx({"a.py": [chunk]}),
+            upstream={},
+            max_chars_per_batch=max_chars,
+        )
+
+        assert all(
+            len(call.kwargs["system"]) + len(call.kwargs["user"]) <= max_chars
+            for call in _budget_calls(llm)
+        )
+
+    @pytest.mark.asyncio
+    async def test_fuzz_never_sends_an_over_budget_prompt(self) -> None:
+        rng = random.Random(0xC0FFEE)
+        for _ in range(30):
+            system = "S" * rng.randint(0, 200)
+            placeholders = rng.randint(0, 3)
+            template = "".join(
+                "pre" + _FILE_TOKEN + "mid" * rng.randint(0, 3)
+                for _ in range(placeholders)
+            )
+            content_length = rng.randint(0, 800)
+            chunk = _budget_chunk("x" * content_length)
+            max_chars = rng.randint(1, 2_500)
+
+            llm = _budget_llm()
+            stage = _BudgetDiscoveryStage(system, template, llm)
+
+            await stage.run(
+                _budget_ctx({"a.py": [chunk]}),
+                upstream={},
+                max_chars_per_batch=max_chars,
+            )
+
+            for call in _budget_calls(llm):
+                assert (
+                    len(call.kwargs["system"]) + len(call.kwargs["user"])
+                    <= max_chars
+                ), (
+                    f"over-budget discovery prompt: system={len(system)} "
+                    f"template={template!r} block={content_length} "
+                    f"budget={max_chars}"
+                )

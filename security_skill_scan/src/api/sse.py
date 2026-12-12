@@ -23,6 +23,31 @@ if TYPE_CHECKING:
     from security_skill_scan.core.types import AuditEvent
 
 
+def _event_signature(event: object) -> str:
+    """Return a stable identity for an audit event payload.
+
+    The queue is subscribed before the past-events snapshot is taken, so it
+    can replay events that the snapshot already contains.  The snapshot is
+    not guaranteed to be a contiguous prefix of the emitter sequence (the
+    collector and the SSE bridge can make progress at different rates), so a
+    sequence watermark would drop live events that were never replayed.
+    Compare the complete event instead: only exact snapshot entries are
+    suppressed.
+    """
+    if isinstance(event, dict):
+        data = event
+    else:
+        try:
+            data = asdict(event)  # type: ignore[arg-type]
+        except Exception:
+            data = {
+                "event_type": getattr(event, "event_type", "unknown"),
+                "timestamp": str(getattr(event, "timestamp", "")),
+                "error": "event serialization failed",
+            }
+    return json.dumps(data, sort_keys=True, default=str, separators=(",", ":"))
+
+
 async def audit_stream_generator(
     bridge: SSEBridge | None,
     request: Request,
@@ -51,19 +76,14 @@ async def audit_stream_generator(
         ``EventSourceResponse``.
     """
     # The queue is subscribed *before* the past-events snapshot is taken, so
-    # it can replay events that the snapshot already contains.  Events carry
-    # a per-emitter sequence number, so a watermark drops exactly the replays
-    # without conflating legitimate duplicates (e.g. two identical findings).
-    snapshot_sequence = max(
-        (
-            getattr(event, "sequence", None)
-            for event in (past_events or [])
-            if isinstance(getattr(event, "sequence", None), int)
-        ),
-        default=None,
-    )
-
+    # it can replay events that the snapshot already contains.  Suppress only
+    # exact snapshot entries: a sequence watermark drops live events whose
+    # sequence was never included in the snapshot.
     try:
+        snapshot_signatures = {
+            _event_signature(event) for event in (past_events or [])
+        }
+
         # Send past events
         if past_events:
             for event in past_events:
@@ -107,12 +127,7 @@ async def audit_stream_generator(
             if await request.is_disconnected():
                 break
 
-            sequence = payload.get("sequence")
-            if (
-                snapshot_sequence is not None
-                and isinstance(sequence, int)
-                and sequence <= snapshot_sequence
-            ):
+            if _event_signature(payload) in snapshot_signatures:
                 continue
 
             yield {

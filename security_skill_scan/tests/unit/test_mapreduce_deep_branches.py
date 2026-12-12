@@ -13,8 +13,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-
-import security_skill_scan.stages.helpers.coverage_gap as coverage_gap_mod
+import security_skill_scan.stages.helpers.prompt_budget as prompt_mod
 from security_skill_scan.core.types import (
     CompressionStatus,
     FileChunk,
@@ -560,7 +559,7 @@ class TestCoverageGapMarkerDropsAllParts:
     def test_marker_larger_than_budget_drops_kept_parts() -> None:
         parts = [("first", "abc")] + [(f"file{i}", "x" * 200) for i in range(100)]
 
-        rendered, omitted = coverage_gap_mod.fit_parts_to_budget(parts, 520)
+        rendered, omitted = prompt_mod.fit_parts_to_budget(parts, 520)
 
         assert len(rendered) <= 520
         assert len(omitted) == len(parts)
