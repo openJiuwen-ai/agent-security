@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from security_gateway.vault import prefix_upper_bound
 
 from .errors import InvalidValueError
-from .keys import KEYSPACE_PREFIX, check_segment
+from .keys import KEYSPACE_PREFIX, check_node_id, check_segment
 
 
 @dataclass
@@ -56,7 +56,7 @@ PENDING_DEK_SEGMENT = "pending_dek/"
 def node_key(ns: str, node_id: str) -> str:
     """The roster key: ``/security_gateway/<ns>/nodes/<node_id>``."""
     namespace = check_segment(ns, "namespace")
-    node = check_segment(node_id, "node id")
+    node = check_node_id(node_id)
     return f"{KEYSPACE_PREFIX}{namespace}/{NODE_PREFIX_SEGMENT}{node}"
 
 
@@ -75,7 +75,7 @@ def mint_key(ns: str) -> str:
 def presence_key(ns: str, node_id: str) -> str:
     """The presence key: ``/security_gateway/<ns>/presence/<node_id>``."""
     namespace = check_segment(ns, "namespace")
-    node = check_segment(node_id, "node id")
+    node = check_node_id(node_id)
     return f"{KEYSPACE_PREFIX}{namespace}/{PRESENCE_SEGMENT}{node}"
 
 
@@ -93,7 +93,7 @@ def rotation_marker_key(ns: str, node_id: str) -> str:
     precondition for a takeover.
     """
     namespace = check_segment(ns, "namespace")
-    node = check_segment(node_id, "node id")
+    node = check_node_id(node_id)
     return f"{KEYSPACE_PREFIX}{namespace}/{ROTATION_MARKER_SEGMENT}{node}"
 
 
@@ -117,7 +117,7 @@ def takeover_key(ns: str) -> str:
 def host_leader_key(ns: str, node_id: str) -> str:
     """The lease key a host's processes use to elect one leader."""
     namespace = check_segment(ns, "namespace")
-    node = check_segment(node_id, "node id")
+    node = check_node_id(node_id)
     return f"{KEYSPACE_PREFIX}{namespace}/leader/{node}"
 
 
@@ -141,7 +141,7 @@ def pending_dek_key(ns: str, generation: int, node_id: str) -> str:
     minted is in the authority, not only in the dead process.
     """
     namespace = check_segment(ns, "namespace")
-    node = check_segment(node_id, "node id")
+    node = check_node_id(node_id)
     return f"{KEYSPACE_PREFIX}{namespace}/{PENDING_DEK_SEGMENT}{int(generation)}/{node}"
 
 

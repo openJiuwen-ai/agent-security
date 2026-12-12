@@ -73,9 +73,29 @@ GENERATION_HEADER_SIZE = 8
 
 
 def _etcd_key_helper(name: str):
-    """Return the ``etcdstore``'s own key helper, if it has one."""
-    module = importlib.import_module("security_gateway.vault.etcdstore.keys")
-    return getattr(module, name, None)
+    """Return the ``etcdstore``'s own key helper, if it has one.
+
+    The keys live in two modules: the router's generic keys in
+    ``etcdstore.keys`` and the cluster's keys in
+    ``etcdstore.cluster_keys``. Looking in only one silently fell back
+    to an f-string, which skipped the segment checks.
+    """
+    for module_name in (
+        "security_gateway.vault.etcdstore.cluster_keys",
+        "security_gateway.vault.etcdstore.keys",
+    ):
+        module = importlib.import_module(module_name)
+        helper = getattr(module, name, None)
+        if helper is not None:
+            return helper
+    return None
+
+
+def _checked(ns: str) -> str:
+    """Validate a namespace before it becomes part of a key."""
+    from ..etcdstore.keys import check_segment
+
+    return check_segment(ns, "namespace")
 
 
 def node_key(ns: str, node_id: str) -> str:
@@ -99,7 +119,7 @@ def mint_key(ns: str) -> str:
     helper = _etcd_key_helper("mint_key")
     if helper is not None:
         return helper(ns)
-    return f"{KEYSPACE_PREFIX}{ns}/mint"
+    return f"{KEYSPACE_PREFIX}{_checked(ns)}/mint"
 
 
 def generation_key(ns: str) -> str:
@@ -107,31 +127,28 @@ def generation_key(ns: str) -> str:
     helper = _etcd_key_helper("generation_key")
     if helper is not None:
         return helper(ns)
-    return f"{KEYSPACE_PREFIX}{ns}/generation"
+    return f"{KEYSPACE_PREFIX}{_checked(ns)}/generation"
 
 
 def handover_req_key(ns: str, node_id: str, nonce: str) -> str:
     """The key under which a node's DEK request lives."""
-    helper = _etcd_key_helper("handover_req_key")
-    if helper is not None:
-        return helper(ns, node_id, nonce)
-    return f"{KEYSPACE_PREFIX}{ns}/handover/req/{node_id}/{nonce}"
+    from ..etcdstore.keys import handover_request_key
+
+    return handover_request_key(ns, node_id, nonce)
 
 
 def handover_req_prefix(ns: str) -> str:
     """The prefix over every pending request in a namespace."""
-    helper = _etcd_key_helper("handover_req_prefix")
-    if helper is not None:
-        return helper(ns)
-    return f"{KEYSPACE_PREFIX}{ns}/handover/req/"
+    from ..etcdstore.keys import handover_request_prefix
+
+    return handover_request_prefix(ns)
 
 
 def handover_sealed_key(ns: str, node_id: str, nonce: str) -> str:
     """The key under which the holder's answer lives."""
-    helper = _etcd_key_helper("handover_sealed_key")
-    if helper is not None:
-        return helper(ns, node_id, nonce)
-    return f"{KEYSPACE_PREFIX}{ns}/handover/sealed/{node_id}/{nonce}"
+    from ..etcdstore.handover import handover_sealed_key as _sealed
+
+    return _sealed(ns, node_id, nonce)
 
 
 @dataclass(frozen=True)
@@ -616,7 +633,7 @@ def _rotation_key(ns: str) -> str:
     helper = _etcd_key_helper("rotation_key")
     if helper is not None:
         return helper(ns)
-    return f"{KEYSPACE_PREFIX}{ns}/rotation"
+    return f"{KEYSPACE_PREFIX}{_checked(ns)}/rotation"
 
 
 def _encode_generation(generation: int, payload: bytes) -> bytes:
