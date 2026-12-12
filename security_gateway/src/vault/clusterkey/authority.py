@@ -174,6 +174,9 @@ class NodeEntry:
     #: skip a stale registration.
     dek_version: int = 0
 
+    #: Unix seconds of the last refresh; zero on entries that predate it.
+    last_seen: int = 0
+
 
 @dataclass(frozen=True)
 class HandoverRequestEntry:
@@ -351,6 +354,7 @@ class KVClusterStore(ClusterStore):
                 "node_id": entry.node_id,
                 "cert_der": entry.cert_der,
                 "dek_version": int(entry.dek_version),
+                "last_seen": int(entry.last_seen),
             },
             separators=(",", ":"),
         ).encode("utf-8")
@@ -676,6 +680,7 @@ def _unmarshal_node_entry(raw: bytes) -> NodeEntry:
             node_id=str(parsed.get("node_id", "")),
             cert_der=str(parsed.get("cert_der", "")),
             dek_version=int(parsed.get("dek_version", 0)),
+            last_seen=int(parsed.get("last_seen", 0)),
         )
     except (TypeError, ValueError) as exc:
         raise InvalidValueError(f"etcdstore: decode the roster entry: {exc}") from exc

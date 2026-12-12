@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 from security_gateway.vault import Config, FieldDef, Schema, Type, Vault
+from security_gateway.vault.certificates import NodeCredentials, PeerTrust
 from security_gateway.vault.etcd import EtcdConfig
 from security_gateway.vault.rotate import takeover_pending
 
@@ -41,9 +42,8 @@ def main() -> None:
             endpoints=(args.endpoint,),
             namespace=args.namespace,
             node_id=args.node,
-            trusted_cert_sha256=(args.pin,),
-            identity_cert_file=args.cert,
-            identity_key_file=args.key,
+            node=NodeCredentials(cert_file=args.cert, key_file=args.key),
+            trust=PeerTrust(ca_file="", fingerprints=(args.pin,)),
             fetch_timeout=2.0,
         ),
     )

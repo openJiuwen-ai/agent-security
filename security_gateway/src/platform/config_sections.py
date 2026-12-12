@@ -525,29 +525,37 @@ class RecoveryConfig:
 
 @dataclass
 class EtcdTLSConfig:
-    ca_file: str = ""
-    cert_file: str = ""
-    key_file: str = ""
+    server_ca_file: str = ""
+    client_cert_file: str = ""
+    client_key_file: str = ""
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "EtcdTLSConfig":
         raw = _as_dict(raw, "etcd.tls")
         return cls(
-            ca_file=_as_str(_get(raw, "ca_file", ""), "etcd.tls.ca_file"),
-            cert_file=_as_str(_get(raw, "cert_file", ""), "etcd.tls.cert_file"),
-            key_file=_as_str(_get(raw, "key_file", ""), "etcd.tls.key_file"),
+            server_ca_file=_as_str(
+                _get(raw, "server_ca_file", ""), "etcd.tls.server_ca_file"
+            ),
+            client_cert_file=_as_str(
+                _get(raw, "client_cert_file", ""), "etcd.tls.client_cert_file"
+            ),
+            client_key_file=_as_str(
+                _get(raw, "client_key_file", ""), "etcd.tls.client_key_file"
+            ),
         )
 
     def any_set(self) -> bool:
-        return bool(self.ca_file or self.cert_file or self.key_file)
+        return bool(self.server_ca_file or self.client_cert_file or self.client_key_file)
 
-    def all_set(self) -> bool:
-        return bool(self.ca_file and self.cert_file and self.key_file)
+    def client_partially_set(self) -> bool:
+        """A client certificate without its key, or the reverse."""
+        return bool(self.client_cert_file) != bool(self.client_key_file)
 
 
 @dataclass
 class EtcdConfig:
     endpoints: list[str] = field(default_factory=list)
+    client: str = "etcd3gw"
     namespace: str = DEFAULT_ETCD_NAMESPACE
     operation_timeout: timedelta = DEFAULT_ETCD_OPERATION_TIMEOUT
     dial_timeout: timedelta = DEFAULT_ETCD_DIAL_TIMEOUT
@@ -560,6 +568,7 @@ class EtcdConfig:
         raw = _as_dict(raw, "etcd")
         return cls(
             endpoints=_as_str_list(_get(raw, "endpoints", []), "etcd.endpoints"),
+            client=_as_str(_get(raw, "client", "etcd3gw"), "etcd.client"),
             namespace=_as_str(
                 _get(raw, "namespace", DEFAULT_ETCD_NAMESPACE), "etcd.namespace"
             ),
@@ -587,10 +596,10 @@ class EtcdConfig:
 class ClusterConfig:
     node_id: str = ""
     fetch_timeout: timedelta = timedelta(seconds=30)
-    trusted_cert_sha256: list[str] = field(default_factory=list)
-    identity_cert_file: str = ""
-    identity_key_file: str = ""
-    identity_ca_file: str = ""
+    trusted_peer_fingerprints: list[str] = field(default_factory=list)
+    node_cert_file: str = ""
+    node_key_file: str = ""
+    node_ca_file: str = ""
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "ClusterConfig":
@@ -600,17 +609,18 @@ class ClusterConfig:
             fetch_timeout=parse_duration(
                 _get(raw, "fetch_timeout", DEFAULT_CLUSTER_FETCH_TIMEOUT)
             ),
-            trusted_cert_sha256=_as_str_list(
-                _get(raw, "trusted_cert_sha256", []), "cluster.trusted_cert_sha256"
+            trusted_peer_fingerprints=_as_str_list(
+                _get(raw, "trusted_peer_fingerprints", []),
+                "cluster.trusted_peer_fingerprints",
             ),
-            identity_ca_file=_as_str(
-                _get(raw, "identity_ca_file", ""), "cluster.identity_ca_file"
+            node_ca_file=_as_str(
+                _get(raw, "node_ca_file", ""), "cluster.node_ca_file"
             ),
-            identity_cert_file=_as_str(
-                _get(raw, "identity_cert_file", ""), "cluster.identity_cert_file"
+            node_cert_file=_as_str(
+                _get(raw, "node_cert_file", ""), "cluster.node_cert_file"
             ),
-            identity_key_file=_as_str(
-                _get(raw, "identity_key_file", ""), "cluster.identity_key_file"
+            node_key_file=_as_str(
+                _get(raw, "node_key_file", ""), "cluster.node_key_file"
             ),
         )
 
@@ -759,6 +769,29 @@ class VaultRotationConfig:
             # zero here would be a number, and a number is not a duration.
             period=parse_duration(_get(raw, "period", timedelta(0))).total_seconds(),
         )
+
+
+@dataclass
+class NodeKeyStoreConfig:
+    data_dir: str = ""
+    logical_name: str = "vault"
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "NodeKeyStoreConfig":
+        raw = _as_dict(raw, "node_key_store")
+        return cls(
+            data_dir=_as_str(
+                _get(raw, "data_dir", ""), "node_key_store.data_dir"
+            ),
+            logical_name=_as_str(
+                _get(raw, "logical_name", "vault"),
+                "node_key_store.logical_name",
+            ),
+        )
+
+    def enabled(self) -> bool:
+        """The node key store is on when it was given a directory."""
+        return bool(self.data_dir)
 
 
 @dataclass

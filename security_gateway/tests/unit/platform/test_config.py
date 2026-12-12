@@ -148,10 +148,20 @@ def test_etcd_defaults_to_the_security_gateway_namespace():
     assert Config().etcd.namespace == "security_gateway"
 
 
-def test_etcd_without_a_node_id_is_refused():
-    config = Config.from_dict({"etcd": {"endpoints": ["http://x:2379"]}})
-    with pytest.raises(ConfigError, match="node_id"):
-        config.validate()
+def test_etcd_no_longer_requires_a_configured_node_id():
+    """The vault generates and persists the node id in its data directory."""
+    config = Config.from_dict(
+        {
+            "etcd": {"endpoints": ["http://x:2379"]},
+            "cluster": {
+                "node_cert_file": "/id.pem",
+                "node_key_file": "/id.key",
+                "node_ca_file": "/id-ca.pem",
+            },
+        }
+    )
+    config.validate()
+    assert config.cluster.node_id == ""
 
 
 def test_the_cluster_is_on_when_the_node_has_an_identity():
@@ -257,29 +267,46 @@ def test_the_etcd_namespace_may_not_contain_a_slash_or_whitespace():
         ).validate()
 
 
-def test_a_partial_etcd_tls_set_is_refused():
-    """A partial set is refused rather than silently downgraded."""
+def test_a_client_certificate_without_its_key_is_refused():
+    """The client pair is all-or-nothing; the server CA may stand alone."""
     with pytest.raises(ConfigError):
         Config.from_dict(
             {
-                "etcd": {"endpoints": ["http://x:2379"], "tls": {"ca_file": "/ca.pem"}},
+                "etcd": {
+                    "endpoints": ["http://x:2379"],
+                    "tls": {"client_cert_file": "/c.pem"},
+                },
             }
         ).validate()
     Config.from_dict(
         {
             "etcd": {
                 "endpoints": ["http://x:2379"],
+                "tls": {"server_ca_file": "/ca.pem"},
+            },
+            "cluster": {
+                "node_id": "node-a",
+                "node_cert_file": "/id.pem",
+                "node_key_file": "/id.key",
+                "node_ca_file": "/id-ca.pem",
+            },
+        }
+    ).validate()
+    Config.from_dict(
+        {
+            "etcd": {
+                "endpoints": ["http://x:2379"],
                 "tls": {
-                    "ca_file": "/ca.pem",
-                    "cert_file": "/c.pem",
-                    "key_file": "/k.pem",
+                    "server_ca_file": "/ca.pem",
+                    "client_cert_file": "/c.pem",
+                    "client_key_file": "/k.pem",
                 },
             },
             "cluster": {
                 "node_id": "node-a",
-                "identity_cert_file": "/id.pem",
-                "identity_key_file": "/id.key",
-                "identity_ca_file": "/id-ca.pem",
+                "node_cert_file": "/id.pem",
+                "node_key_file": "/id.key",
+                "node_ca_file": "/id-ca.pem",
             },
         }
     ).validate()
@@ -708,7 +735,7 @@ def test_a_node_without_an_identity_has_nothing_to_wrap_with():
                 "cluster": {"node_id": "node-a"},
             }
         ).validate()
-    assert "cluster.identity_cert_file" in str(refused.value)
+    assert "cluster.node_cert_file" in str(refused.value)
 
 
 def test_a_complete_node_is_accepted():
@@ -717,16 +744,16 @@ def test_a_complete_node_is_accepted():
             "etcd": {
                 "endpoints": ["http://127.0.0.1:2379"],
                 "tls": {
-                    "ca_file": "/etc/etcd/ca.pem",
-                    "cert_file": "/etc/etcd/node.pem",
-                    "key_file": "/etc/etcd/node.key",
+                    "server_ca_file": "/etc/etcd/ca.pem",
+                    "client_cert_file": "/etc/etcd/node.pem",
+                    "client_key_file": "/etc/etcd/node.key",
                 },
             },
             "cluster": {
                 "node_id": "node-a",
-                "identity_cert_file": "/id.pem",
-                "identity_key_file": "/id.key",
-                "identity_ca_file": "/id-ca.pem",
+                "node_cert_file": "/id.pem",
+                "node_key_file": "/id.key",
+                "node_ca_file": "/id-ca.pem",
             },
         }
     )
@@ -745,21 +772,65 @@ def test_a_node_id_may_not_break_the_key_layout():
 
 
 def test_cluster_needs_an_identity_ca_or_pins():
-    with pytest.raises(ConfigError, match="identity_ca_file"):
+    with pytest.raises(ConfigError, match="node_ca_file"):
         Config.from_dict(
             {
                 "etcd": {
                     "endpoints": ["http://127.0.0.1:2379"],
                     "tls": {
-                        "ca_file": "/ca.pem",
-                        "cert_file": "/c.pem",
-                        "key_file": "/k.pem",
+                        "server_ca_file": "/ca.pem",
+                        "client_cert_file": "/c.pem",
+                        "client_key_file": "/k.pem",
                     },
                 },
                 "cluster": {
                     "node_id": "node-a",
-                    "identity_cert_file": "/id.pem",
-                    "identity_key_file": "/id.key",
+                    "node_cert_file": "/id.pem",
+                    "node_key_file": "/id.key",
                 },
             }
         ).validate()
+
+
+def test_the_node_key_store_is_node_scoped():
+    config = Config.from_dict(
+        {"node_key_store": {"data_dir": "/srv/keys", "logical_name": "router"}}
+    )
+    assert config.node_key_store.enabled() is True
+    assert config.node_key_store.logical_name == "router"
+    config.validate()
+
+
+def test_a_relative_node_key_store_path_is_refused():
+    config = Config.from_dict({"node_key_store": {"data_dir": "keys"}})
+    with pytest.raises(ConfigError, match="absolute"):
+        config.validate()
+
+
+def test_the_node_key_store_must_not_live_in_a_vault_data_dir():
+    config = Config.from_dict(
+        {
+            "vault": {"data_dir": "/srv/vault"},
+            "node_key_store": {"data_dir": "/srv/vault/keys"},
+        }
+    )
+    with pytest.raises(ConfigError, match="must not be inside"):
+        config.validate()
+
+
+def test_etcd_client_must_name_one_backend():
+    config = Config.from_dict(
+        {
+            "etcd": {
+                "endpoints": ["http://127.0.0.1:2379"],
+                "client": "fallback",
+            },
+            "cluster": {
+                "node_cert_file": "/id.pem",
+                "node_key_file": "/id.key",
+                "node_ca_file": "/id-ca.pem",
+            },
+        }
+    )
+    with pytest.raises(ConfigError, match="etcd.client"):
+        config.validate()

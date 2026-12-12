@@ -62,6 +62,7 @@ from .cluster import (
     prefix_end,
     presence_key,
     presence_prefix,
+    prune_roster,
     put_presence,
     put_rotation_marker,
     read_generation,
@@ -73,6 +74,7 @@ from .cluster import (
     set_last_rotation_at,
     stalled_rotation_targets,
     stalled_rotations,
+    touch_node,
     takeover_key,
 )
 from .entry import (
@@ -284,6 +286,7 @@ __all__ = [
     "presence_key",
     "presence_prefix",
     "proxy_key_from_cred_key",
+    "prune_roster",
     "put_presence",
     "put_rotation_marker",
     "read_generation",
@@ -303,6 +306,7 @@ __all__ = [
     "stalled_rotation_targets",
     "split_endpoint",
     "stalled_rotations",
+    "touch_node",
     "takeover_key",
     "tls_client_kwargs",
     "transaction_revision",

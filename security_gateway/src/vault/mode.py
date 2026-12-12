@@ -61,23 +61,36 @@ def _fingerprint(cfg: Any, schema: Any) -> str:
         "crypto_mode": str(getattr(cfg, "crypto_mode", "")),
         "etcd": None,
     }
+    store = getattr(cfg, "node_key_store", None)
+    store_dir = getattr(store, "data_dir", "") if store is not None else ""
+    if store_dir:
+        payload["node_key_store"] = {
+            "data_dir": os.path.abspath(store_dir),
+            "logical_name": getattr(store, "logical_name", "vault"),
+        }
     if etcd is not None:
         tls = getattr(etcd, "tls", None)
+        node = getattr(etcd, "node", None)
+        trust = getattr(etcd, "trust", None)
         payload["etcd"] = {
             "endpoints": list(getattr(etcd, "endpoints", ())),
             "namespace": getattr(etcd, "namespace", ""),
             "node_id": getattr(etcd, "node_id", ""),
-            "identity_cert_file": getattr(etcd, "identity_cert_file", ""),
-            "identity_key_file": getattr(etcd, "identity_key_file", ""),
-            "identity_ca_file": getattr(etcd, "identity_ca_file", ""),
-            "trusted_cert_sha256": list(getattr(etcd, "trusted_cert_sha256", ())),
+            # The payload keys are the canonical ones the mode file has
+            # always used. They must not follow the configuration rename:
+            # changing them would change the fingerprint and lock every
+            # existing data directory out.
+            "identity_cert_file": getattr(node, "cert_file", ""),
+            "identity_key_file": getattr(node, "key_file", ""),
+            "identity_ca_file": getattr(trust, "ca_file", ""),
+            "trusted_cert_sha256": list(getattr(trust, "fingerprints", ())),
             "fetch_timeout": float(getattr(etcd, "fetch_timeout", 0.0)),
             "tls": None
             if tls is None
             else {
-                "ca_file": getattr(tls, "ca_file", ""),
-                "cert_file": getattr(tls, "cert_file", ""),
-                "key_file": getattr(tls, "key_file", ""),
+                "ca_file": getattr(tls, "server_ca_file", ""),
+                "cert_file": getattr(tls, "client_cert_file", ""),
+                "key_file": getattr(tls, "client_key_file", ""),
             },
         }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))

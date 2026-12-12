@@ -22,6 +22,7 @@ from security_gateway.vault.clusterdek import Fingerprint
 from security_gateway.vault.clusterkey.authority import KVClusterStore
 from security_gateway.vault.clusterkey.clusterkey import PendingMint
 from security_gateway.vault.errors import RotationInProgressError
+from security_gateway.vault.certificates import NodeCredentials, PeerTrust
 from security_gateway.vault.etcd import EtcdConfig
 from security_gateway.vault.etcdstore.cluster_keys import presence_key
 
@@ -113,9 +114,10 @@ def _config(
             endpoints=(_endpoint(),),
             namespace=namespace,
             node_id=node,
-            trusted_cert_sha256=tuple(str(pin) for pin in pins),
-            identity_cert_file=str(cert),
-            identity_key_file=str(key),
+            node=NodeCredentials(cert_file=str(cert), key_file=str(key)),
+            trust=PeerTrust(
+                ca_file="", fingerprints=tuple(str(pin) for pin in pins)
+            ),
             fetch_timeout=1.0,
         ),
     )

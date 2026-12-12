@@ -20,6 +20,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from tests._fuzz_rng import FuzzRandom
 from security_gateway.vault import Config, FieldDef, Record, Schema, Type, Value, Vault
+from security_gateway.vault.certificates import NodeCredentials, PeerTrust
 from security_gateway.vault.etcd import EtcdConfig
 from security_gateway.vault.clusterdek.anchor import ClusterDekError
 from security_gateway.vault.etcdstore import watch as watch_module
@@ -95,9 +96,8 @@ def _etcd(path, cert, key, **kwargs):
             endpoints=("127.0.0.1:1",),
             namespace="fuzz",
             node_id="node",
-            identity_cert_file=str(cert),
-            identity_key_file=str(key),
-            identity_ca_file=str(cert),
+            node=NodeCredentials(cert_file=str(cert), key_file=str(key)),
+            trust=PeerTrust(ca_file=str(cert)),
             dial_timeout=0.1,
             fetch_timeout=0.1,
         ),

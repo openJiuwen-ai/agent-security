@@ -31,6 +31,7 @@ from cryptography.x509.oid import NameOID
 from tests.integration.vault._etcd import drop_namespace
 from security_gateway.vault import Config, Record, Schema, Type, Value, Vault
 from security_gateway.vault.clusterdek import Fingerprint
+from security_gateway.vault.certificates import NodeCredentials, PeerTrust
 from security_gateway.vault.etcd import EtcdConfig
 from security_gateway.vault.schema import FieldDef
 
@@ -112,9 +113,8 @@ def _config(
             endpoints=(endpoint,),
             namespace=namespace or f"fleet-{os.getpid()}",
             node_id=node,
-            trusted_cert_sha256=pins,
-            identity_cert_file=str(cert),
-            identity_key_file=str(key),
+            node=NodeCredentials(cert_file=str(cert), key_file=str(key)),
+            trust=PeerTrust(ca_file="", fingerprints=tuple(pins)),
             fetch_timeout=15.0,
         ),
     )
