@@ -116,3 +116,73 @@ class TestApiKeyMasking:
         await manager.update_proxy("openai", config)
         stored = getattr(manager, "_proxies")["default"].config.routes[0].api_key
         assert stored == new_key
+
+
+class TestPolicyRouteSecretMasking:
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_policy_routes_mask_inference_proxy_api_key(monkeypatch):
+        """GET/PUT policy routes must not expose raw proxy upstream API keys."""
+        from types import SimpleNamespace
+
+        from jiuwenbox.models.policy import (
+            InferencePrivacyProxyPolicy,
+            ProxyRouteEntry,
+            SecurityPolicy,
+        )
+        from jiuwenbox.server.routes import policy as policy_routes
+
+        policy_obj = SecurityPolicy(
+            inference_privacy_proxies=InferencePrivacyProxyPolicy(
+                listen_port=8099,
+                routes=[
+                    ProxyRouteEntry(
+                        path_prefix="/openai",
+                        target_endpoint="https://api.openai.com",
+                        api_key=SECRET,
+                    )
+                ],
+            )
+        )
+
+        async def _get_policy(sandbox_id: str):
+            return policy_obj if sandbox_id == "sb-1" else None
+
+        async def _update_policy(sandbox_id: str, **_kwargs):
+            return policy_obj
+
+        async def _update_all_policies(**_kwargs):
+            return {
+                "updated": ["sb-1"],
+                "skipped": [],
+                "failed": [],
+                "default_updated": True,
+                "default_policy": policy_obj.model_dump(mode="json"),
+            }
+
+        fake_mgr = SimpleNamespace(
+            policy=policy_obj,
+            get_policy=_get_policy,
+            update_policy=_update_policy,
+            update_all_policies=_update_all_policies,
+        )
+        monkeypatch.setattr(policy_routes, "_mgr", lambda: fake_mgr)
+
+        default_resp = await policy_routes.get_default_policy()
+        sandbox_resp = await policy_routes.get_policy("sb-1")
+        update_resp = await policy_routes.update_policy(
+            "sb-1",
+            policy_routes.UpdatePolicyRequest(policy={}),
+        )
+        batch_resp = await policy_routes.update_all_policies(
+            policy_routes.UpdateAllPoliciesRequest(policy={}, update_default_policy=True),
+        )
+
+        for payload in (default_resp, sandbox_resp, update_resp, batch_resp["default_policy"]):
+            assert SECRET not in repr(payload)
+            masked = payload["inference_privacy_proxies"]["routes"][0]["api_key"]
+            assert masked == mask_api_key(SECRET)
+            assert masked != SECRET
+
+        # Underlying in-memory policy object must remain intact for proxy forwarding.
+        assert policy_obj.inference_privacy_proxies.routes[0].api_key == SECRET
