@@ -31,6 +31,10 @@ class AgentSSASMode(str, Enum):
     HTTP = "http"
 
 
+# 默认只绑定回环地址,避免未认证的管理端点暴露到网络。
+_DEFAULT_HTTP_HOST = "localhost"
+
+
 @dataclass
 class AgentSSASConfig:
     """AgentSSAS 子系统配置。
@@ -50,7 +54,8 @@ class AgentSSASConfig:
     http_endpoint: str = "http://localhost:8443"
     http_timeout: float = 5.0
     http_token: str | None = None
-    http_host: str = "0.0.0.0"
+    # 默认仅绑定回环地址:未配置 token 时管理端点不得暴露到网络。
+    http_host: str = _DEFAULT_HTTP_HOST
     http_port: int = 8443
 
     # 存储(遵循 JIUWENSWARM_HOME 约定)
@@ -110,6 +115,19 @@ class AgentSSASConfig:
         """
         home = self.ssas_home or self._resolve_ssas_home()
         return str(Path(home) / "ssas")
+
+    def normalized_http_token(self) -> str | None:
+        """返回去掉首尾空白的 HTTP token。
+
+        ``None`` 表示关闭认证;配置了但为空串时返回空串,由服务端启动校验
+        负责 fail-closed。客户端与服务端共用该方法,避免一端裁剪、另一端
+        保留换行导致鉴权失败。
+        """
+        if self.http_token is None:
+            return None
+        if not isinstance(self.http_token, str):
+            raise ValueError("ssas.http_token must be a string or null")
+        return self.http_token.strip()
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> AgentSSASConfig:
