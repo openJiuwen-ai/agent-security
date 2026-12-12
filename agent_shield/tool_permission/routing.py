@@ -23,6 +23,8 @@ class CandidateKind(StrEnum):
     ORIGINAL = "original"
     UNWRAPPED = "unwrapped"
     SUBCOMMAND = "subcommand"
+    NORMALIZED = "normalized"
+    RESOLVED = "resolved"
 
 
 class CommandDialect(StrEnum):

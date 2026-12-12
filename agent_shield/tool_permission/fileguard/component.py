@@ -116,7 +116,14 @@ class FileGuardComponent:
         # Keep the legacy read_deny_only dispatch contract unchanged.
         if route is not None and route.kind is CandidateKind.SUBCOMMAND:
             return None
-        if route is not None and route.kind is CandidateKind.UNWRAPPED and not self._read_deny_only:
+        # 视图候选（剥壳再剥/剥零宽/反解产物）与 UNWRAPPED 同语义（设计 §2.4
+        # 路由表）：非 read_deny_only 时弃权（反解文本会发明资源路径）。
+        if (
+            route is not None
+            and route.kind
+            in (CandidateKind.UNWRAPPED, CandidateKind.NORMALIZED, CandidateKind.RESOLVED)
+            and not self._read_deny_only
+        ):
             return None
         if self._checker is None:
             return None

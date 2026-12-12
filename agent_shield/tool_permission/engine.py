@@ -33,6 +33,11 @@ from .shell_structure import (
 )
 from .toolguard.command_allowlist import CommandAllowlistComponent
 from .toolguard.command_canonicalize import canonicalize_shell_command_for_permission
+from .toolguard.command_views import (
+    view_chain,
+    view_max_chars_from_config,
+    views_enabled_from_config,
+)
 from .toolguard.destructive_warning import DestructiveWarningComponent
 from .toolguard.high_risk_command import HighRiskCommandComponent
 from .toolguard.injection import InjectionComponent
@@ -158,6 +163,10 @@ class PermissionEngine:
         enabled = snapshot.get("enabled", True)
         if not isinstance(enabled, bool):
             raise ValueError("config 'enabled' must be a boolean")  # noqa: TRY004
+        # Views config parses at install so a bad section fails the config swap
+        # (net_guard-style), not the first shell call.
+        views_enabled_from_config(snapshot)
+        view_max_chars_from_config(snapshot)
         components = self._build_components()
         for component in components:
             component.configure(snapshot)
@@ -325,6 +334,7 @@ class PermissionEngine:
             tool_args,
             analyze=self._analyze,
             shell_tools=self._shell_tools,
+            config=self._config,
         )
         verdicts: list[PermissionResult] = []
         for route, cand_args in candidates:
@@ -353,7 +363,9 @@ class PermissionEngine:
         component = self._named_component(name)
         self._validate_call(tool_name, tool_args)
         # Isolation API: ORIGINAL candidate only (no interests filtering).
-        route, cand_args = self.build_candidates(tool_name, tool_args)[0]
+        route, cand_args = self.build_candidates(
+            tool_name, tool_args, config=self._config
+        )[0]
         outcome = self._evaluate_component(component, tool_name, cand_args, route)
         try:
             outcome.send(None)
@@ -404,10 +416,18 @@ class PermissionEngine:
     def build_candidates(
         tool_name: str,
         tool_args: Mapping[str, Any],
+        *,
+        config: Mapping[str, Any] | None = None,
     ) -> list[tuple[RouteContext, Mapping[str, Any]]]:
-        """Expand one call into (route, args) candidates for permission views."""
+        """Expand one call into (route, args) candidates for permission views.
 
-        candidates, _verdicts, _summary = PermissionEngine._expand(tool_name, tool_args)
+        ``config`` 可传引擎配置：``command_views.enabled=false`` 时与实例路径
+        同样只产出 ORIGINAL/UNWRAPPED/SUBCOMMAND（检视 Important：类级入口
+        曾硬编码视图默认开，与实例行为不一致）。
+        """
+        candidates, _verdicts, _summary = PermissionEngine._expand(
+            tool_name, tool_args, config=config
+        )
         return candidates
 
     def _analyze(
@@ -433,6 +453,7 @@ class PermissionEngine:
         *,
         analyze: Any | None = None,
         shell_tools: frozenset[str] | None = None,
+        config: Mapping[str, Any] | None = None,
     ) -> tuple[
         list[tuple[RouteContext, Mapping[str, Any]]],
         list[PermissionResult],
@@ -442,7 +463,8 @@ class PermissionEngine:
 
         Returns ``(candidates, structure_verdicts, shell_summary)``; the
         summary (b3) comes from the first analyzed outcome and is ``None``
-        for non-shell calls.
+        for non-shell calls. ``config`` 控制视图层（command_views.enabled /
+        max_command_chars），与实例路径行为一致。
         """
 
         dialect = resolve_dialect(tool_name, tool_args)
@@ -475,6 +497,52 @@ class PermissionEngine:
                     _with_command(tool_args, canonical),
                 )
             )
+
+        # View layer: bounded iterative peel/strip chain + command-position
+        # dereference.  Off via command_views.enabled / oversized via
+        # command_views.max_command_chars; derived shapes are NORMALIZED /
+        # RESOLVED and never feed the tree-sitter split below (kind filter).
+        seen_view_text: set[str] = {original, canonical}
+        if views_enabled_from_config(config):
+            if len(original) > view_max_chars_from_config(config):
+                # Oversized: skip the view transforms entirely (design R13/I9);
+                # original candidates keep flowing below.
+                logger.warning(
+                    "permission.engine.views_skipped_oversized tool=%s len=%s",
+                    tool_name,
+                    len(original),
+                )
+            else:
+                # I1：链本体与反解由 command_views.view_chain 单一实现
+                # （此前 engine 收集中间形态、build_view_texts 重算一遍，
+                # 每条命令 canonicalize 最多跑 7 次×2）。
+                derived, resolved = view_chain(original)
+                for text in derived:
+                    if not text or text in seen_view_text:
+                        continue
+                    seen_view_text.add(text)
+                    candidates.append(
+                        (
+                            RouteContext(
+                                kind=CandidateKind.NORMALIZED,
+                                command_dialect=dialect,
+                                is_shell=True,
+                            ),
+                            _with_command(tool_args, text),
+                        )
+                    )
+                if resolved is not None and resolved not in seen_view_text:
+                    seen_view_text.add(resolved)
+                    candidates.append(
+                        (
+                            RouteContext(
+                                kind=CandidateKind.RESOLVED,
+                                command_dialect=dialect,
+                                is_shell=True,
+                            ),
+                            _with_command(tool_args, resolved),
+                        )
+                    )
 
         structure_verdicts: list[PermissionResult] = []
         shell_summary: Any | None = None
@@ -542,6 +610,7 @@ class PermissionEngine:
             tool_args,
             analyze=self._analyze,
             shell_tools=self._shell_tools,
+            config=self._config,
         )
         if components is not None:
             # always_on subset: only listed components vote; skip structure floor.
@@ -563,6 +632,10 @@ class PermissionEngine:
             literal = tiered.match_literal_policy(tool_name, tool_args)
 
         # Whole-call short-circuit: original or unwrapped hits approval.
+        # 视图（NORMALIZED/RESOLVED）不参与审批放行（检视 I-C 严格版）：
+        # 审批 = 批准用户实际提交（或结构性剥壳）的文本；视图只在 DENY
+        # 侧看穿混淆。视图派生文本命中审批曾把 ask 放宽成 allow，破坏
+        # 「视图只许变严」不变量（回归测试钉死）。
         if literal is None and tiered is not None:
             for route, cand_args in candidates:
                 if route.kind not in (CandidateKind.ORIGINAL, CandidateKind.UNWRAPPED):
@@ -586,6 +659,7 @@ class PermissionEngine:
         for route, cand_args in candidates:
             last_route = route
             # Subcommand approval: that candidate alone is ALLOW (highest).
+            # 视图候选不参与审批放行（同上，检视 I-C 严格版）。
             if (
                 literal is None
                 and tiered is not None
@@ -697,9 +771,14 @@ class PermissionEngine:
         )
         # Strings longer than _LOG_ARG_PLAIN_MAX are masked (length heuristic only).
         args_for_log = _redact_args_for_log(dict(tool_args) if tool_args is not None else {})
+        # warnings 附在行末：空则省略（归因可见性——merged.warnings 是宿主审批卡
+        # 与日志排查时区分「命中什么」的载体）。
+        warnings_part = (
+            f" warnings={merged.warnings!r}" if merged.warnings else ""
+        )
         logger.info(
             "permission.engine.decision key=%s tool_name=%s tool_args=%r kind=%s shell=%s "
-            "decision=%s matched_rule=%s winner=%s basis=%s components=[%s]",
+            "decision=%s matched_rule=%s winner=%s basis=%s components=[%s]%s",
             self._label,
             tool_name,
             args_for_log,
@@ -710,6 +789,7 @@ class PermissionEngine:
             winner,
             basis,
             components,
+            warnings_part,
         )
 
     @staticmethod
