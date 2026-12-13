@@ -222,7 +222,12 @@ class Store:
         """Replace the stored credential, but only if it is still at the entry's mod revision."""
         if entry is None:
             raise InvalidValueError("etcdstore: nil entry")
-        payload = replace(entry)
+        # mod_revision is CAS metadata, not record data. Persisting the value
+        # the writer read makes a remote mirror reject the update: it decodes
+        # the payload, prefers that stale revision over the watch event's, and
+        # the "source_revision < excluded.source_revision" upsert then skips
+        # the row while the sync watermark still advances past the event.
+        payload = replace(entry, mod_revision=0)
         raw = marshal_entry(payload)
         key = cred_key(self._ns, proxy_key)
         result = self._txn(
@@ -301,7 +306,9 @@ class Store:
         """Replace the stored record, but only if it is still at the entry's mod revision."""
         if entry is None:
             raise InvalidValueError("etcdstore: nil record")
-        payload = replace(entry)
+        # See update_entry_cas: the CAS revision is not record data, and
+        # persisting it makes every remote mirror skip this update.
+        payload = replace(entry, mod_revision=0)
         raw = marshal_record(payload)
         key = record_key(self._ns, record_id)
         result = self._txn(

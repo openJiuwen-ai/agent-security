@@ -23,6 +23,7 @@ from security_gateway.vault.etcdstore.entry import (
     marshal_entry,
     marshal_record,
     unmarshal_entry,
+    unmarshal_record,
 )
 from security_gateway.vault.etcdstore.errors import ConflictError, NotFoundError
 from security_gateway.vault.etcdstore.keys import cred_key, record_key
@@ -226,6 +227,26 @@ def test_update_entry_cas_does_not_touch_the_callers_entry(
     assert entry.mod_revision == current.mod_revision
 
 
+def test_update_entry_cas_does_not_persist_the_cas_revision(
+    store: Store, fake_kv: FakeKV
+) -> None:
+    """The stored payload must not carry the revision the writer compared.
+
+    A mirror on another node decodes this payload; a stale embedded revision
+    makes it drop the row while its sync watermark advances past the event.
+    """
+    key = cred_key("prod", "abc123")
+    fake_kv.seed(key, marshal_entry(_entry()))
+    current = store.get_entry("abc123")
+    updated = store.update_entry_cas(
+        "abc123", _entry(user_id="acct-2", mod_revision=current.mod_revision)
+    )
+    stored = unmarshal_entry(fake_kv.stored(key))
+    assert stored.user_id == "acct-2"
+    assert stored.mod_revision == 0
+    assert updated.mod_revision == fake_kv.stored_revision(key)
+
+
 # -- deleting --------------------------------------------------------------
 
 
@@ -315,6 +336,28 @@ def test_the_record_crud_round_trips(store: Store, fake_kv: FakeKV) -> None:
     assert got.mod_revision == created.mod_revision
     store.delete_record_cas("r1", created.mod_revision)
     assert fake_kv.stored(record_key("prod", "r1")) is None
+
+
+def test_update_record_cas_does_not_persist_the_cas_revision(
+    store: Store, fake_kv: FakeKV
+) -> None:
+    """The stored payload must not carry the revision the writer compared."""
+    created = store.create_record("r1", RecordEntry(data=b"v1"))
+    current = store.get_record("r1")
+    updated = store.update_record_cas(
+        "r1",
+        RecordEntry(
+            data=b"v2",
+            schema_version=current.schema_version,
+            dek_version=current.dek_version,
+            mod_revision=current.mod_revision,
+        ),
+    )
+    stored = unmarshal_record(fake_kv.stored(record_key("prod", "r1")))
+    assert stored.data == b"v2"
+    assert stored.mod_revision == 0
+    assert updated.mod_revision == fake_kv.stored_revision(record_key("prod", "r1"))
+    assert updated.mod_revision != created.mod_revision
 
 
 def test_delete_records_cas_deletes_and_reports_missing(
