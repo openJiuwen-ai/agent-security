@@ -147,6 +147,10 @@ static int execute(const wchar_t* application, wchar_t* command) {
  * SearchPathW 解析，父进程无法预测，应传 "-" 仅验证管道。
  * 需在 process_guard 注入环境中手动执行：
  *   probe.exe exec-a <绝对路径或 -> "<child> ansi-self" */
+static int deadline_expired(DWORD start, DWORD budget) {
+    return GetTickCount() - start >= budget;
+}
+
 static int execute_ansi_pipe(const wchar_t* application, wchar_t* command) {
     SECURITY_ATTRIBUTES attributes = {};
     HANDLE input_read = INVALID_HANDLE_VALUE;
@@ -164,6 +168,8 @@ static int execute_ansi_pipe(const wchar_t* application, wchar_t* command) {
     DWORD got = 0;
     DWORD total = 0;
     DWORD code = 3;
+    DWORD start = GetTickCount();
+    const DWORD budget = 8000;
     BOOL ok;
     attributes.nLength = sizeof(attributes);
     attributes.bInheritHandle = TRUE;
@@ -175,6 +181,8 @@ static int execute_ansi_pipe(const wchar_t* application, wchar_t* command) {
         CloseHandle(input_write);
         return 3;
     }
+    SetHandleInformation(input_write, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(output_read, HANDLE_FLAG_INHERIT, 0);
     startup.cb = sizeof(startup);
     startup.dwFlags = STARTF_USESTDHANDLES;
     startup.hStdInput = input_read;
@@ -211,9 +219,31 @@ static int execute_ansi_pipe(const wchar_t* application, wchar_t* command) {
     }
     CloseHandle(input_write);
     input_write = INVALID_HANDLE_VALUE;
-    while (total + 1 < sizeof(output) &&
-           ReadFile(output_read, output + total, (DWORD)(sizeof(output) - 1 - total), &got, nullptr) && got > 0) {
-        total += got;
+    while (total + 1 < sizeof(output)) {
+        DWORD available = 0;
+        DWORD room;
+        DWORD chunk;
+        if (!PeekNamedPipe(output_read, nullptr, 0, nullptr, &available, nullptr)) {
+            break;
+        }
+        if (available > 0) {
+            room = (DWORD)(sizeof(output) - 1 - total);
+            chunk = available < room ? available : room;
+            if (!ReadFile(output_read, output + total, chunk, &got, nullptr) || got == 0) {
+                break;
+            }
+            total += got;
+            continue;
+        }
+        if (WaitForSingleObject(information.hProcess, 0) == WAIT_OBJECT_0) {
+            break;
+        }
+        if (deadline_expired(start, budget)) {
+            TerminateProcess(information.hProcess, 1);
+            code = 6; /* 读取超时：子进程未回写且持有写端 */
+            goto done;
+        }
+        Sleep(5);
     }
     output[total] = '\0';
     if (strstr(output, input) == nullptr) {
@@ -238,7 +268,15 @@ static int execute_ansi_pipe(const wchar_t* application, wchar_t* command) {
             goto done;
         }
     }
-    WaitForSingleObject(information.hProcess, 8000);
+    {
+        DWORD used = GetTickCount() - start;
+        DWORD left = used >= budget ? 0 : budget - used;
+        if (WaitForSingleObject(information.hProcess, left) == WAIT_TIMEOUT) {
+            TerminateProcess(information.hProcess, 1);
+            code = 6; /* 子进程退出超时 */
+            goto done;
+        }
+    }
     GetExitCodeProcess(information.hProcess, &code);
 done:
     if (input_write != INVALID_HANDLE_VALUE) {
