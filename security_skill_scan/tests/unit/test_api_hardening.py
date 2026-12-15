@@ -17,6 +17,7 @@ from security_skill_scan.api import routes, uploads
 from security_skill_scan.api.app import _ttl_sweeper, create_app
 from security_skill_scan.api.registry import ScanEntry, ScanRegistry
 from security_skill_scan.core.context import SkillContextBuilder
+from security_skill_scan.core.errors import FlowValidationError
 from security_skill_scan.core.types import AuditEvent, ScanResult
 
 
@@ -155,6 +156,26 @@ class TestAppWiring:
     def test_a_missing_flow_path_is_rejected(tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="flow path not found"):
             create_app(default_flow_path=tmp_path / "does-not-exist")
+
+    @staticmethod
+    def test_a_sub_20k_prompt_budget_fails_at_startup(tmp_path: Path) -> None:
+        from security_skill_scan.core.orchestrator import (
+            DEFAULT_FLOW_PATH,
+            PACKAGE_FLOW_PATH,
+        )
+
+        for source in (DEFAULT_FLOW_PATH, PACKAGE_FLOW_PATH):
+            (tmp_path / source.name).write_text(source.read_text())
+        flow = tmp_path / "default_flow.yaml"
+        flow.write_text(
+            flow.read_text().replace(
+                "params: { backend: auto }",
+                "params: { backend: auto, max_chars_per_batch: 19999 }",
+            )
+        )
+
+        with pytest.raises(FlowValidationError, match="minimum is 20000"):
+            create_app(default_flow_path=tmp_path)
 
     @staticmethod
     def test_the_registry_keeps_results_for_one_hour_by_default() -> None:

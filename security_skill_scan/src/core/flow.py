@@ -22,6 +22,8 @@ Validation rules:
      depends on). This is the only structural shape the framework enforces;
      the rest of the topology (validate→validate, detector→sink, skipping
      validators, ...) is the flow author's free choice.
+  6. A configured ``max_chars_per_batch`` must be at least
+     :data:`security_skill_scan.stages.helpers.prompt_budget.MIN_PROMPT_CHARS`.
 """
 
 from __future__ import annotations
@@ -35,6 +37,7 @@ import yaml
 
 from security_skill_scan.core.errors import CycleError, FlowValidationError, StageNotFoundError
 from security_skill_scan.core.stages import StageRegistry, StageType
+from security_skill_scan.stages.helpers.prompt_budget import MIN_PROMPT_CHARS
 
 # ─── Data models ──────────────────────────────────────────────────────────────
 
@@ -351,6 +354,35 @@ class FlowLoader:
                 "Flow DAG has no sink (every stage is consumed by another). "
                 "Fix: at least one stage must have no downstream consumers."
             )
+
+        # ── Rule 6: Prompt budgets must be model-viable ────────────────────
+        self._validate_prompt_budgets(config)
+
+    @staticmethod
+    def _validate_prompt_budgets(config: FlowConfig) -> None:
+        """Reject sub-20k prompt budgets at startup, not scan time."""
+        for entry in config.stages:
+            raw_budget = entry.params.get("max_chars_per_batch")
+            if raw_budget is None:
+                continue
+            if isinstance(raw_budget, bool):
+                raise FlowValidationError(
+                    f"Stage '{entry.name}' sets max_chars_per_batch to a bool; "
+                    f"expected an integer >= {MIN_PROMPT_CHARS}."
+                )
+            try:
+                budget = int(raw_budget)
+            except (TypeError, ValueError) as exc:
+                raise FlowValidationError(
+                    f"Stage '{entry.name}' sets max_chars_per_batch="
+                    f"{raw_budget!r}; expected an integer >= {MIN_PROMPT_CHARS}."
+                ) from exc
+            if budget < MIN_PROMPT_CHARS:
+                raise FlowValidationError(
+                    f"Stage '{entry.name}' sets max_chars_per_batch={budget}; "
+                    f"minimum is {MIN_PROMPT_CHARS}. Fix: remove the override "
+                    f"or set it to at least {MIN_PROMPT_CHARS}."
+                )
 
     # ─── Topological sort (Kahn's algorithm) ───────────────────────────────
 

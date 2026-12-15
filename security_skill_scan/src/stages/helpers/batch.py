@@ -35,7 +35,7 @@ def split_chunk_for_budget(
     chunk: FileChunk,
     max_chars: int,
     *,
-    header_reserve: int = 256,
+    header_reserve: int | None = None,
 ) -> list[FileChunk]:
     """Split *chunk* into pieces whose rendered size fits *max_chars*.
 
@@ -63,6 +63,10 @@ def split_chunk_for_budget(
         byte-for-byte equal to ``chunk.effective_content``.
     """
     content = chunk.effective_content or ""
+    if header_reserve is None:
+        header_reserve = len(
+            f"--- {chunk.file_path}:{chunk.start_line}-{chunk.end_line} ---\n"
+        )
     body_budget = max(1, max_chars - max(0, header_reserve))
     if len(content) <= body_budget:
         return [chunk]

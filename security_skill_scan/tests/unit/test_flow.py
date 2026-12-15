@@ -19,7 +19,6 @@ from pathlib import Path
 
 import pytest
 import yaml
-
 from security_skill_scan.core.errors import CycleError, FlowValidationError, StageNotFoundError
 from security_skill_scan.core.flow import FlowConfig, FlowLoader, FlowStageEntry
 from security_skill_scan.core.stages import StageRegistry, StageType
@@ -931,3 +930,49 @@ def _bare_loader() -> FlowLoader:
     loader.registry = registry
     loader.default_config = None  # type:ignore[assignment]
     return loader
+
+
+class TestValidationRule6PromptBudget:
+    """Rule 6: configured prompt budgets below 20k fail at flow load time."""
+
+    @staticmethod
+    def _load_with_budget(tmp_path: Path, budget: object):
+        stages = default_stage_dicts()
+        stages.append(
+            {
+                "name": "budget_stage",
+                "type": "sync",
+                "params": {"max_chars_per_batch": budget},
+            }
+        )
+        user_path = write_flow_yaml(tmp_path, stages)
+        loader = FlowLoader(
+            write_default_yaml(tmp_path),
+            make_registry(extra_names=["budget_stage"]),
+        )
+        return loader.load(user_flow_path=user_path)
+
+    @staticmethod
+    def test_rejects_budget_below_minimum(tmp_path: Path):
+        with pytest.raises(FlowValidationError, match="minimum is 20000"):
+            TestValidationRule6PromptBudget._load_with_budget(tmp_path, 19_999)
+
+    @staticmethod
+    def test_accepts_exact_minimum(tmp_path: Path):
+        config = TestValidationRule6PromptBudget._load_with_budget(tmp_path, 20_000)
+        assert config is not None
+
+    @staticmethod
+    def test_rejects_non_integer_budget(tmp_path: Path):
+        with pytest.raises(FlowValidationError, match="expected an integer"):
+            TestValidationRule6PromptBudget._load_with_budget(
+                tmp_path, "not-a-number"
+            )
+
+    @staticmethod
+    def test_rejects_bool_budget(tmp_path: Path):
+        with pytest.raises(
+            FlowValidationError, match="sets max_chars_per_batch to a bool"
+        ):
+            TestValidationRule6PromptBudget._load_with_budget(tmp_path, True)
+

@@ -20,7 +20,6 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-
 from security_skill_scan.core.types import (
     CompressionStatus,
     FileChunk,
@@ -31,15 +30,19 @@ from security_skill_scan.stages.helpers.batch import (
     batch_chunks_by_budget,
     split_chunk_for_budget,
 )
-from security_skill_scan.stages.helpers.coverage_gap import fit_parts_to_budget
 from security_skill_scan.stages.helpers.map_reduce import map_reduce_chunks
+from security_skill_scan.stages.helpers.prompt_batches import run_prompt_batches
+from security_skill_scan.stages.helpers.prompt_budget import (
+    MIN_PROMPT_CHARS,
+    PromptBudget,
+    fit_parts_to_budget,
+)
 from security_skill_scan.stages.llm_client import LLMClient
 from security_skill_scan.stages.llm_discovery_stage import LLMDiscoveryCodeStage
 from security_skill_scan.stages.llm_tp4_stage import LLMTP4Stage, _load_prompt
 from security_skill_scan.stages.llm_validate_stage import (
     LLMValidateStage,
     _compute_input_size,
-    _render_findings_block,
     _source_slices,
 )
 
@@ -138,7 +141,9 @@ def _last_user(llm: LLMClient) -> str:
 
 def _fixed_prompt_len(stage: LLMValidateStage) -> int:
     internal = cast(Any, stage)
-    return len(getattr(internal, "_split_template")()[0]) + len(getattr(internal, "_user_template")())
+    return len(getattr(internal, "_split_template")()[0]) + len(
+        getattr(internal, "_user_template")()
+    )
 
 
 def _finding(
@@ -350,6 +355,38 @@ class TestMapReducePinnedOversized:
 
 class TestDiscoveryShardingBranches:
     @pytest.mark.asyncio
+    async def test_short_declaration_is_kept_when_code_shards(self) -> None:
+        system, template = _load_prompt("tp4.txt")
+        max_chars = MIN_PROMPT_CHARS
+        skill_md = "Short declaration."
+        content = "print(1)\n" * 20_000
+
+        stage = LLMTP4Stage()
+        setattr(
+            stage,
+            "_llm",
+            _llm(json.dumps({"mismatch": False, "confidence": 0.5})),
+        )
+        ctx = _tp4_ctx({"big.py": [_chunk(content, "big.py")]}, skill_md)
+
+        findings = await stage.run(
+            ctx, upstream={}, max_chars_per_batch=max_chars
+        )
+
+        calls = cast(AsyncMock, getattr(stage, "_llm").chat).await_args_list
+        assert len(calls) > 1
+        assert all(
+            len(call.kwargs["system"]) + len(call.kwargs["user"]) <= max_chars
+            for call in calls
+        )
+        assert all(skill_md in call.kwargs["user"] for call in calls)
+        assert not any(
+            "truncated" in warning or "below the minimum" in warning
+            for warning in ctx.warnings
+        )
+        assert not [f for f in findings if f.rule_id.startswith("coverage_gap.")]
+
+    @pytest.mark.asyncio
     async def test_sharding_preserves_tail_of_minified_file(self) -> None:
         content = "A" * 200_000 + "\nTAIL_MARKER\n"
         stage = LLMDiscoveryCodeStage()
@@ -358,7 +395,10 @@ class TestDiscoveryShardingBranches:
 
         findings = await stage.run(ctx, upstream={}, max_chars_per_batch=60_000)
 
-        users = [call.kwargs["user"] for call in cast(AsyncMock, getattr(stage, "_llm").chat).await_args_list]
+        users = [
+            call.kwargs["user"]
+            for call in cast(AsyncMock, getattr(stage, "_llm").chat).await_args_list
+        ]
         assert len(users) > 1
         assert all(len(u) <= 60_000 for u in users)
         assert any("TAIL_MARKER" in u for u in users)
@@ -402,18 +442,22 @@ class TestDiscoveryShardingBranches:
         assert any("LLM call failed" in w for w in ctx.warnings)
 
     @pytest.mark.asyncio
-    async def test_batch_fallback_warns_without_a_coverage_gap(self) -> None:
+    async def test_batch_fallback_emits_coverage_gap_when_budget_exhausted(
+        self,
+    ) -> None:
         stage = LLMDiscoveryCodeStage()
         setattr(stage, "_llm", _llm("[]"))
+        setattr(stage, "_prompt_system", "x" * (MIN_PROMPT_CHARS + 1))
         ctx = _discovery_ctx({"big.py": [_chunk("x" * 3000, "big.py")]})
 
-        findings = await stage.run(ctx, upstream={}, max_chars_per_batch=1200)
+        findings = await stage.run(
+            ctx, upstream={}, max_chars_per_batch=MIN_PROMPT_CHARS
+        )
 
-        assert not [
-            f for f in findings if f.rule_id.startswith("coverage_gap.")
-        ]
-        assert any("omitted" in w for w in ctx.warnings)
-        assert all(len(c.kwargs["user"]) <= 1200 for c in cast(AsyncMock, getattr(stage, "_llm").chat).await_args_list)
+        assert len(findings) == 1
+        assert findings[0].rule_id == "coverage_gap.llm_discovery_code.prompt_over_budget"
+        assert any("cannot shard" in w for w in ctx.warnings)
+        assert not cast(AsyncMock, getattr(stage, "_llm").chat).await_args_list
 
 
 # ─── LLM TP4 sharding / declaration / reduce ───────────────────────────────
@@ -423,9 +467,8 @@ class TestTP4ShardingBranches:
     @pytest.mark.asyncio
     async def test_declaration_truncation_warns_and_still_scans(self) -> None:
         system, template = _load_prompt("tp4.txt")
-        fixed = len(system) + len(template)
-        max_chars = fixed + 1000
-        skill_md = "HEAD" + "x" * 5000 + "TAIL"
+        max_chars = MIN_PROMPT_CHARS
+        skill_md = "HEAD" + "x" * 30_000 + "TAIL"
 
         stage = LLMTP4Stage()
         setattr(stage, "_llm", _llm(json.dumps({"mismatch": False, "confidence": 0.5})))
@@ -437,7 +480,10 @@ class TestTP4ShardingBranches:
             f.rule_id.startswith("coverage_gap.")
             for f in findings
         )
-        users = [c.kwargs["user"] for c in cast(AsyncMock, getattr(stage, "_llm").chat).await_args_list]
+        users = [
+            c.kwargs["user"]
+            for c in cast(AsyncMock, getattr(stage, "_llm").chat).await_args_list
+        ]
         assert users
         assert "HEAD" in users[0]
         assert "TAIL" not in users[0]
@@ -451,28 +497,44 @@ class TestTP4ShardingBranches:
 
         findings = await stage.run(ctx, upstream={}, max_chars_per_batch=60_000)
 
-        users = [c.kwargs["user"] for c in cast(AsyncMock, getattr(stage, "_llm").chat).await_args_list]
+        users = [
+            c.kwargs["user"]
+            for c in cast(AsyncMock, getattr(stage, "_llm").chat).await_args_list
+        ]
         assert len(users) > 1
         assert any("TAIL_MARKER" in u for u in users)
         assert not [f for f in findings if f.rule_id.startswith("coverage_gap.")]
 
     @pytest.mark.asyncio
-    async def test_batch_fallback_warns_without_a_coverage_gap(self) -> None:
-        system, template = _load_prompt("tp4.txt")
-        fixed = len(system) + len(template)
-        max_chars = fixed + 1000
-        skill_md = "D" * 400
-
-        stage = LLMTP4Stage()
-        setattr(stage, "_llm", _llm(json.dumps({"mismatch": False, "confidence": 0.5})))
-        ctx = _tp4_ctx({"big.py": [_chunk("x" * 3000, "big.py")]}, skill_md)
-
-        findings = await stage.run(ctx, upstream={}, max_chars_per_batch=max_chars)
-
-        assert not any(
-            f.rule_id.startswith("coverage_gap.")
-            for f in findings
+    async def test_batch_fallback_emits_coverage_gap_when_budget_exhausted(
+        self,
+    ) -> None:
+        ctx = _tp4_ctx({"big.py": [_chunk("x" * 3000, "big.py")]}, "D" * 400)
+        budget = PromptBudget(
+            "x" * (MIN_PROMPT_CHARS + 1),
+            "<<<FILES>>>",
+            MIN_PROMPT_CHARS,
         )
+        scan_batch = AsyncMock(return_value=[])
+
+        findings = await run_prompt_batches(
+            stage_name="llm_tp4",
+            ctx=ctx,
+            chunks=[_chunk("x" * 3000, "big.py")],
+            budget=budget,
+            values={"<<<FILES>>>": ""},
+            split_values={"<<<FILES>>>": ""},
+            scan_batch=scan_batch,
+            scan_kwargs={},
+            max_concurrency=1,
+            log_prefix="llm_tp4",
+            truncate_marker="[TRUNCATED]",
+        )
+
+        assert len(findings) == 1
+        assert findings[0].rule_id == "coverage_gap.llm_tp4.prompt_over_budget"
+        assert any("cannot shard" in w for w in ctx.warnings)
+        scan_batch.assert_not_awaited()
 
     @staticmethod
     def test_reduce_keeps_highest_confidence_mismatch() -> None:
@@ -550,16 +612,11 @@ class TestValidateBatchingBranches:
         finding = _finding("r1", file_path=None, line_number=None)
         skill = "# small"
         stage = LLMValidateStage()
-        fixed = _fixed_prompt_len(stage)
-        findings_block = _render_findings_block([finding])
-        max_chars = fixed + len(skill) + len(findings_block) + 10
-
         ast_chunk = _chunk("print(1)\n", "a.py")
         ast_chunk.ast_summary = {
-            "functions": ["AST_MARKER" + "x" * 300],
+            "functions": ["AST_MARKER" + "x" * 30_000],
         }
         ctx = _validate_ctx(skill_md=skill, chunks={"a.py": [ast_chunk]})
-
         setattr(stage, "_llm", _llm(
             json.dumps(
                 [
@@ -577,7 +634,7 @@ class TestValidateBatchingBranches:
         result = await stage.run(
             ctx=ctx,
             upstream={"llm_tp4": [finding], "regex_txt": []},
-            max_chars_per_batch=max_chars,
+            max_chars_per_batch=MIN_PROMPT_CHARS,
         )
 
         user = _last_user(getattr(stage, "_llm"))
@@ -592,10 +649,9 @@ class TestValidateBatchingBranches:
     @pytest.mark.asyncio
     async def test_skill_md_truncation_warns_without_a_coverage_gap(self) -> None:
         finding = _finding("r1", file_path=None, line_number=None)
-        skill = "HEAD" + "x" * 5000 + "TAIL"
+        skill = "HEAD" + "x" * 30_000 + "TAIL"
         stage = LLMValidateStage()
-        fixed = _fixed_prompt_len(stage)
-        max_chars = fixed + 1000
+        max_chars = MIN_PROMPT_CHARS
         ctx = _validate_ctx(skill_md=skill, chunks={})
 
         setattr(stage, "_llm", _llm(
@@ -628,37 +684,11 @@ class TestValidateBatchingBranches:
         assert any(f.verdict == "agree" for f in result)
 
     @pytest.mark.asyncio
-    async def test_pinned_context_too_large_degrades_all(self) -> None:
-        findings = [_finding(f"r{i}", evidence=f"e{i}") for i in range(3)]
-        stage = LLMValidateStage()
-        setattr(stage, "_llm", _llm("[]"))
-
-        result = await stage.run(
-            ctx=_validate_ctx(skill_md="# x"),
-            upstream={"llm_tp4": findings, "regex_txt": []},
-            max_chars_per_batch=10,
-        )
-
-        assert cast(AsyncMock, getattr(stage, "_llm").chat).await_count == 0
-        assert not any(
-            f.rule_id.startswith("coverage_gap.")
-            for f in result
-        )
-        degraded = [f for f in result if f.rule_id == "llm_validate.uncertain"]
-        assert len(degraded) == 3
-        assert all(f.verdict == "uncertain" for f in degraded)
-        assert all(
-            "pinned context exceeds max_chars_per_batch" in (f.evidence or "")
-            for f in degraded
-        )
-
-    @pytest.mark.asyncio
     async def test_oversized_single_finding_is_degraded_alone(self) -> None:
         finding = _finding("huge", evidence="x" * 30_000)
         skill = "# small"
         stage = LLMValidateStage()
-        fixed = _fixed_prompt_len(stage)
-        max_chars = fixed + len(skill) + 200
+        max_chars = MIN_PROMPT_CHARS
         setattr(stage, "_llm", _llm("[]"))
         ctx = _validate_ctx(skill_md=skill)
 
@@ -688,9 +718,16 @@ class TestValidateBatchingBranches:
         assert full_size > no_source_size
 
         stage = LLMValidateStage()
-        batches, too_big = getattr(cast(Any, stage), "_batch_findings")(
-            [finding], ctx, skill, "", max_chars=full_size - 1
-        )
+        build = getattr(stage, "_build_prompt")
+        full_system, full_user = build(skill, "", [finding], full_source)
+        no_system, no_user = build(skill, "", [finding], "")
+        full_actual = len(full_system) + len(full_user)
+        no_actual = len(no_system) + len(no_user)
+        # Between the rendered prompt with the source window and without it.
+        max_chars = no_actual + (full_actual - no_actual) // 2
+        batches, too_big = getattr(cast(Any, stage), "_batch_findings")([
+            finding
+        ], ctx, skill, "", max_chars=max_chars)
 
         assert too_big == []
         assert batches == [[finding]]

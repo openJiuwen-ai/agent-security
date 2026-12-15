@@ -26,7 +26,6 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-
 from security_skill_scan.core.stages import AsyncStage, UpstreamFindings
 from security_skill_scan.core.types import (
     FileChunk,
@@ -37,13 +36,13 @@ from security_skill_scan.stages.code_validate_stage import (
     _MAX_REASON_CHARS,
     _validate_entry,
 )
+from security_skill_scan.stages.helpers.prompt_budget import MIN_PROMPT_CHARS
 from security_skill_scan.stages.llm_validate_stage import (
     LLMValidateStage,
     _compute_input_size,
     _parse_llm_response,
     _render_findings_block,
 )
-
 
 # ─── Fixtures ───────────────────────────────────────────────────────────────
 
@@ -767,43 +766,22 @@ class TestSizeLimit:
     """Oversized input → stub (warning + empty list)."""
 
     @pytest.mark.asyncio
-    async def test_oversized_input_returns_empty_with_warning(
+    async def test_below_minimum_budget_fails_fast(
         self, make_finding: Any, make_chunk: Any
     ) -> None:
-        # Make a finding that, with SKILL.md and AST, exceeds max_chars.
-        finding = make_finding(
-            rule_id="llm_tp4.rce",
-            evidence="x" * 500,
-        )
-        # Large SKILL.md to push us over the tiny budget.
-        ctx = _build_ctx(skill_md="x" * 60_000)
-        # No chunks → AST summary is empty, but skill_md alone is huge.
+        finding = make_finding(rule_id="llm_tp4.rce")
+        ctx = _build_ctx(skill_md="# small skill")
         ctx.chunks = {}
 
         stage = LLMValidateStage()
         setattr(stage, "_llm", _make_llm_mock("[]"))
 
-        result = await stage.run(
-            ctx=ctx,
-            upstream={"llm_tp4": [finding], "regex_txt": []},
-            max_chars_per_batch=100,  # tiny budget
-        )
-
-        # The pinned context is truncated and the finding is degraded: the
-        # analysis is visibly incomplete instead of silently empty.
-        assert not any(
-            f.rule_id.startswith("coverage_gap.")
-            for f in result
-        )
-        uncertain = [
-            f for f in result if f.rule_id == "llm_validate.uncertain"
-        ]
-        assert len(uncertain) == 1
-        assert uncertain[0].verdict == "uncertain"
-        assert any(
-            "exceeds" in w or "too large" in w or "max_chars" in w
-            for w in ctx.warnings
-        )
+        with pytest.raises(ValueError, match="20000"):
+            await stage.run(
+                ctx=ctx,
+                upstream={"llm_tp4": [finding], "regex_txt": []},
+                max_chars_per_batch=100,
+            )
 
     @pytest.mark.asyncio
     async def test_within_budget_succeeds(
@@ -846,7 +824,7 @@ class TestSizeLimit:
         stage = LLMValidateStage()
 
         batches, too_big = getattr(stage, "_batch_findings")(
-            findings, ctx, "# small", "", max_chars=1500
+            findings, ctx, "# small", "", max_chars=17_000
         )
 
         assert too_big == []
@@ -889,6 +867,137 @@ class TestSizeLimit:
     @staticmethod
     def test_compute_input_size_includes_fixed_template_overhead() -> None:
         assert _compute_input_size([], None, "", fixed=15_040) >= 15_040
+
+
+class TestRenderedPromptBoundary:
+    """The final rendered prompt, not an estimate, is the hard budget."""
+
+    @pytest.mark.asyncio
+    async def test_exact_budget_calls_and_one_over_degrades(
+        self, make_finding: Any
+    ) -> None:
+        finding = make_finding(file_path=None, line_number=None, evidence="x")
+        ctx = _build_ctx(skill_md="x" * 25_000)
+        ctx.chunks = {}
+        calls: list[int] = []
+
+        async def _chat(system: str, user: str) -> str:
+            calls.append(len(system) + len(user))
+            return "[]"
+
+        llm = MagicMock()
+        llm.chat = _chat
+        stage = LLMValidateStage()
+        setattr(stage, "_llm", llm)
+        upstream: UpstreamFindings = {"llm_tp4": [finding], "regex_txt": []}
+
+        await stage.run(
+            ctx=ctx,
+            upstream=upstream,
+            max_chars_per_batch=200_000,
+        )
+        assert len(calls) == 1
+        exact = calls[0]
+
+        calls.clear()
+        await stage.run(
+            ctx=ctx,
+            upstream=upstream,
+            max_chars_per_batch=exact,
+        )
+        assert calls == [exact]
+
+        calls.clear()
+        await stage.run(
+            ctx=ctx,
+            upstream=upstream,
+            max_chars_per_batch=exact - 1,
+        )
+        assert calls == []
+        assert any(
+            "max_chars" in warning or "exceeds" in warning
+            for warning in ctx.warnings
+        )
+
+    @pytest.mark.asyncio
+    async def test_single_finding_at_exact_budget_is_not_marked_too_big(
+        self, make_finding: Any
+    ) -> None:
+        first = make_finding(
+            rule_id="first", file_path=None, line_number=None, evidence="x" * 200
+        )
+        second = make_finding(
+            rule_id="other", file_path=None, line_number=None, evidence="y" * 200
+        )
+        ctx = _build_ctx(skill_md="x" * 25_000)
+        ctx.chunks = {}
+        calls: list[int] = []
+
+        async def _chat(system: str, user: str) -> str:
+            calls.append(len(system) + len(user))
+            return "[]"
+
+        llm = MagicMock()
+        llm.chat = _chat
+        stage = LLMValidateStage()
+        setattr(stage, "_llm", llm)
+
+        await stage.run(
+            ctx=ctx,
+            upstream={"llm_tp4": [first], "regex_txt": []},
+            max_chars_per_batch=200_000,
+        )
+        exact = calls[0]
+
+        calls.clear()
+        await stage.run(
+            ctx=ctx,
+            upstream={"llm_tp4": [first, second], "regex_txt": []},
+            max_chars_per_batch=exact,
+        )
+
+        assert len(calls) == 2
+        assert all(size <= exact for size in calls)
+        assert not any("cannot fit" in warning for warning in ctx.warnings)
+
+    @pytest.mark.asyncio
+    async def test_budget_fuzz_never_sends_over_budget(
+        self, make_finding: Any
+    ) -> None:
+        import random
+
+        finding = make_finding(file_path=None, line_number=None, evidence="x")
+        ctx = _build_ctx(skill_md="x" * 25_000)
+        ctx.chunks = {}
+        upstream: UpstreamFindings = {"llm_tp4": [finding], "regex_txt": []}
+        rng = random.Random(0xB0A7D)
+
+        calls: list[int] = []
+
+        async def _chat(system: str, user: str) -> str:
+            calls.append(len(system) + len(user))
+            return "[]"
+
+        llm = MagicMock()
+        llm.chat = _chat
+        stage = LLMValidateStage()
+        setattr(stage, "_llm", llm)
+        await stage.run(
+            ctx=ctx,
+            upstream=upstream,
+            max_chars_per_batch=200_000,
+        )
+        exact = calls[0]
+
+        for _ in range(20):
+            budget = rng.randint(MIN_PROMPT_CHARS, exact + 2_000)
+            calls.clear()
+            await stage.run(
+                ctx=ctx,
+                upstream=upstream,
+                max_chars_per_batch=budget,
+            )
+            assert all(length <= budget for length in calls)
 
 
 # ─── Prompt content ─────────────────────────────────────────────────────────

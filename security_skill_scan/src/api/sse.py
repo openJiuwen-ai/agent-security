@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from dataclasses import asdict
 from typing import TYPE_CHECKING, AsyncGenerator
 
@@ -21,6 +22,46 @@ if TYPE_CHECKING:
     from security_skill_scan.api.registry import ScanRegistry
     from security_skill_scan.audit.subscribers import SSEBridge
     from security_skill_scan.core.types import AuditEvent
+
+logger = logging.getLogger(__name__)
+
+
+def _canonical_signature_value(value: object) -> object:
+    """Return a JSON-compatible value with type-safe, stable mapping keys."""
+    if isinstance(value, dict):
+        return {
+            f"{type(key).__name__}:{key!s}": _canonical_signature_value(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_canonical_signature_value(item) for item in value]
+    return value
+
+
+def _event_signature(event: object) -> str:
+    """Return a stable identity for an audit event payload.
+
+    The queue is subscribed before the past-events snapshot is taken, so it
+    can replay events that the snapshot already contains.  The snapshot is
+    not guaranteed to be a contiguous prefix of the emitter sequence (the
+    collector and the SSE bridge can make progress at different rates), so a
+    sequence watermark would drop live events that were never replayed.
+    Compare the complete event instead: only exact snapshot entries are
+    suppressed.
+    """
+    if isinstance(event, dict):
+        data = event
+    else:
+        try:
+            data = asdict(event)  # type: ignore[arg-type]
+        except Exception:
+            data = {
+                "event_type": getattr(event, "event_type", "unknown"),
+                "timestamp": str(getattr(event, "timestamp", "")),
+                "error": "event serialization failed",
+            }
+    canonical = _canonical_signature_value(data)
+    return json.dumps(canonical, sort_keys=True, default=str, separators=(",", ":"))
 
 
 async def audit_stream_generator(
@@ -51,22 +92,26 @@ async def audit_stream_generator(
         ``EventSourceResponse``.
     """
     # The queue is subscribed *before* the past-events snapshot is taken, so
-    # it can replay events that the snapshot already contains.  Events carry
-    # a per-emitter sequence number, so a watermark drops exactly the replays
-    # without conflating legitimate duplicates (e.g. two identical findings).
-    snapshot_sequence = max(
-        (
-            getattr(event, "sequence", None)
-            for event in (past_events or [])
-            if isinstance(getattr(event, "sequence", None), int)
-        ),
-        default=None,
-    )
-
+    # it can replay events that the snapshot already contains.  Suppress only
+    # exact snapshot entries: a sequence watermark drops live events whose
+    # sequence was never included in the snapshot.
     try:
-        # Send past events
-        if past_events:
-            for event in past_events:
+        snapshot_signatures: set[str] = set()
+        snapshot_events: list[AuditEvent] = []
+        for event in past_events or []:
+            try:
+                snapshot_signatures.add(_event_signature(event))
+                snapshot_events.append(event)
+            except Exception:
+                logger.warning(
+                    "sse_snapshot_signature_failed",
+                    extra={"event_type": getattr(event, "event_type", "unknown")},
+                    exc_info=True,
+                )
+
+        # Send past events that could be fingerprinted for deduplication.
+        if snapshot_events:
+            for event in snapshot_events:
                 if await request.is_disconnected():
                     return
                 yield {
@@ -107,12 +152,16 @@ async def audit_stream_generator(
             if await request.is_disconnected():
                 break
 
-            sequence = payload.get("sequence")
-            if (
-                snapshot_sequence is not None
-                and isinstance(sequence, int)
-                and sequence <= snapshot_sequence
-            ):
+            try:
+                signature = _event_signature(payload)
+            except Exception:
+                logger.warning(
+                    "sse_queue_signature_failed",
+                    extra={"event_type": payload.get("event_type", "unknown")},
+                    exc_info=True,
+                )
+                signature = None
+            if signature is not None and signature in snapshot_signatures:
                 continue
 
             yield {

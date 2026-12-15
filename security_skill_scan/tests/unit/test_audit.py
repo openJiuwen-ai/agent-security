@@ -13,10 +13,10 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import threading
 from dataclasses import asdict
 
 import pytest
-
 import security_skill_scan.audit as audit_pkg
 from security_skill_scan.audit import (
     AuditEvent,
@@ -27,14 +27,12 @@ from security_skill_scan.audit.emitter import (
     reset_scan_context,
     set_scan_context,
 )
-
 from security_skill_scan.audit.subscribers import (
     AsyncQueueSubscriber,
     AuditSubscriber,
     SSEBridge,
     SyncCallback,
 )
-
 
 # ─── Fixtures ─────────────────────────────────────────────────────────────
 
@@ -225,6 +223,28 @@ class TestSSEBridge:
         assert good == [expected]
 
     @staticmethod
+    def test_serialization_failure_sends_fallback() -> None:
+        """A non-copyable payload must not crash or drop the SSE event."""
+        bridge = SSEBridge()
+        received: list[dict] = []
+        bridge.register(received.append)
+
+        event = AuditEvent(
+            timestamp=123.5,
+            event_type="stage_started",
+            scan_id="scan-1",
+            skill_dir_hash="hash-1",
+            payload={"lock": threading.Lock()},
+        )
+
+        bridge.on_event(event)
+
+        assert len(received) == 1
+        assert received[0]["error"] == "event serialization failed"
+        assert received[0]["event_type"] == "stage_started"
+        assert received[0]["timestamp"] == "123.5"
+
+    @staticmethod
     def test_unregister_removes_callback(sample_event: AuditEvent) -> None:
         bridge = SSEBridge()
         received: list[dict] = []
@@ -342,6 +362,31 @@ class TestAuditEmitter:
         assert len(collected) == 1
 
     @staticmethod
+    def test_concurrent_emit_assigns_unique_sequences() -> None:
+        """Concurrent emitters must not observe duplicate sequence numbers."""
+        em = AuditEmitter()
+        thread_count = 8
+        events_per_thread = 200
+        barrier = threading.Barrier(thread_count)
+
+        def worker() -> None:
+            barrier.wait()
+            for _ in range(events_per_thread):
+                em.emit("stage_started")
+
+        threads = [threading.Thread(target=worker) for _ in range(thread_count)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        events = em.history()
+        assert len(events) == thread_count * events_per_thread
+        assert sorted(event.sequence for event in events) == list(
+            range(thread_count * events_per_thread)
+        )
+
+    @staticmethod
     def test_no_subscribers(emitter: AuditEmitter) -> None:
         """Emit should work with no subscribers."""
         emitter.emit("scan_started")
@@ -442,6 +487,21 @@ class TestScanContext:
             assert sorted(results) == ["s1", "s2"]
 
         asyncio.run(run())
+
+    async def test_to_thread_preserves_scan_context(self) -> None:
+        """ContextVar values must survive ``asyncio.to_thread``."""
+        received: list[AuditEvent] = []
+        em = AuditEmitter([SyncCallback(received.append)])
+
+        token = set_scan_context("scan-thread", "hash-thread")
+        try:
+            await asyncio.to_thread(em.emit, "stage_started")
+        finally:
+            reset_scan_context(token)
+
+        assert len(received) == 1
+        assert received[0].scan_id == "scan-thread"
+        assert received[0].skill_dir_hash == "hash-thread"
 
     @staticmethod
     def test_set_scan_context_returns_token_tuple() -> None:
