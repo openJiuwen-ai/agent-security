@@ -38,28 +38,28 @@ from .entry import (
     unmarshal_record,
 )
 from .errors import ConflictError, InvalidValueError, NotFoundError, remap_compacted
-from .etcd3 import (
+from .etcd3gw import (
     Etcd3FailoverClient as Etcd3FailoverClient,
 )
-from .etcd3 import (
+from .etcd3gw import (
     Etcd3KV as Etcd3KV,
 )
-from .etcd3 import (
+from .etcd3gw import (
     Etcd3Lease as Etcd3Lease,
 )
-from .etcd3 import (
+from .etcd3gw import (
     Etcd3Leases as Etcd3Leases,
 )
-from .etcd3 import (
+from .etcd3gw import (
     build_etcd_client as build_etcd_client,
 )
-from .etcd3 import (
+from .etcd3gw import (
     build_failover_client as build_failover_client,
 )
-from .etcd3 import (
+from .etcd3gw import (
     split_endpoint as split_endpoint,
 )
-from .etcd3 import (
+from .etcd3gw import (
     tls_client_kwargs as tls_client_kwargs,
 )
 from .keys import (
