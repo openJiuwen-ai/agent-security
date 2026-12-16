@@ -166,9 +166,11 @@ class EventAggregator:
             aux_ids=self._build_aux_ids(end_event),
         )
 
-        # 从栈中移除已聚合的 llm_input 和其间的工具调用
-        if start_index >= 0:
-            del self._stack[start_index:]
+        # 不从栈中移除已聚合的 llm_input 和其间的工具调用。
+        # _aggregate_interaction 在 invoke_end 到达时会遍历栈中的
+        # llm_input/llm_output 进行配对收集,最后统一清理。
+        # 如果此处 del 掉,llm_output 将不在栈中,_aggregate_interaction
+        # 的 llm_calls 会永远为空列表。
 
         return [aggregated]
 
