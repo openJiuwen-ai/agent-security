@@ -555,6 +555,130 @@ class TestHostileArchives:
         assert [ef.relative_path for ef in excluded] == [base]
         assert f"{base} (duplicate 2)" in ctx.chunks
 
+    async def test_member_size_limit_boundary_is_inclusive(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(f"{ARCHIVES_MODULE}.MAX_ARCHIVE_MEMBER_BYTES", 100)
+        builder = SkillContextBuilder()
+        skill = _make_skill(tmp_path)
+        wheel_rel = "dist/boundary-1.0-py3-none-any.whl"
+        _write_wheel(
+            skill / wheel_rel,
+            {"pkg/exact.py": "x" * 100, "pkg/over.py": "y" * 101},
+        )
+
+        ctx = await builder.build(skill)
+
+        assert f"{wheel_rel}!/pkg/exact.py" in ctx.chunks
+        assert f"{wheel_rel}!/pkg/over.py" not in ctx.chunks
+        over = [
+            ef for ef in ctx.excluded_files
+            if ef.relative_path == f"{wheel_rel}!/pkg/over.py"
+        ]
+        assert len(over) == 1
+        assert over[0].reason == "exceeds_file_size"
+        assert over[0].size_bytes == 101
+
+    @pytest.mark.parametrize("count", [2, 3])
+    async def test_member_count_limit_boundary(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count: int
+    ):
+        monkeypatch.setattr(f"{ARCHIVES_MODULE}.MAX_ARCHIVE_MEMBERS", 2)
+        builder = SkillContextBuilder()
+        skill = _make_skill(tmp_path)
+        wheel_rel = "dist/count-1.0-py3-none-any.whl"
+        _write_wheel(
+            skill / wheel_rel,
+            {f"pkg/mod{i}.py": f"x = {i}\n" for i in range(count)},
+        )
+
+        ctx = await builder.build(skill)
+
+        assert len(_member_keys(ctx, wheel_rel)) == 2
+        gaps = [
+            ef for ef in ctx.excluded_files
+            if ef.relative_path == wheel_rel
+            and ef.reason == "exceeds_total_scan_size"
+        ]
+        if count == 2:
+            assert gaps == []
+        else:
+            assert len(gaps) == 1
+            assert gaps[0].size_bytes == len("x = 2\n")
+
+    @pytest.mark.parametrize("extra", [0, 1])
+    async def test_uncompressed_total_limit_boundary(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: int
+    ):
+        monkeypatch.setattr(f"{ARCHIVES_MODULE}.MAX_ARCHIVE_TOTAL_BYTES", 200)
+        builder = SkillContextBuilder()
+        skill = _make_skill(tmp_path)
+        wheel_rel = "dist/total-1.0-py3-none-any.whl"
+        members: dict[str, str] = {"a.txt": "A" * 100, "b.txt": "B" * 100}
+        if extra:
+            members["c.txt"] = "C"
+        _write_wheel(skill / wheel_rel, members)
+
+        ctx = await builder.build(skill)
+
+        assert f"{wheel_rel}!/a.txt" in ctx.chunks
+        assert f"{wheel_rel}!/b.txt" in ctx.chunks
+        gaps = [
+            ef for ef in ctx.excluded_files
+            if ef.relative_path == wheel_rel
+            and ef.reason == "exceeds_total_scan_size"
+        ]
+        if not extra:
+            assert gaps == []
+        else:
+            assert f"{wheel_rel}!/c.txt" not in ctx.chunks
+            assert len(gaps) == 1
+            assert gaps[0].size_bytes == 1
+
+    async def test_member_count_and_total_byte_caps_merge_into_one_gap(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(f"{ARCHIVES_MODULE}.MAX_ARCHIVE_MEMBERS", 1)
+        monkeypatch.setattr(f"{ARCHIVES_MODULE}.MAX_ARCHIVE_TOTAL_BYTES", 1)
+        builder = SkillContextBuilder()
+        skill = _make_skill(tmp_path)
+        wheel_rel = "dist/both-1.0-py3-none-any.whl"
+        _write_wheel(
+            skill / wheel_rel,
+            {"pkg/a.py": "x = 1\n", "pkg/b.py": "y = 2\n", "pkg/c.py": "z = 3\n"},
+        )
+
+        ctx = await builder.build(skill)
+
+        gaps = [
+            ef for ef in ctx.excluded_files
+            if ef.relative_path == wheel_rel
+            and ef.reason == "exceeds_total_scan_size"
+        ]
+        assert len(gaps) == 1
+        assert gaps[0].size_bytes == 18
+
+    async def test_member_count_cap_with_zero_byte_tail_emits_no_false_gap(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(f"{ARCHIVES_MODULE}.MAX_ARCHIVE_MEMBERS", 1)
+        builder = SkillContextBuilder()
+        skill = _make_skill(tmp_path)
+        wheel_rel = "dist/zero-1.0-py3-none-any.whl"
+        _write_wheel(
+            skill / wheel_rel,
+            {"pkg/ok.py": "x = 1\n", "pkg/empty.py": ""},
+        )
+
+        ctx = await builder.build(skill)
+
+        assert f"{wheel_rel}!/pkg/ok.py" in ctx.chunks
+        assert f"{wheel_rel}!/pkg/empty.py" not in ctx.chunks
+        assert any("only the first 1 are inspected" in w for w in ctx.warnings)
+        assert [
+            ef for ef in ctx.excluded_files if ef.relative_path == wheel_rel
+        ] == []
+
     async def test_nested_archive_is_not_chunked_as_text(self, tmp_path: Path):
         """A container is descended into, not scanned as garbled binary."""
         builder = SkillContextBuilder()

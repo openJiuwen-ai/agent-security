@@ -495,6 +495,82 @@ class TestSizeLimits:
         assert "small.py" in ctx.chunks
         assert "SKILL.md" in ctx.chunks
 
+    @pytest.mark.parametrize("name", ["limit.py", "limit.md"])
+    @pytest.mark.parametrize(("size", "kept"), [(64, True), (65, False)])
+    async def test_ordinary_file_size_limit_boundary(
+        self,
+        builder: SkillContextBuilder,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        name: str,
+        size: int,
+        kept: bool,
+    ):
+        monkeypatch.setattr(SkillContextBuilder, "MAX_TEXT_FILE_SIZE", 64)
+        skill = tmp_path / "skill"
+        skill.mkdir()
+        (skill / "SKILL.md").write_text("# demo\n")
+        (skill / name).write_bytes(b"x" * size)
+
+        ctx = await builder.build(skill)
+
+        assert (name in ctx.chunks) is kept
+        assert (name in ctx.raw_files) is kept
+        excluded = [
+            ef for ef in ctx.excluded_files if ef.relative_path == name
+        ]
+        if kept:
+            assert excluded == []
+        else:
+            assert len(excluded) == 1
+            assert excluded[0].reason == "exceeds_file_size"
+            assert excluded[0].size_bytes == size
+
+    @pytest.mark.parametrize(("size", "kept"), [(64, True), (65, False)])
+    async def test_declaration_size_limit_boundary(
+        self,
+        builder: SkillContextBuilder,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        size: int,
+        kept: bool,
+    ):
+        monkeypatch.setattr(SkillContextBuilder, "MAX_TEXT_FILE_SIZE", 64)
+        skill = tmp_path / "skill"
+        skill.mkdir()
+        (skill / "SKILL.md").write_bytes(b"x" * size)
+
+        ctx = await builder.build(skill)
+
+        assert ("SKILL.md" in ctx.chunks) is kept
+        assert ("SKILL.md" in ctx.raw_files) is kept
+        excluded = [
+            ef for ef in ctx.excluded_files if ef.relative_path == "SKILL.md"
+        ]
+        if kept:
+            assert excluded == []
+        else:
+            assert len(excluded) == 1
+            assert excluded[0].reason == "exceeds_file_size"
+            assert excluded[0].size_bytes == size
+
+    async def test_file_size_limit_takes_precedence_over_total_budget(
+        self,
+        builder: SkillContextBuilder,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        monkeypatch.setattr(SkillContextBuilder, "MAX_TEXT_FILE_SIZE", 64)
+        monkeypatch.setattr(SkillContextBuilder, "MAX_TOTAL_SCAN_SIZE", 10)
+        skill = tmp_path / "skill"
+        skill.mkdir()
+        (skill / "a.py").write_bytes(b"x" * 65)
+
+        ctx = await builder.build(skill)
+
+        excluded = next(ef for ef in ctx.excluded_files if ef.relative_path == "a.py")
+        assert excluded.reason == "exceeds_file_size"
+
     async def test_declaration_bytes_count_toward_total_budget(
         self, builder: SkillContextBuilder, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):

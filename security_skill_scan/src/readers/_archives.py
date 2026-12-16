@@ -368,12 +368,28 @@ def _record_unscanned_archive_members(
     archive_rel: str,
     result: UnpackResult,
 ) -> None:
-    """Record one coverage-gap entry for members a cap left unread."""
+    """Record one coverage-gap entry for members a cap left unread.
+
+    Calls for the same archive cover disjoint ranges (the tail past the
+    member cap and the inspected remainder stopped by a byte cap), so their
+    byte counts are merged instead of emitting duplicate entries/findings.
+    """
     remaining_bytes = 0
     for info in infos:
         remaining_bytes += info.file_size
     if remaining_bytes <= 0:
         return
+    for index, existing in enumerate(result.excluded_members):
+        if (
+            existing.relative_path == archive_rel
+            and existing.reason == "exceeds_total_scan_size"
+        ):
+            result.excluded_members[index] = ExcludedFile(
+                archive_rel,
+                "exceeds_total_scan_size",
+                existing.size_bytes + remaining_bytes,
+            )
+            return
     result.excluded_members.append(
         ExcludedFile(archive_rel, "exceeds_total_scan_size", remaining_bytes)
     )
