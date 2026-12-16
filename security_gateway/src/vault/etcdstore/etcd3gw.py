@@ -404,7 +404,7 @@ def _operation(item: Operation) -> dict[str, Any]:
             "request_put": {"key": _encode(item.key), "value": _encode(item.value)}
         }
     if isinstance(item, DeleteOp):
-        return {"request_delete": {"key": _encode(item.key)}}
+        return {"request_delete_range": {"key": _encode(item.key)}}
     raise InvalidValueError(f"etcd3gw: unknown operation {type(item).__name__}")
 
 

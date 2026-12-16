@@ -560,6 +560,19 @@ class Vault(AuthorityMixin):
                 from .etcd import dial_etcd
 
                 authority = dial_etcd(cfg.etcd)
+                entries = read_schema_entries(db)
+                registry = {
+                    entry.version: parse_schema(entry.definition)
+                    for entry in entries
+                }
+                _validate_cluster_schema_watermark(
+                    authority,
+                    schema,
+                    entries,
+                    registry,
+                    schema.hash(),
+                    create=False,
+                )
                 node_id = getattr(cfg.etcd, "node_id", "")
                 if multi_process and not node_id:
                     raise InvalidError("vault: multi_process requires cluster.node_id")
@@ -1818,111 +1831,9 @@ class Vault(AuthorityMixin):
         the cluster still holds older records. The watermark is the
         cluster's declared schema; every node compares against it.
         """
-        from .etcdstore.keys import schema_key
-        from .etcdstore.protocol import PutOp, compare_create
-
-        # The watermark is an extra cluster constraint, not a replacement
-        # for the local invariants: a local store newer than the declared
-        # schema must not be silently downgraded, and an older one must
-        # not be silently upgraded.
-        if entries:
-            latest = entries[-1]
-            if latest.version > declared.version:
-                raise SchemaMismatchError(
-                    f"the local store is schema v{latest.version}, but the "
-                    f"declared schema is v{declared.version}; the data is newer "
-                    "than the code"
-                )
-            if latest.version != declared.version:
-                raise SchemaMismatchError(
-                    f"the local store is schema v{latest.version}, but the "
-                    f"declared schema is v{declared.version}; schema upgrades "
-                    "are not supported"
-                )
-            if latest.hash != declared_hash:
-                raise SchemaMismatchError(
-                    f"the local store's schema v{latest.version} does not match "
-                    "the declared schema"
-                )
-
-        kv = self.authority.store.kv
-        key = schema_key(self.authority.ns)
-        payload = json.dumps(
-            {
-                "version": declared.version,
-                "hash": declared_hash.hex(),
-                "definition": declared.canonical_json().decode("utf-8"),
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-
-        found = kv.get(key)
-        if found is None:
-            if entries:
-                latest = entries[-1]
-                if (
-                    latest.version != declared.version
-                    or latest.hash != declared_hash
-                ):
-                    raise SchemaMismatchError(
-                        f"the local store is schema v{latest.version}, but the "
-                        f"declared schema is v{declared.version}; schema upgrades "
-                        "are not supported"
-                    )
-                payload = json.dumps(
-                    {
-                        "version": latest.version,
-                        "hash": latest.hash.hex(),
-                        "definition": latest.definition,
-                    },
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ).encode("utf-8")
-            else:
-                records, _ = self.authority.store.list_records(limit=1)
-                if records:
-                    cluster_version = int(records[0].entry.schema_version)
-                    if cluster_version != declared.version:
-                        raise SchemaMismatchError(
-                            f"the cluster holds records written with schema "
-                            f"v{cluster_version}, but the declared schema is "
-                            f"v{declared.version}; schema upgrades are not supported"
-                        )
-            created = kv.transaction([compare_create(key)], [PutOp(key, payload)])
-            if not created.succeeded:
-                found = kv.get(key)
-            else:
-                found = None
-
-        if found is not None:
-            try:
-                stored = json.loads(found.value)
-                stored_version = int(stored["version"])
-                stored_hash = str(stored["hash"])
-            except (ValueError, KeyError, TypeError) as exc:
-                raise SchemaMismatchError(
-                    f"the cluster's schema watermark is not readable: {exc}"
-                ) from exc
-            if stored_version != declared.version:
-                raise SchemaMismatchError(
-                    f"the cluster is on schema v{stored_version}, but the declared "
-                    f"schema is v{declared.version}; schema upgrades are not supported"
-                )
-            if stored_hash != declared_hash.hex():
-                raise SchemaMismatchError(
-                    f"the cluster's schema v{stored_version} does not match the "
-                    "declared schema; the schema changed without its version being bumped"
-                )
-            if (
-                declared.version in registry
-                and registry[declared.version].hash() != declared_hash
-            ):
-                raise SchemaMismatchError(
-                    f"the local store's schema v{declared.version} does not match "
-                    "the declared schema"
-                )
-
+        _validate_cluster_schema_watermark(
+            self.authority, declared, entries, registry, declared_hash
+        )
         local_versions = {entry.version for entry in read_schema_entries(self.db)}
         if declared.version not in local_versions:
             insert_schema_entry(
@@ -1937,3 +1848,124 @@ class Vault(AuthorityMixin):
         self._schemas = registry
         self._schema = declared
         self._fields = declared.field_lookup()
+
+
+def _validate_cluster_schema_watermark(
+    authority: Any,
+    declared: Schema,
+    entries: list[SchemaEntry],
+    registry: dict[int, Schema],
+    declared_hash: bytes,
+    *,
+    create: bool = True,
+) -> None:
+    """Check the cluster schema watermark, creating it when ``create`` is set."""
+    from .etcdstore.keys import schema_key
+    from .etcdstore.protocol import PutOp, compare_create
+
+    # The watermark is an extra cluster constraint, not a replacement
+    # for the local invariants: a local store newer than the declared
+    # schema must not be silently downgraded, and an older one must
+    # not be silently upgraded.
+    if entries:
+        latest = entries[-1]
+        if latest.version > declared.version:
+            raise SchemaMismatchError(
+                f"the local store is schema v{latest.version}, but the "
+                f"declared schema is v{declared.version}; the data is newer "
+                "than the code"
+            )
+        if latest.version != declared.version:
+            raise SchemaMismatchError(
+                f"the local store is schema v{latest.version}, but the "
+                f"declared schema is v{declared.version}; schema upgrades "
+                "are not supported"
+            )
+        if latest.hash != declared_hash:
+            raise SchemaMismatchError(
+                f"the local store's schema v{latest.version} does not match "
+                "the declared schema"
+            )
+
+    kv = authority.store.kv
+    key = schema_key(authority.ns)
+    payload = json.dumps(
+        {
+            "version": declared.version,
+            "hash": declared_hash.hex(),
+            "definition": declared.canonical_json().decode("utf-8"),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+    found = kv.get(key)
+    if found is None:
+        if entries:
+            latest = entries[-1]
+            if (
+                latest.version != declared.version
+                or latest.hash != declared_hash
+            ):
+                raise SchemaMismatchError(
+                    f"the local store is schema v{latest.version}, but the "
+                    f"declared schema is v{declared.version}; schema upgrades "
+                    "are not supported"
+                )
+            payload = json.dumps(
+                {
+                    "version": latest.version,
+                    "hash": latest.hash.hex(),
+                    "definition": latest.definition,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        else:
+            records, _ = authority.store.list_records(limit=1)
+            if records:
+                cluster_version = int(records[0].entry.schema_version)
+                if cluster_version != declared.version:
+                    raise SchemaMismatchError(
+                        f"the cluster holds records written with schema "
+                        f"v{cluster_version}, but the declared schema is "
+                        f"v{declared.version}; schema upgrades are not supported"
+                    )
+        if not create:
+            return
+        created = kv.transaction([compare_create(key)], [PutOp(key, payload)])
+        if not created.succeeded:
+            found = kv.get(key)
+        else:
+            found = None
+
+    if found is not None:
+        try:
+            stored = json.loads(found.value)
+            stored_version = int(stored["version"])
+            stored_hash = str(stored["hash"])
+        except (ValueError, KeyError, TypeError) as exc:
+            raise SchemaMismatchError(
+                f"the cluster's schema watermark is not readable: {exc}"
+            ) from exc
+        if stored_version != declared.version:
+            raise SchemaMismatchError(
+                f"the cluster is on schema v{stored_version}, but the declared "
+                f"schema is v{declared.version}; schema upgrades are not supported"
+            )
+        if stored_hash != declared_hash.hex():
+            raise SchemaMismatchError(
+                f"the cluster's schema v{stored_version} does not match the "
+                "declared schema; the schema changed without its version being bumped"
+            )
+        if (
+            declared.version in registry
+            and registry[declared.version].hash() != declared_hash
+        ):
+            raise SchemaMismatchError(
+                f"the local store's schema v{declared.version} does not match "
+                "the declared schema"
+            )
+
+
+

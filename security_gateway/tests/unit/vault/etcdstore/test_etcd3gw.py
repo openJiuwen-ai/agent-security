@@ -116,7 +116,7 @@ def test_a_transaction_builds_the_gateway_payload():
     }
     assert txn["success"][0]["request_put"]["value"] == _b64(b"v")
     assert txn["success"][1]["request_put"]["lease"] == 4
-    assert txn["success"][2]["request_delete"]["key"] == _b64(b"k")
+    assert txn["success"][2]["request_delete_range"]["key"] == _b64(b"k")
     assert txn["failure"] == []
 
 

@@ -216,7 +216,7 @@ def _config(
             namespace=namespace,
             node_id=node,
             node=NodeCredentials(cert_file=str(cert), key_file=str(key)),
-            trust=PeerTrust(ca_file=str(cert), fingerprints=tuple(pins)),
+            trust=PeerTrust(ca_file="", fingerprints=tuple(pins)),
             dial_timeout=0.5,
             fetch_timeout=10.0,
         ),
