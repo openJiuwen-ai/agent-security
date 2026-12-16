@@ -61,6 +61,9 @@ class FakeAuthority:
         self.ns = "cluster"
         self.store = FakeStore(kv, schema_version)
 
+    def close(self) -> None:
+        pass
+
 
 def _open(tmp_path, version: int) -> Vault:
     return Vault.open(Config(data_dir=str(tmp_path)), _schema(version))
@@ -330,3 +333,23 @@ def test_node_id_fuzz_never_escapes_a_key_segment():
         value = str(uuid.uuid4())
         assert node_key("ns", value) == posixpath.join("/security_gateway/ns/nodes", value)
         assert node_key("ns", value).count("/") == 4
+
+def test_a_newer_node_is_refused_before_minting(tmp_path, monkeypatch):
+    from security_gateway.vault.cluster import EtcdConfig
+
+    kv = FakeKV()
+    kv.values["/security_gateway/cluster/schema"] = (
+        b'{"definition":"{}","hash":"x","version":1}'
+    )
+    authority = FakeAuthority(kv)
+    monkeypatch.setattr(
+        "security_gateway.vault.etcd.dial_etcd", lambda cfg: authority
+    )
+    cfg = Config(
+        data_dir=str(tmp_path / "new"),
+        etcd=EtcdConfig(endpoints=("http://127.0.0.1:2379",)),
+    )
+    with pytest.raises(SchemaMismatchError, match="cluster is on schema v1"):
+        Vault.open(cfg, _schema(2))
+    assert set(kv.values) == {"/security_gateway/cluster/schema"}
+
