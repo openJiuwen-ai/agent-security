@@ -18,6 +18,7 @@ members = [
     "agent-ssas",
     "jiuwenbox",
     "openjiuwen-security",
+    "security-accel",
     "security-gateway",
     "security-mask",
 ]
@@ -1675,6 +1676,28 @@ wheels = [
     { url = "https://repo.huaweicloud.com/repository/pypi/packages/ec/8c/e4db9ae1e0ee233c04df007ab6d0d42f799ae9abd95d352b6092ee7bc4bf/ruff-0.17.5-py3-none-win_amd64.whl", hash = "sha256:aa415d57c244299279901d776607fee3df7831c2a7435433fbfacde8632c6550" },
     { url = "https://repo.huaweicloud.com/repository/pypi/packages/e6/65/a1648bc1550e7683bf7bf1e2ce2485c9f8535cbca6cca9ec7b73cc12fb8e/ruff-0.17.5-py3-none-win_arm64.whl", hash = "sha256:64a6fd668a336df959c522991de33e9e3c8be463afc0c9ac8f029f9d19ef756e" },
 ]
+
+[[package]]
+name = "security-accel"
+version = "0.1.0"
+source = { editable = "foundation/security-accel" }
+
+[package.optional-dependencies]
+crypto = [
+    { name = "cryptography" },
+]
+dev = [
+    { name = "cryptography" },
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "cryptography", marker = "extra == 'crypto'", specifier = ">=43" },
+    { name = "cryptography", marker = "extra == 'dev'", specifier = ">=43" },
+    { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
+]
+provides-extras = ["crypto", "dev"]
 
 [[package]]
 name = "security-gateway"
