@@ -48,6 +48,7 @@ class FakeStore:
     def __init__(self, kv: FakeKV, schema_version: int | None = None):
         self.kv = kv
         self.schema_version = schema_version
+        self.leases = None
 
     def list_records(self, limit: int = 0):
         if self.schema_version is None:
@@ -334,6 +335,7 @@ def test_node_id_fuzz_never_escapes_a_key_segment():
         assert node_key("ns", value) == posixpath.join("/security_gateway/ns/nodes", value)
         assert node_key("ns", value).count("/") == 4
 
+
 def test_a_newer_node_is_refused_before_minting(tmp_path, monkeypatch):
     from security_gateway.vault.cluster import EtcdConfig
 
@@ -351,12 +353,12 @@ def test_a_newer_node_is_refused_before_minting(tmp_path, monkeypatch):
     kv.values["/security_gateway/cluster/schema"] = (
         b'{"definition":"{}","hash":"x","version":1}'
     )
+
     class FakeClusterAuthority(FakeAuthority):
         def generation(self) -> int:
             return 1
 
     authority = FakeClusterAuthority(kv)
-    authority.store.leases = None
     mint_calls = []
 
     def fake_obtain(*args, **kwargs):
