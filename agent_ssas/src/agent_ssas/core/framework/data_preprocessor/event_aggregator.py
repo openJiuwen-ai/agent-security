@@ -209,10 +209,23 @@ class EventAggregator:
             for j in range(start_index + 1, len(self._stack)):
                 stack_node = self._stack[j].event_node
                 if stack_node.event_type == "llm_output":
+                    # 向前查找同 llm_call_seq 的 llm_input 事件,
+                    # 配对 input/output,而非硬编码空 input。
+                    llm_input_content = ""
+                    llm_start_time = stack_node.timestamp
+                    for k in range(j - 1, start_index, -1):
+                        prev_node = self._stack[k].event_node
+                        if (
+                            prev_node.event_type == "llm_input"
+                            and prev_node.llm_call_seq == stack_node.llm_call_seq
+                        ):
+                            llm_input_content = prev_node.input_content
+                            llm_start_time = prev_node.timestamp
+                            break
                     llm_calls.append(self._build_llmcall_event(
                         node_id=stack_node.node_id,
-                        contents=("", stack_node.output_content),
-                        time_range=(stack_node.timestamp, stack_node.timestamp),
+                        contents=(llm_input_content, stack_node.output_content),
+                        time_range=(llm_start_time, stack_node.timestamp),
                         tool_calls=[],
                         aux_ids=self._build_aux_ids(self._stack[j]),
                     ))
