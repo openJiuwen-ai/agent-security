@@ -12,6 +12,7 @@ that path extraction cannot observe.
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -20,11 +21,14 @@ from ..models import (
     PermissionLevel,
     PermissionResult,
 )
+from .git_control_plane import is_git_control_path
+from .outbound_paths import InvalidFileArgument, resolve_policy_path
 from .path_extract import (
+    NativeAccessAnalysis,
     ShellPathAnalysisLimitError,
     ShellPathUnresolvedCwdError,
     ShellPathUnresolvedShellError,
-    extract_accesses_native,
+    extract_accesses_native_analysis,
     shell_type_for_file_access,
 )
 from .shell_readonly import is_read_only_shell
@@ -48,7 +52,7 @@ _PROJECT_EXECUTABLE_FILES = frozenset({
 
 def _canonical(path: Path) -> str:
     try:
-        value = path.expanduser().resolve(strict=False)
+        value = resolve_policy_path(path.expanduser())
     except (OSError, RuntimeError):
         value = path.expanduser().absolute()
     return os.path.normcase(os.path.normpath(str(value)))
@@ -61,7 +65,7 @@ def _is_under(path: str, root: str) -> bool:
         return False
 
 
-def _is_project_execution_config(path: str, workspace: str | None) -> bool:
+def _is_project_execution_config(path: str, workspace: str | None, action: str) -> bool:
     if workspace is None or not _is_under(path, workspace):
         return False
     relative = os.path.relpath(path, workspace).replace("\\", "/").lower()
@@ -69,7 +73,7 @@ def _is_project_execution_config(path: str, workspace: str | None) -> bool:
     return (
         name in _PROJECT_EXECUTABLE_FILES
         or relative.startswith(".github/workflows/")
-        or relative.startswith(".git/hooks/")
+        or is_git_control_path(Path(path), action, Path(workspace))
         or relative == ".vscode/tasks.json"
     )
 
@@ -107,13 +111,24 @@ class ImmutableControlPlaneGuard:
         # workspace was given. Glob and outbound tools still prefer cwd.
         resolution_root = self._workspace_root or self._agent_cwd
         try:
-            accesses = extract_accesses_native(
+            analysis = extract_accesses_native_analysis(
                 tool_name,
                 dict(tool_args),
                 resolution_root,
                 self._permission_config,
                 agent_cwd=self._agent_cwd,
             )
+            result = self.evaluate_accesses([(p, a) for p, a, _ in analysis.accesses])
+            if result is not None and result.permission == PermissionLevel.DENY:
+                return result
+            if self._roots and self._unresolved_control_access(analysis):
+                return PermissionResult(
+                    PermissionLevel.DENY, "file_guard:unresolved_shell",
+                    "Incomplete control-plane path analysis",
+                )
+            return result
+        except InvalidFileArgument as exc:
+            return PermissionResult(PermissionLevel.DENY, "file_guard:invalid_argument", str(exc))
         except ShellPathAnalysisLimitError as exc:
             return PermissionResult(
                 permission=PermissionLevel.DENY,
@@ -137,14 +152,29 @@ class ImmutableControlPlaneGuard:
                 matched_rule="file_guard:unresolved_shell",
                 reason=str(exc),
             )
-        return self.evaluate_accesses([(path, action) for path, action, _source in accesses])
+
+    def _unresolved_control_access(self, analysis: NativeAccessAnalysis) -> bool:
+        if analysis.dynamic_path_access or analysis.opaque_execution:
+            return True
+        # Keep literal references embedded in otherwise opaque argument strings.
+        if any(
+            re.search(re.escape(root) + r"(?![\w.-])", os.path.normcase(segment))
+            for segment in analysis.uncertain_segments for root in self._roots
+        ):
+            return True
+        for path in analysis.uncertain_paths():
+            canonical = _canonical(path)
+            if any(_is_under(canonical, root) for root in self._roots):
+                return True
+        return False
 
     def evaluate_accesses(self, accesses) -> PermissionResult | None:
         """Apply the same control-plane checks to authenticated native paths."""
         if not self.enabled:
             return None
+        pending = None
         for path, action in accesses:
-            if action not in {"write", "exec"}:
+            if action not in {"write", "exec", "delete"}:
                 continue
             canonical = _canonical(path)
             for root in self._roots:
@@ -155,14 +185,14 @@ class ImmutableControlPlaneGuard:
                         matched_rule="immutable_control_plane",
                         external_paths=[canonical],
                     )
-            if _is_project_execution_config(canonical, self._workspace):
-                return PermissionResult(
+            if pending is None and _is_project_execution_config(canonical, self._workspace, action):
+                pending = PermissionResult(
                     permission=PermissionLevel.ASK,
                     reason=f"Project execution configuration requires one-time approval: {path}",
                     matched_rule="immutable_project_execution_config",
                     external_paths=[canonical],
                 )
-        return None
+        return pending
 
 
 __all__ = ["ImmutableControlPlaneGuard"]

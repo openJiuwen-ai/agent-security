@@ -3,6 +3,7 @@
 import pytest
 
 from agent_shield.intercepts.native_call import ProcessGuardUnavailable, launch, preflight, wrap
+from agent_shield.intercepts.native_call._binary_location import guard_loader
 from agent_shield.intercepts.native_call.dll_guard import bundle
 
 
@@ -41,6 +42,18 @@ def test_both_guards_resolve_the_installed_package(tmp_path, monkeypatch):
         (tmp_path / name).touch()
     assert binaries() == {name: str(tmp_path / name) for name in names}
     assert binaries(str(tmp_path / "explicit")) is None
+
+
+def test_source_checkout_uses_bundle_until_built(tmp_path, monkeypatch):
+    package = tmp_path / "src" / "agent_security_dll"
+    package.mkdir(parents=True)
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "build-windows.ps1").touch()
+    loader = guard_loader()
+    monkeypatch.setattr(loader, "__file__", str(package / "__init__.py"))
+    assert loader.binary_directory() == package / "bin"
+    (tmp_path / "build").mkdir()
+    assert loader.binary_directory() == tmp_path / "build"
 
 
 def test_wrap_rejects_a_partial_tool_cause():

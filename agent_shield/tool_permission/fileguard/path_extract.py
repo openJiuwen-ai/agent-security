@@ -13,11 +13,11 @@ import os
 import re
 import shlex
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from ..delguard.del_count import split_shell_operands
+from ..delguard.del_count import _split_unquoted_commas, split_shell_operands
 from ..toolguard.command_canonicalize import (
     canonicalize_shell_command_for_permission,
 )
@@ -29,23 +29,36 @@ from .command_sets import (
     PATH_AWARE_COMMANDS as _PATH_AWARE_COMMANDS,
     PROCESS_REDIRECT_CMDS as _PROCESS_REDIRECT_CMDS,
     PS_DEST_FLAGS as _PS_DEST_FLAGS,
+    PS_DOWNLOAD_READ_FLAGS as _PS_DOWNLOAD_READ_FLAGS,
+    PS_DOWNLOAD_WRITE_FLAGS as _PS_DOWNLOAD_WRITE_FLAGS,
     PS_NAMED_PATH_CMDS as _PS_NAMED_PATH_CMDS,
     PS_PATH_FLAGS as _PS_PATH_FLAGS,
+    PS_PROCESS_EXEC_FLAGS as _PS_PROCESS_EXEC_FLAGS,
+    PS_PROCESS_READ_FLAGS as _PS_PROCESS_READ_FLAGS,
+    PS_PROCESS_WRITE_FLAGS as _PS_PROCESS_WRITE_FLAGS,
     PS_SOURCE_FLAGS as _PS_SOURCE_FLAGS,
     READ_CMDS as _READ_CMDS,
     SYNC_CMDS as _SYNC_CMDS,
     TRANSFER_CMDS as _TRANSFER_CMDS,
     WRITE_CMDS as _WRITE_CMDS,
 )
-from .download_extract import extract_download_or_process_accesses
+from .download_extract import (
+    _PS_PROC_VALUE_FLAGS,
+    _consume_flag_value,
+    _split_ps_flag,
+    extract_download_or_process_accesses,
+)
 from .file_tool_specs import (
     FileToolSpec,
     lookup_file_tool_specs,
 )
 from .outbound_paths import (
+    InvalidFileArgument,
+    file_uri_path,
     is_public_file_url,
     normalize_file_path_list,
     resolve_outbound_path,
+    resolve_policy_path,
 )
 from .path_policy import _PATH_TOOLS, _iter_path_strings
 
@@ -95,7 +108,7 @@ def resolve_extract_path(path: Path) -> Path:
         while len(text) > 3 and text.endswith(("\\", "/")):
             text = text[:-1]
         return Path(text)
-    return path.resolve()
+    return resolve_policy_path(path)
 
 
 # Compat aliases for in-package callers that still use the private names.
@@ -209,6 +222,9 @@ def _collect_ps_path_tokens(tokens: list[str]) -> list[str]:
                 out.append(tokens[idx + 1].strip())
                 idx += 2
                 continue
+        if flag in {"-value", "-encoding", "-itemtype", "-erroraction"}:
+            idx += 2
+            continue
         if bare.startswith("-"):
             idx += 1
             continue
@@ -222,6 +238,7 @@ def _collect_ps_path_tokens(tokens: list[str]) -> list[str]:
 def _collect_ps_named_path_roles(tokens: list[str]) -> dict[str, list[str]]:
     """Map PowerShell path flags to source/dest roles (order-independent)."""
     roles: dict[str, list[str]] = {"source": [], "dest": []}
+    positional = []
     idx = 1
     while idx < len(tokens):
         bare = tokens[idx].strip().strip('"').strip("'").lower().split(":")[0]
@@ -233,7 +250,16 @@ def _collect_ps_named_path_roles(tokens: list[str]) -> dict[str, list[str]]:
             roles["dest"].append(tokens[idx + 1].strip())
             idx += 2
             continue
+        if bare in {"-filter", "-include", "-exclude", "-credential", "-erroraction"}:
+            idx += 2
+            continue
+        if not bare.startswith("-"):
+            positional.append(tokens[idx])
         idx += 1
+    has_source = bool(roles["source"]) or len(positional) > 1
+    if not roles["dest"] and positional and has_source:
+        roles["dest"].append(positional.pop())
+    roles["source"].extend(positional)
     return roles
 
 
@@ -324,6 +350,11 @@ def _decode_cmd_word(word: str) -> str:
 
 def _execution_tokens(tokens: list[str], shell_type: str) -> list[str]:
     """Recognize literal POSIX builtin prefixes without treating queries as calls."""
+    if shell_type in {"bash", "sh"}:
+        for index, word in enumerate(tokens):
+            if not re.match(r"^[A-Za-z_]\w*=", word):
+                tokens = tokens[index:]
+                break
     if shell_type not in {"bash", "sh"} or not tokens or tokens[0] not in {"command", "builtin"}:
         return tokens
     for _ in range(_MAX_INLINE_DEPTH):
@@ -359,7 +390,9 @@ def _token_is_fd_alias(token: str) -> bool:
     return token.isdigit() or token == "&"
 
 
-def _segment_tokens(segment: str, shell_type: str = "auto") -> tuple[list[str], list[tuple[str, FileAction]]]:
+def _segment_tokens(
+    segment: str, shell_type: str = "auto", *, analysis: NativeAccessAnalysis | None = None,
+) -> tuple[list[str], list[tuple[str, FileAction]]]:
     """Separate redirects without mistaking quoted text or fd aliases for files."""
     _shell_segments(segment, shell_type, check_scope=True)
     pattern = _CMD_WORD_RE if shell_type == "cmd" else (
@@ -384,6 +417,9 @@ def _segment_tokens(segment: str, shell_type: str = "auto") -> tuple[list[str], 
                 tokens.pop()
             if idx + 1 < len(words):
                 target = _redirect_target(words[idx + 1].group(), shell_type)
+                if analysis is not None and target is None and word != "<":
+                    analysis.dynamic_path_access = True
+                    analysis.unresolved_targets.append((words[idx + 1].group(), "write"))
                 if target is not None and _looks_like_redirect_target(target):
                     redirects.append((target, "read" if word == "<" else "write"))
                 idx += 1
@@ -413,6 +449,8 @@ def _resolve_shell_operand(
         tok = expanded
     expands_home = not quoted and shell_type in {"bash", "sh"}
     home_token = tok == "~" or tok.startswith("~/")
+    if shell_type == "powershell" and (home_token or tok.startswith("~\\")):
+        tok = str(Path.home() / tok[2:])
     if expands_home and home_token:
         tok = str(Path(os.environ.get("HOME") or Path.home()) / tok[2:])
     msys = _MSYS_DRIVE_RE.match(tok) if os.name == "nt" and shell_type in {"bash", "sh"} else None
@@ -460,7 +498,9 @@ def _interpreter_options(cmd: str) -> tuple[set[str], set[str], set[str], set[st
     return None
 
 
-def _interpreter_operands(tokens: list[str]) -> list[str]:
+def _interpreter_operands(
+    tokens: list[str], *, analysis: NativeAccessAnalysis | None = None,
+) -> list[str]:
     """Find main/preload files; unknown option arity keeps all possible operands."""
     if not tokens:
         return []
@@ -489,6 +529,8 @@ def _interpreter_operands(tokens: list[str]) -> list[str]:
         )
         inline_python = cmd.startswith("py") and re.fullmatch(r"-[bBdEhiIOPqRsSuvVx]*[cm].*", tok)
         if option in inline or inline_shell or inline_python:
+            if analysis is not None and option in {"-enc", "-encodedcommand"}:
+                analysis.opaque_execution = True
             break  # Code strings / modules are not literal script paths.
         if option in values | loads:
             if not equals:
@@ -509,6 +551,8 @@ def _interpreter_operands(tokens: list[str]) -> list[str]:
             if not uncertain:
                 break
         idx += 1
+    if uncertain and analysis is not None:
+        analysis.uncertain_segments.append(" ".join(tokens))
     return out
 
 
@@ -669,6 +713,63 @@ def _directory_command(tokens: list[str], shell_type: str) -> bool:
     return cmd0 in aliases
 
 
+def _ps_launch_operands(
+    tokens: list[str], cwd: Path | None, cmd: str, *, launcher_known: bool = False,
+):
+    """Validate write targets and supplement download_extract with child script accesses."""
+    caller_cwd = cwd
+    process = cmd in {"start-process", "saps"}
+    writes = _PS_PROCESS_WRITE_FLAGS if process else _PS_DOWNLOAD_WRITE_FLAGS
+    options = (
+        _PS_PROC_VALUE_FLAGS | _PS_PROCESS_READ_FLAGS | _PS_PROCESS_EXEC_FLAGS
+        if process else _PS_DOWNLOAD_READ_FLAGS
+    )
+    argv = []
+    idx = 1
+    while idx < len(tokens):
+        word = tokens[idx]
+        flag, inline = _split_ps_flag(word)
+        if flag in writes or flag in options:
+            word, idx = _consume_flag_value(tokens, idx, inline)
+            if not word:
+                raise ShellPathUnresolvedShellError("Missing PowerShell operand")
+            if flag in writes:
+                if _resolve_shell_operand(word, cwd, "powershell", bare=True) is None:
+                    raise ShellPathUnresolvedShellError("Unresolved PowerShell file target")
+                continue
+            if flag == "-workingdirectory":
+                cwd = _resolve_shell_operand(word, cwd, "powershell", bare=True)
+                if cwd is None:
+                    raise ShellPathUnresolvedShellError("Unresolved process directory")
+                continue
+            if flag == "-filepath":
+                argv.insert(0, word)
+                continue
+            if flag not in {"-argumentlist", "-args"}:
+                continue
+        else:
+            idx += 1
+            if flag or not process:
+                continue
+        argv.extend(_split_unquoted_commas(word))
+
+    scripts = [(word, cwd) for word in _interpreter_operands(argv)]
+    # Start-Process resolves the launcher in the caller, before changing directory.
+    needs_launcher_check = bool(argv) and not launcher_known
+    if needs_launcher_check and (
+        _looks_like_path(argv[0])
+        or _cd_option_value(argv[0]).lower().endswith((".bat", ".cmd", ".ps1", ".py", ".js", ".sh"))
+    ):
+        scripts.append((argv[0], caller_cwd))
+    results = []
+    for word, base in scripts:
+        path = _resolve_shell_operand(word, base, "powershell", bare=True)
+        if path is None:
+            raise ShellPathUnresolvedShellError("Unresolved PowerShell file target")
+        results.append((path, "exec"))
+    return results, argv, cwd
+
+
 def _path_aware_one_segment(
     segment: str, cwd: Path | None, *, include_cd_reads: bool = True, shell_type: str = "auto",
 ) -> tuple[list[tuple[Path, FileAction]], Path | None]:
@@ -690,6 +791,9 @@ def _path_aware_one_segment(
             base=base,
             resolve_path=resolve_extract_path,
         )
+        if cmd0 in {"invoke-webrequest", "iwr", "start-process", "saps"}:
+            launcher_known = any(action == "exec" for _, action in accesses)
+            accesses.extend(_ps_launch_operands(tokens, cwd, cmd0, launcher_known=launcher_known)[0])
         return list(dict.fromkeys(accesses)), None
     path_tokens: list[tuple[Path, int]] = []
 
@@ -707,7 +811,8 @@ def _path_aware_one_segment(
         # tee / transfer / rename destinations are often bare filenames.
         loose_operand = (
             bare_read_operand
-            or cmd0 in {"cd", "tee", "tee-object"}
+            or cmd0 in {"cd", "tee", "tee-object", "touch", "rm", "unlink", "del", "erase"}
+            or (cmd0 == "chmod" and idx > 0)
             or cmd0 in _TRANSFER_CMDS
             or cmd0 in _SYNC_CMDS
         )
@@ -756,30 +861,16 @@ def _path_aware_one_segment(
     elif cmd0 in _TRANSFER_CMDS and cmd0 in _PS_NAMED_PATH_CMDS:
         roles = _collect_ps_named_path_roles(tokens)
         if roles["source"] or roles["dest"]:
-            def _resolve_role_token(tok: str) -> Path | None:
-                for piece in split_shell_operands(tok, shell_type=shell_type, cmd0=cmd0):
-                    if _is_shell_flag_token(piece, cmd0=cmd0, shell_type=shell_type):
-                        continue
-                    return _resolve_shell_operand(piece, base, shell_type, bare=True)
-                return None
-
-            for tok in roles["source"]:
-                path = _resolve_role_token(tok)
-                if path is None:
-                    continue
-                results.append((path, "read"))
-                if cmd0 in _MOVE_CMDS:
-                    results.append((path, "write"))
-            for tok in roles["dest"]:
-                path = _resolve_role_token(tok)
-                if path is not None:
-                    results.append((path, "write"))
-        elif len(path_tokens) >= 2:
-            for p, _ in path_tokens[:-1]:
-                results.append((p, "read"))
-                if cmd0 in _MOVE_CMDS:
-                    results.append((p, "write"))
-            results.append((path_tokens[-1][0], "write"))
+            for role, operands in roles.items():
+                for tok in operands:
+                    for piece in split_shell_operands(tok, shell_type=shell_type, cmd0=cmd0):
+                        path = _resolve_shell_operand(piece, base, shell_type, bare=True)
+                        if path is None:
+                            continue
+                        if role == "source":
+                            results.append((path, "read"))
+                        if role == "dest" or cmd0 in _MOVE_CMDS:
+                            results.append((path, "write"))
     elif cmd0 in _TRANSFER_CMDS and len(path_tokens) >= 2:
         for p, _ in path_tokens[:-1]:
             results.append((p, "read"))
@@ -828,8 +919,48 @@ def _peer_segment_accesses(segment: str, cwd: Path | None) -> list[tuple[Path, F
     return results
 
 
+@dataclass
+class NativeAccessAnalysis:
+    """Retain partial results and uncertainty without relaxing hard parser errors."""
+
+    accesses: list[tuple[Path, FileAction, str]] = field(default_factory=list)
+    uncertain_segments: list[str] = field(default_factory=list)
+    dynamic_path_access: bool = False
+    opaque_execution: bool = False
+    unresolved_targets: list[tuple[str, FileAction]] = field(default_factory=list)
+    uncertain_commands: list[tuple[list[str], Path | None, str]] = field(default_factory=list)
+
+    def uncertain_paths(self) -> Iterator[Path]:
+        """Only resolved operands can be compared with immutable roots."""
+        for path, resolved in self.uncertain_operands():
+            if resolved:
+                yield path
+
+    def uncertain_operands(self) -> Iterator[tuple[Path, bool]]:
+        """Keep lexical hints separate from paths with a known location."""
+        budget = _MAX_EXTRACTION_STEPS
+        for tokens, cwd, dialect in self.uncertain_commands:
+            for token in tokens:
+                budget -= 1
+                if budget < 0:
+                    _raise_analysis_limit("uncertain shell operand limit")
+                if token.startswith("-"):
+                    # Attached options such as --target=path or -Path:path.
+                    option = re.split("[:=]", token, maxsplit=1)
+                    if len(option) == 1:
+                        continue
+                    token = option[1]
+                path = _resolve_shell_operand(token, cwd, dialect, bare=True)
+                if path is not None:
+                    yield path, True
+                elif _opaque_var(token, dialect):
+                    # Lexical evidence only. Never resolve an unknown variable against cwd.
+                    yield Path(token.strip("\"'").replace("\\", "/")), False
+
+
 def _shell_segment_accesses(
     segment: str, cwd: Path | None, *, include_cd_reads: bool, shell_type: str, shell_extras: bool,
+    analysis: NativeAccessAnalysis | None = None,
 ) -> tuple[list[tuple[Path, FileAction]], Path | None]:
     """cmd0 whitelist and peer analyzers share one segment / entry cwd."""
     # Peer analyzers see raw text so forms with ``()`` / ``::`` still work when
@@ -839,13 +970,38 @@ def _shell_segment_accesses(
         part, new_cwd = _path_aware_one_segment(
             segment, cwd, include_cd_reads=include_cd_reads, shell_type=shell_type,
         )
-        tokens, redirects = _segment_tokens(segment, shell_type)
+        tokens, redirects = _segment_tokens(segment, shell_type, analysis=analysis)
         tokens = _execution_tokens(tokens, shell_type)
+        prior = len(analysis.uncertain_segments) if analysis is not None else 0
+        if analysis is not None and tokens:
+            cmd = _basename_lower(_cd_option_value(tokens[0]))
+            if cmd in _TRANSFER_CMDS:
+                roles = _collect_ps_named_path_roles(tokens)
+                targets = roles["dest"] + (roles["source"] if cmd in _MOVE_CMDS else [])
+            elif cmd in _WRITE_CMDS | _DELETE_CMDS:
+                targets = (
+                    _collect_ps_path_tokens(tokens) if cmd in _PS_NAMED_PATH_CMDS else tokens[1:]
+                )
+            else:
+                targets = []
+                known_read = cmd in _READ_CMDS or cmd in {"echo", "write-output", "printf"}
+                if not known_read and not _interpreter_options(cmd) and not part:
+                    analysis.uncertain_segments.append(segment)
+            for target in targets:
+                if _opaque_var(target, shell_type) and not _expand_shell_vars(target, shell_type):
+                    analysis.dynamic_path_access = True
+                    analysis.unresolved_targets.append((target, "write"))
         if shell_extras:
-            for tok, action in [(tok, "exec") for tok in _interpreter_operands(tokens)] + redirects:
+            scripts = _interpreter_operands(tokens, analysis=analysis)
+            for tok, action in [(tok, "exec") for tok in scripts] + redirects:
                 path = _resolve_shell_operand(tok, cwd, shell_type, bare=True)
                 if path is not None:
                     part.append((path, action))
+                elif analysis is not None and action == "exec":
+                    analysis.opaque_execution = True
+                    analysis.unresolved_targets.append((tok, "exec"))
+        if analysis is not None and len(analysis.uncertain_segments) > prior:
+            analysis.uncertain_commands.append((tokens, cwd, shell_type))
     except ShellPathUnresolvedShellError:
         if peer:
             return list(dict.fromkeys(peer)), None
@@ -858,6 +1014,11 @@ def _inline_shell_command(segment: str, tokens: list[str], shell_type: str) -> t
     child_shell = "bash" if tokens and _basename_lower(tokens[0]) == "bash" else "sh"
     if inline is None and tokens:
         launcher = _basename_lower(tokens[0].strip('"').strip("'"))
+        if launcher in {"invoke-expression", "iex"}:
+            body = tokens[2:] if len(tokens) > 1 and tokens[1].lower() == "-command" else tokens[1:]
+            if len(body) != 1 or _opaque_var(body[0], "powershell"):
+                raise ShellPathUnresolvedShellError("Unresolved PowerShell expression")
+            return _cd_option_value(body[0]), "powershell"
         if launcher in {"cmd", "powershell", "pwsh"}:
             peeled = canonicalize_shell_command_for_permission(segment)
             if peeled != segment:
@@ -967,13 +1128,22 @@ def _walk_shell_segments(
                     )
                 yield segment, cwd, profile
                 if tokens:
-                    inline, child_shell = _inline_shell_command(segment, tokens, profile)
+                    child_cwd = cwd
+                    launcher = _basename_lower(_cd_option_value(tokens[0]))
+                    if launcher in {"start-process", "saps"}:
+                        _, argv, child_cwd = _ps_launch_operands(tokens, cwd, launcher)
+                        # Start-Process joins ArgumentList into a child command line.
+                        # Keep recursion in this walker so depth/work budgets still apply.
+                        segment_text = " ".join(_cd_option_value(word) for word in argv)
+                        inline, child_shell = _inline_shell_command(segment_text, argv, profile)
+                    else:
+                        inline, child_shell = _inline_shell_command(segment, tokens, profile)
                     if inline is not None:
                         if depth >= _MAX_INLINE_DEPTH:
                             _raise_analysis_limit("inline shell depth limit")
                         yield from _walk_shell_segments(
                             inline,
-                            cwd,
+                            child_cwd,
                             shell_type=child_shell,
                             resolve_path=resolve_path,
                             depth=depth + 1,
@@ -995,7 +1165,7 @@ def _walk_shell_segments(
 
 def _extract_segment_accesses(
     command: str, workdir: str | Path | None, *, include_cd_reads: bool, shell_type: str, shell_extras: bool,
-    depth: int = 0, budget: list[int] | None = None,
+    depth: int = 0, budget: list[int] | None = None, analysis: NativeAccessAnalysis | None = None,
 ) -> list[tuple[Path, FileAction]]:
     results: list[tuple[Path, FileAction]] = []
     for segment, cwd, profile in _walk_shell_segments(
@@ -1003,7 +1173,10 @@ def _extract_segment_accesses(
     ):
         part, _ = _shell_segment_accesses(
             segment, cwd, include_cd_reads=include_cd_reads, shell_type=profile, shell_extras=shell_extras,
+            analysis=analysis,
         )
+        if analysis is not None:
+            analysis.accesses.extend((path, action, "shlex") for path, action in part)
         results.extend(part)
     return list(dict.fromkeys(results))
 
@@ -1028,6 +1201,7 @@ def extract_shell_path_accesses(
     *,
     include_cd_reads: bool = True,
     shell_type: str = "auto",
+    analysis: NativeAccessAnalysis | None = None,
 ) -> list[tuple[Path, FileAction]]:
     if not command or not isinstance(command, str):
         return []
@@ -1040,6 +1214,7 @@ def extract_shell_path_accesses(
             command = command[1:last_quote] + command[last_quote + 1:]
     return _extract_segment_accesses(
         command, workdir, include_cd_reads=include_cd_reads, shell_type=shell_type, shell_extras=True,
+        analysis=analysis,
     )
 
 
@@ -1052,12 +1227,24 @@ def _resolve_path_str(raw: str, workspace: Path | None) -> Path | None:
         if not p.is_absolute():
             if workspace is None:
                 return None
-            p = (workspace / p).resolve()
-        else:
-            p = p.resolve()
-        return p
+            p = workspace / p
+        return resolve_policy_path(p)
     except (OSError, RuntimeError):
         return None
+
+
+def _lookup_spec_arg(args: Mapping[str, Any], name: str) -> Any:
+    direct = args.get(name)
+    if "." not in name:
+        return direct
+    nested = args
+    for key in name.split("."):
+        if not isinstance(nested, Mapping) or key not in nested:
+            return direct
+        nested = nested[key]
+    if direct is not None and direct != nested:
+        raise InvalidFileArgument("Conflicting registered file paths")
+    return nested
 
 
 def _specs_for_tool(tool_name: str) -> list[FileToolSpec] | None:
@@ -1071,9 +1258,21 @@ def shell_type_for_file_access(tool_name: str, tool_args: Mapping[str, Any]) -> 
 
 
 def _outbound_or_skip(value: str, base: Path | None) -> Path | None:
-    if base is None and not Path(value).is_absolute():
+    if is_public_file_url(value):
         return None
+    if base is None and not Path(value).is_absolute():
+        return file_uri_path(value)
     return resolve_outbound_path(value, base)
+
+
+def extract_accesses_native_analysis(
+    tool_name, tool_args, workspace, permission_config=None, *, agent_cwd=None,
+) -> NativeAccessAnalysis:
+    analysis = NativeAccessAnalysis()
+    analysis.accesses = extract_accesses_native(
+        tool_name, tool_args, workspace, permission_config, agent_cwd=agent_cwd, analysis=analysis,
+    )
+    return analysis
 
 
 def extract_accesses_native(
@@ -1083,6 +1282,7 @@ def extract_accesses_native(
     permission_config: Mapping[str, Any] | None = None,
     *,
     agent_cwd: Path | None = None,
+    analysis: NativeAccessAnalysis | None = None,
 ) -> list[tuple[Path, FileAction, str]]:
     """Native 抽取：``(path, action, source)``；source 为 ``tool_arg`` / ``shlex``。
 
@@ -1123,7 +1323,7 @@ def extract_accesses_native(
         )
         if absolute_wd and isinstance(raw_wd, str):
             try:
-                workdir_resolved = Path(raw_wd).resolve()
+                workdir_resolved = resolve_policy_path(Path(raw_wd))
             except (OSError, RuntimeError):
                 workdir_resolved = workspace
         elif workspace is None:
@@ -1131,13 +1331,14 @@ def extract_accesses_native(
         else:
             try:
                 workdir_resolved = (
-                    (workspace / str(raw_wd)).resolve() if raw_wd else workspace
+                    resolve_policy_path(workspace / str(raw_wd)) if raw_wd else workspace
                 )
             except (OSError, RuntimeError):
                 workdir_resolved = workspace
         cmd = str(tool_args.get("command", "") or tool_args.get("cmd", ""))
         for p, act in extract_shell_path_accesses(
             cmd, workdir_resolved, shell_type=shell_type_for_file_access(tool_name, tool_args),
+            analysis=analysis,
         ):
             out.append((p, act, "shlex"))
         return out
@@ -1145,7 +1346,14 @@ def extract_accesses_native(
     specs = _specs_for_tool(tool_name)
     if specs:
         for spec in specs:
-            raw = tool_args.get(spec.arg_name)
+            raw = _lookup_spec_arg(tool_args, spec.arg_name)
+            if isinstance(raw, str):
+                if is_public_file_url(raw):
+                    continue
+                local = file_uri_path(raw)
+                if local is not None:
+                    out.append((local, spec.action, "tool_arg"))
+                    continue
             if tool_name == "glob" and spec.arg_name == "path":
                 # GlobTool resolves omitted and relative paths against the agent
                 # cwd, not the workspace. Callers pass that cwd as runtime.cwd.
@@ -1155,8 +1363,9 @@ def extract_accesses_native(
                 raw = raw or "."
                 if isinstance(raw, str):
                     try:
-                        root = search_root.expanduser().resolve()
-                        out.append(((root / Path(raw).expanduser()).resolve(), spec.action, "tool_arg"))
+                        root = resolve_policy_path(search_root.expanduser())
+                        target = resolve_policy_path(root / Path(raw).expanduser())
+                        out.append((target, spec.action, "tool_arg"))
                     except (OSError, RuntimeError):
                         pass
                 continue

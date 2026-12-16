@@ -13,6 +13,7 @@ from typing import Any
 from .component import PermissionComponent
 from .delguard.component import DeletionGuardComponent
 from .fileguard.component import FileGuardComponent, ImmutableControlPlaneComponent
+from .fileguard.git_control_plane import check_git_tool
 from .fileguard.tool_categories import shell_tools_from_config
 from .hostguard import HostGuardComponent
 from .meta_tools import META_TOOL_MAX_DEPTH, resolve_meta_tool_expansion
@@ -204,7 +205,7 @@ class PermissionEngine:
         tool_name: str,
         tool_args: Mapping[str, Any],
     ) -> PermissionResult:
-        """Evaluate one tool call; allow it without checks when disabled.
+        """Evaluate one tool call, retaining Git protection when disabled.
 
         When ``enabled`` is false, components listed in ``always_on_components``
         still run; other components stay skipped.
@@ -214,11 +215,6 @@ class PermissionEngine:
         if self._enabled:
             return await self._evaluate_expanded(tool_name, tool_args, depth=0)
         always_on = self._resolve_always_on_components()
-        if not always_on:
-            return PermissionResult(
-                permission=PermissionLevel.ALLOW,
-                reason="Permission system is disabled",
-            )
         return await self._evaluate_expanded(
             tool_name,
             tool_args,
@@ -388,8 +384,10 @@ class PermissionEngine:
         tool_name: str,
         tool_args: Mapping[str, Any],
     ) -> list[tuple[str, str]]:
-        """ASK paths from FileGuardComponent. Other components are not asked."""
+        """FileGuard ASK paths eligible for persistence outside one-time Git calls."""
 
+        if check_git_tool(tool_name, tool_args, self._config) is not None:
+            return []
         component = self._named_component("file_guard")
         collect = getattr(component, "collect_ask_accesses", None)
         if not callable(collect):
@@ -604,6 +602,11 @@ class PermissionEngine:
     ) -> PermissionResult:
         """Expand candidates, honour approval short-circuit, merge strictest."""
 
+        git = check_git_tool(tool_name, tool_args, self._config)
+        if components == ():
+            return git or PermissionResult(
+                PermissionLevel.ALLOW, reason="Permission system is disabled",
+            )
         active = self._components if components is None else components
         candidates, structure_verdicts, shell_summary = self._expand(
             tool_name,
@@ -620,6 +623,12 @@ class PermissionEngine:
             tiered is None or not any(component is tiered for component in active)
         ):
             tiered = None
+
+        if git is not None and tiered is not None:
+            # Re-evaluate every deny without mutating the shared component.
+            fresh = tiered.without_approvals()
+            active = tuple(fresh if c is tiered else c for c in active)
+            tiered = fresh
 
         # Literal fast path (M3): explicit allows and inherited denies are
         # decided inside the tiered layer (develop parity: tiered settles the
@@ -725,6 +734,9 @@ class PermissionEngine:
         else:
             # Structure first so equal-rank ties keep structure labels (e.g. interpreter_sink).
             merged = self._merge_results([*structure_verdicts, *candidate_verdicts])
+        if git is not None:
+            merged = self._merge_results([git, merged])
+            merged.ask_accesses = []
         if shell_summary is not None and merged.shell_summary is None:
             merged.shell_summary = shell_summary
         final_verdicts = [

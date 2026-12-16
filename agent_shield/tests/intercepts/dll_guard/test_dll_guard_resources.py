@@ -81,6 +81,26 @@ async def run_client(tmp_path, engine, arguments, *, approved=True, approval=Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("approved", [False, True])
+async def test_native_git_rename_when_general_policy_is_disabled(tmp_path, approved):
+    source, target = tmp_path / "source", tmp_path / "bare.git/config"
+    target.parent.mkdir()
+    source.write_bytes(b"example")
+    engine = PermissionEngine({"enabled": False}, workspace_root=tmp_path)
+    code, output, cards = await run_client(
+        tmp_path, engine, [source, target, "rename"], approved=approved,
+    )
+    assert len(cards) == 1, (output, cards)
+    resource = cards[0]["resource"]
+    assert resource["can_remember"] is False
+    accesses = set(map(tuple, resource["accesses"]))
+    assert {(str(source), "delete"), (str(target), "write")} <= accesses
+    assert (code == 0) is approved
+    assert target.exists() is approved
+    assert source.exists() is not approved
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("replace_existing", [False, True])
 @pytest.mark.parametrize("approved", [False, True])
 async def test_native_move_uses_one_approval_for_both_paths(tmp_path, replace_existing, approved):

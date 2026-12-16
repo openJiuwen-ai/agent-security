@@ -364,6 +364,13 @@ class TieredPolicyComponent:
         self._user_rules = configured_users
         self._approval_overrides = prepared_overrides
 
+    def without_approvals(self):
+        if not self._approval_overrides:
+            return self
+        fresh = type(self)()
+        fresh.configure({**self._config, "approval_overrides": []})
+        return fresh
+
     def match_approval(self, tool_name: str, command: str) -> PermissionResult | None:
         """Return ALLOW when ``command`` hits an approval override; else ``None``.
 

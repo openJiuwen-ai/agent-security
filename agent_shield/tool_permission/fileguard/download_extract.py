@@ -132,7 +132,8 @@ def _split_ps_flag(raw: str) -> tuple[str, str | None]:
         return "", None
     if ":" in bare:
         flag, value = bare.split(":", 1)
-        return flag.lower(), value
+        # PowerShell accepts both -Name:value and -Name: value.
+        return flag.lower(), value or None
     return bare.lower(), None
 
 

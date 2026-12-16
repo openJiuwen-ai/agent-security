@@ -6,7 +6,7 @@ from __future__ import annotations
 import enum
 import ipaddress
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal
 
 import yaml
@@ -17,7 +17,11 @@ from jiuwenbox.supervisor.daemon_ipc import SANDBOX_IP_ENV
 
 def _expand_path(value: str) -> str:
     """Expand shell-style path markers without requiring the path to exist."""
-    return str(Path(os.path.expandvars(value)).expanduser())
+    expanded = os.path.expandvars(value)
+    # Keep POSIX guest paths distinct from drive-relative Windows paths and UNC.
+    if os.name == "nt" and expanded.startswith("/") and not expanded.startswith("//"):
+        return str(PurePosixPath(expanded))
+    return str(Path(expanded).expanduser())
 
 
 def _contains_crlf_or_null(value: str) -> bool:

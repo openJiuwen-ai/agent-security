@@ -16,6 +16,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
+from .outbound_paths import resolve_policy_path
 from .path_extract import extract_accesses_native as _extract_accesses_native
 from .tool_categories import is_shell_tool
 
@@ -31,10 +32,8 @@ def _resolve_path_str(raw: str, workspace: Path) -> Path | None:
     try:
         path = Path(os.path.expandvars(os.path.expanduser(raw)))
         if not path.is_absolute():
-            path = (workspace / path).resolve()
-        else:
-            path = path.resolve()
-        return path
+            path = workspace / path
+        return resolve_policy_path(path)
     except (OSError, RuntimeError):
         return None
 

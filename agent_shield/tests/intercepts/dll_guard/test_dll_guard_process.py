@@ -589,18 +589,25 @@ async def test_injection_failure_kills_suspended_process_before_user_code(tmp_pa
         assert not marker.exists()
 
 
+def _install_guard_bundle(directory):
+    from agent_shield.intercepts.native_call.dll_guard.bundle import guard_manifest_path
+
+    for arch in ("x64", "x86"):
+        source = DLL.parent.parent / arch / DLL.name
+        target = directory / arch / DLL.name
+        target.parent.mkdir(parents=True)
+        shutil.copyfile(source, target)
+        shutil.copyfile(guard_manifest_path(source), guard_manifest_path(target))
+    return directory / "x64" / DLL.name
+
+
 @pytest.mark.asyncio
 async def test_validated_bundle_stays_pinned_and_releases_on_failure(tmp_path):
     import _winapi
 
-    from agent_shield.intercepts.native_call.dll_guard.bundle import guard_manifest_path
-
     directory = tmp_path / "installed"
-    directory.mkdir()
-    dll = directory / DLL.name
-    manifest = guard_manifest_path(dll)
-    shutil.copyfile(DLL, dll)
-    shutil.copyfile(guard_manifest_path(DLL), manifest)
+    dll = _install_guard_bundle(directory)
+    manifest = dll.with_suffix(".manifest.json")
 
     def execution():
         return WindowsGuardExecution(
@@ -625,9 +632,10 @@ async def test_validated_bundle_stays_pinned_and_releases_on_failure(tmp_path):
         async with execution():
             pytest.fail("An existing writer must prevent validation")
     manifest.write_text("{}", encoding="utf-8")
-    with pytest.raises(GuardBundleError, match="mismatch"):
+    with pytest.raises(GuardBundleError, match="manifest") as failure:
         async with execution():
             pytest.fail("Invalid bundle reached runtime")
+    assert "mismatch" in str(failure.value.__cause__)
     directory.rename(tmp_path / "moved")
 
 
@@ -711,11 +719,8 @@ async def test_native_codepage_install_path_with_descendants(tmp_path):
         str(stage).encode("mbcs", errors="strict")
     except UnicodeEncodeError:
         pytest.skip("CJK path is not representable in this Windows code page")
-    stage.mkdir()
-    installed = stage / DLL.name
-    shutil.copyfile(DLL, installed)
-    manifest = installed.with_suffix(".manifest.json")
-    shutil.copyfile(DLL.with_suffix(".manifest.json"), manifest)
+    installed = _install_guard_bundle(stage)
+    before = set(stage.rglob("*"))
     target, marker = tmp_path / "数据.txt", tmp_path / "starts"
     target.write_text("UNICODE_GUARDED")
     async with WindowsGuardExecution(
@@ -737,7 +742,7 @@ async def test_native_codepage_install_path_with_descendants(tmp_path):
         )
         output = await asyncio.wait_for(process.communicate(), 10)
         assert process.returncode == 0 and b"UNICODE_GUARDED" in output[0], output
-    assert set(stage.iterdir()) == {installed, manifest}
+    assert set(stage.rglob("*")) == before
 
 
 @pytest.mark.asyncio

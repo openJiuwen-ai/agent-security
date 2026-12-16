@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from ..fileguard.outbound_paths import resolve_policy_path
 from ..fileguard.path_extract import extract_accesses_native
 from .compat import (
     extract_fetch_url,
@@ -172,7 +173,7 @@ def operation_subject(
     if accesses:
         return {
             "kind": "file",
-            "accesses": sorted({(str(p.resolve()), action) for p, action, _ in accesses}),
+            "accesses": sorted({(str(resolve_policy_path(p)), action) for p, action, _ in accesses}),
         }
     # Unknown tools must not fall back to a whole-tool approval.
     return {"kind": "arguments", "arguments": args}

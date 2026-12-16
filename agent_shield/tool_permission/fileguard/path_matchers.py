@@ -17,6 +17,8 @@ import re
 import sys
 from pathlib import Path
 
+from .outbound_paths import resolve_policy_path
+
 # Only shell metacharacters, newlines and NUL are excluded to prevent command
 # splicing; everything else (including non-ASCII) is allowed.
 _WILDCARD_CHARS = r"[^;|&`$()<>\\\n\r\x00]"
@@ -95,7 +97,7 @@ def build_command_allow_pattern(cmd: str) -> str:
 
 def contains_path(parent: str | Path, child: str | Path) -> bool:
     try:
-        rel = os.path.relpath(Path(child).resolve(), Path(parent).resolve())
+        rel = os.path.relpath(resolve_policy_path(Path(child)), resolve_policy_path(Path(parent)))
         return not rel.startswith("..") and rel != ".."
     except (ValueError, OSError):
         return False

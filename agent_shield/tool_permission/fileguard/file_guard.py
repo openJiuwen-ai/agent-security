@@ -21,6 +21,7 @@ from typing import Any, Literal
 
 from ..models import PermissionLevel, PermissionResult, PathHit
 from .glob_patterns import validated_glob_patterns
+from .outbound_paths import InvalidFileArgument, is_unc_path, resolve_policy_path
 from .path_extract import (
     ShellPathAnalysisLimitError,
     ShellPathUnresolvedCwdError,
@@ -115,7 +116,7 @@ def _axis_from_star(action: Any) -> FileGuardAxisDefaults:
 
 def _posix_norm(p: str | Path) -> str:
     try:
-        return Path(p).expanduser().resolve().as_posix()
+        return resolve_policy_path(Path(p).expanduser()).as_posix()
     except (OSError, RuntimeError):
         return str(p).replace("\\", "/").rstrip("/") or str(p).replace("\\", "/")
 
@@ -286,7 +287,7 @@ def normalize_path_guard_config(
     else:
         enabled = False
 
-    ws = Path(workspace_root).resolve() if workspace_root is not None else None
+    ws = resolve_policy_path(Path(workspace_root)) if workspace_root is not None else None
     native = composed or _has_native_file_guard(fg, perms)
 
     if not enabled:
@@ -652,13 +653,15 @@ class FileGuardChecker:
         Roots resolve per check (develop parity): a listed folder that is a
         link is compared with its current target.
         """
+        if is_unc_path(path):
+            return False
         try:
             resolved = path.resolve(strict=False).as_posix()
         except (OSError, RuntimeError, ValueError):
             return False
         for raw in self._skill_roots:
             try:
-                root = Path(raw).expanduser().resolve(strict=False).as_posix().rstrip("/")
+                root = resolve_policy_path(Path(raw).expanduser()).as_posix().rstrip("/")
             except (OSError, RuntimeError, ValueError):
                 continue
             # Develop sanity floor: skip junk roots like "/" or "C:".
@@ -744,6 +747,8 @@ class FileGuardChecker:
 
         try:
             accesses = self._listed_accesses(tool_name, tool_args, workspace)
+        except InvalidFileArgument as exc:
+            return PermissionResult(PermissionLevel.DENY, "file_guard:invalid_argument", str(exc))
         except ShellPathAnalysisLimitError as exc:
             return PermissionResult(
                 permission=PermissionLevel.DENY,
@@ -836,7 +841,8 @@ class FileGuardChecker:
 
         try:
             accesses = self._listed_accesses(tool_name, tool_args, workspace)
-        except (ShellPathAnalysisLimitError, ShellPathUnresolvedCwdError, ShellPathUnresolvedShellError):
+        except (InvalidFileArgument, ShellPathAnalysisLimitError,
+                ShellPathUnresolvedCwdError, ShellPathUnresolvedShellError):
             # An incomplete analysis cannot supply paths for a reusable grant.
             return []
 

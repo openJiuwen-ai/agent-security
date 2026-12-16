@@ -254,6 +254,19 @@ def test_policy_volume_mount_preserves_unc_root_and_tail(mount, expected):
     assert _policy_volume_mount(mount) == expected
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows UNC paths")
+@pytest.mark.asyncio
+async def test_unc_write_rejected_before_native_identity_lookup(tmp_path, monkeypatch):
+    import ntpath
+
+    _, execution = make_execution(tmp_path, AsyncMock(), RuntimeApprovalRequests())
+    lookup = Mock(side_effect=AssertionError("unexpected network query"))
+    monkeypatch.setattr(ntpath, "_getfinalpathname", lookup)
+    monkeypatch.setattr("agent_shield.intercepts.native_call.dll_guard.bridge.read_file_identity", lookup)
+    assert not await execution.check_access(123, r"\Device\Mup\server\share\file", 2)
+    lookup.assert_not_called()
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows hard-link metadata")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scenario", ["denied_alias", "stable_approval", "changed_aliases"])

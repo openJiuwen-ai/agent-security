@@ -19,6 +19,7 @@ from dataclasses import is_dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from agent_shield.tool_permission.fileguard.outbound_paths import is_unc_path, resolve_policy_path
 from agent_shield.tool_permission.runtime.command_identity import (
     bind_native_command,
     literal_shell_words,
@@ -820,7 +821,7 @@ class WindowsGuardExecution:
             raise ValueError("Runtime file path must be absolute")
         # NTFS alternate streams share the base file's resource policy.
         drive, tail = path.drive, str(path)[len(path.drive):]
-        return Path(drive + tail.split(":", 1)[0]).resolve()
+        return resolve_policy_path(Path(drive + tail.split(":", 1)[0]))
 
     async def check_access(self, pid: int, raw_path: str, action: int) -> bool:
         return await self.check_file_batch(pid, [(raw_path, action)])
@@ -837,6 +838,8 @@ class WindowsGuardExecution:
                 if mask & bit
             )
             if check_identity and mask & 2 and name not in identities:
+                if is_unc_path(path):
+                    raise ValueError("Cannot verify remote file identity without network access")
                 identity = read_file_identity(path)
                 identities[name] = identity
                 if identity is not None:
@@ -904,7 +907,9 @@ class WindowsGuardExecution:
         deletion_ask = "del_guard" in (result.matched_rule or "")
         force_once = result.matched_rule == "immutable_project_execution_config" or deletion_ask
         matching_subject = subject
-        if subject["kind"] == "file":
+        # Git requires the complete rename pair, including an otherwise allowed source.
+        exact_batch = force_once and getattr(result, "manual_approval_required", False)
+        if subject["kind"] == "file" and not exact_batch:
             # ALLOW axes need no receipt. A delete receipt can cover an open
             # requesting read metadata + delete, without also granting writes.
             pending = []

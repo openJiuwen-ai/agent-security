@@ -21,6 +21,14 @@ def _guard(root):
     )
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_protected_deny_beats_project_ask_in_either_order(tmp_path, reverse):
+    accesses = [(tmp_path / "package.json", "write"), (tmp_path / "settings/token", "write")]
+    result = _guard(tmp_path).evaluate_accesses(accesses[::-1] if reverse else accesses)
+    assert result.permission == L.DENY
+    assert result.matched_rule == "immutable_control_plane"
+
+
 @pytest.mark.parametrize("dialect,command", [
     ("bash", 'cd "$DEPS" && ls'),
     ("bash", "cd $HOME && cat notes.txt"),

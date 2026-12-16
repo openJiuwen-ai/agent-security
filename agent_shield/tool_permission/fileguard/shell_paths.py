@@ -25,6 +25,7 @@ from ..toolguard.shell_ast import (
     _get_tree_sitter_bash_parser,
     _node_text,
 )
+from .outbound_paths import is_unc_path, resolve_policy_path
 
 FileAction = Literal["read", "write", "exec"]
 AccessKind = Literal["directory_change", "file_io"]
@@ -226,6 +227,8 @@ def _path_at(cwd: Path | None, name: str) -> Path | None:
 
 def _directory_prefixes(raw: Path) -> Iterator[tuple[Path, bool]]:
     """Walk directory prefixes, including those traversed before a ``..`` operand."""
+    if is_unc_path(raw):
+        raise _UnsupportedSyntax
     current = Path(raw.anchor)
     for part in raw.parts[1:]:
         if part == "..":
@@ -312,7 +315,7 @@ def analyze_posix_shell_paths(
                         if path is None:
                             coverage = "partial"
                         else:
-                            record(path.resolve(), action, "file_io", state.directory_failed)
+                            record(resolve_policy_path(path), action, "file_io", state.directory_failed)
                     for name in step.mkdir_operands:
                         path = _path_at(state.cwd, name)
                         if path is None:

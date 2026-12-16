@@ -262,16 +262,23 @@ def test_curl_data_raw_literal_at_body_does_not_register_file_read(tmp_path, com
     assert accesses == []
 
 
-def test_curl_remote_name_preserves_windows_drive_output_dir_on_posix(tmp_path, monkeypatch):
+def test_curl_remote_name_preserves_windows_drive_output_dir_on_posix(monkeypatch):
     """On non-Windows hosts, --output-dir C:/downloads -O must not prepend host cwd."""
-    from agent_shield.tool_permission.fileguard import download_extract
+    if paths.os.name == "nt":
+        from pathlib import PurePosixPath
+        from types import SimpleNamespace
 
-    monkeypatch.setattr(paths.os, "name", "posix")
-    monkeypatch.setattr(download_extract.os, "name", "posix")
+        # Keep the host's os.name intact: pathlib cannot create PosixPath on Windows.
+        class PosixTestPath(PurePosixPath):
+            def resolve(self):
+                return PosixTestPath("/cwd") / self
+
+        monkeypatch.setattr(paths, "os", SimpleNamespace(name="posix"))
+        monkeypatch.setattr(paths, "Path", PosixTestPath)
 
     accesses = paths.extract_shell_path_accesses(
         "curl.exe --output-dir C:/downloads -O https://example.com/report%20v1.txt",
-        tmp_path,
+        "/workspace",
         shell_type="powershell",
     )
     assert len(accesses) == 1

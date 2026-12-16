@@ -1371,3 +1371,37 @@ async def test_guard_control_files_follow_existing_file_policy(tmp_path):
     )
     assert not await execution.check_access(123, str(execution.dll_source), 2)
     await execution.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_git_rename_requires_exact_unremembered_approval(tmp_path, enabled):
+    registry = RuntimeApprovalRequests()
+    cards = []
+
+    async def emit(event):
+        cards.append(event["resource"])
+        registry.resolve("s", event["request_id"], PermissionConfirmResponse(
+            approved=True, auto_confirm=True,
+            authorization_scope="parent" if len(cards) == 1 else "exact",
+        ))
+
+    _, execution = make_execution(tmp_path, emit, registry)
+    target = str(tmp_path / ".git/config")
+    initial = {"kind": "file", "accesses": [(target, "write")]}
+    stored = resource_grant(initial, PermissionConfirmResponse(approved=True))
+    execution.engine().update_config({
+        "enabled": enabled, "package_builtin_rules": False, "approval_overrides": [stored],
+    })
+    execution.persist = Mock()
+    try:
+        assert not await execution.check_resource(123, initial)
+        assert await execution.check_resource(123, initial)
+        for name in ["one", "two"]:
+            source = str(tmp_path / name)
+            assert await execution.check_file_batch(123, [(source, 8), (target, 2)])
+        assert len(cards) == 4
+        assert all(card["can_remember"] is False for card in cards)
+        execution.persist.assert_not_called()
+    finally:
+        await execution.close()

@@ -54,6 +54,7 @@ from jiuwenbox.server.runtime.base import (
 )
 from jiuwenbox.server.runtime.capabilities import RuntimeCapabilities
 from jiuwenbox.server.runtime.errors import LimitExceededError, RuntimeUnavailableError
+from jiuwenbox.server.runtime.windows.write_roots import windows_write_roots
 from jiuwenbox.server.workspace import WIN_SANDBOX_WORKSPACE_ROOT
 from jiuwenbox.supervisor.win_acl_ownership import AclOwner, WindowsAclOwnershipConflict
 from jiuwenbox.supervisor.win_dns_guard import DnsGuard, DnsGuardPolicy
@@ -242,6 +243,14 @@ class WindowsRuntime(RuntimeAdapter):
         """Real workspace path on disk: ~/.jiuwenbox/workspace/<id>."""
         return str(WIN_SANDBOX_WORKSPACE_ROOT / sandbox_id)
 
+    def write_roots(self, sandbox_id: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Return the canonical rules frozen when this runner acquired its ACL."""
+        owner = self._win_acl_owners.get(sandbox_id)
+        if owner is None:
+            return (), ()
+        rules = dict(owner.rules)
+        return rules["allow_write"], rules["deny_write"]
+
     def _ensure_win_exec_semaphore(self) -> asyncio.Semaphore:
         sem = self._win_exec_sem
         if sem is None:
@@ -326,8 +335,11 @@ class WindowsRuntime(RuntimeAdapter):
         )
 
         policy = self._load_policy(policy_path)
-        self._win_policies[sandbox_id] = policy
         workspace = self._win_workspace_for(sandbox_id)
+        allow_write_paths, deny_write_paths = windows_write_roots(
+            workspace, policy.windows.filesystem, policy.filesystem_policy,
+        )
+        self._win_policies[sandbox_id] = policy
         try:
             os.makedirs(workspace, exist_ok=True)
         except OSError as exc:
@@ -340,36 +352,17 @@ class WindowsRuntime(RuntimeAdapter):
             return path.replace("{{ workspace }}", workspace)
 
         allow_read_paths = [_expand_ws(p) for p in (policy.windows.filesystem.allow_read or [])]
-        allow_write_paths = [_expand_ws(p) for p in (policy.windows.filesystem.allow_write or [])]
-        deny_write_paths = [_expand_ws(p) for p in (policy.windows.filesystem.deny_write or [])]
         deny_read_paths = [_expand_ws(p) for p in (policy.windows.filesystem.deny_read or [])]
-        for _ro in (policy.filesystem_policy.read_only or []):
-            if _ro and _ro not in deny_write_paths:
-                deny_write_paths.append(_ro)
         bundled_python = (os.environ.get("JIUWENBOX_BUNDLED_PYTHON") or "").strip()
         if bundled_python:
             allow_read_paths.append(bundled_python)
-        venv_dir = (os.environ.get("JIUWENBOX_VENV_DIR") or "").strip()
-        if venv_dir:
-            allow_write_paths.append(venv_dir)
         for _rw in (policy.filesystem_policy.read_write or []):
-            if _rw and _rw not in allow_write_paths:
-                allow_write_paths.append(_rw)
             if _rw and _rw not in allow_read_paths:
                 allow_read_paths.append(_rw)
         for _mount in (policy.filesystem_policy.bind_mounts or []):
             _sp = getattr(_mount, "sandbox_path", None)
             if not _sp:
                 continue
-            _mode = str(getattr(_mount, "mode", "ro") or "ro").strip().lower()
-            if _mode != "rw":
-                if _sp not in allow_read_paths:
-                    allow_read_paths.append(_sp)
-                if _sp not in deny_write_paths:
-                    deny_write_paths.append(_sp)
-                continue
-            if _sp not in allow_write_paths:
-                allow_write_paths.append(_sp)
             if _sp not in allow_read_paths:
                 allow_read_paths.append(_sp)
         for _p in allow_write_paths:

@@ -107,7 +107,8 @@ from jiuwenbox.server.runtime.base import (
 )
 from jiuwenbox.server.runtime.errors import BackgroundJobNotFoundError
 from jiuwenbox.supervisor.network import NetworkSetupError
-from jiuwenbox.server.workspace import JIUWENBOX_HOME
+from jiuwenbox.server.runtime.windows.write_roots import windows_write_roots
+from jiuwenbox.server.workspace import JIUWENBOX_HOME, WIN_SANDBOX_WORKSPACE_ROOT
 from jiuwenbox.supervisor.win_acl_ownership import WindowsAclCleanupError, WindowsAclOwnershipConflict
 from jiuwenbox.server.policy_update_store import PolicyUpdateStore
 from jiuwenbox.server.runtime.errors import (
@@ -917,6 +918,11 @@ class SandboxManager:
                     "Creating sandbox %s with policy %s", sandbox_id, str(policy),
                 )
                 self.policy_engine.validate_policy(policy)
+                if runtime_name == "windows":
+                    windows_write_roots(
+                        str(WIN_SANDBOX_WORKSPACE_ROOT / sandbox_id),
+                        policy.windows.filesystem, policy.filesystem_policy,
+                    )
                 if runtime_name == RUNTIME_CONCH:
                     if spec.stdout or spec.stderr:
                         raise PolicyValidationError("Conch does not support host stdout/stderr redirects")
@@ -1475,6 +1481,10 @@ class SandboxManager:
         # spawning ``bash -c 'cat > "$target"'`` but skips the bash
         # cold-start and an extra fork/exec roundtrip per upload.
         try:
+            if runtime.runtime_name == "windows":
+                sandbox_path = await self._enforce_path_policy(
+                    sandbox_id, sandbox_path, op="write", windows_write=True, runtime=runtime,
+                )
             result = await runtime.write_file(
                 sandbox_id,
                 sandbox_path,
@@ -1495,6 +1505,10 @@ class SandboxManager:
             # per-transfer summary is one greppable line regardless of
             # whether IPC or the fallback ran.
             try:
+                if runtime.runtime_name == "windows":
+                    sandbox_path = await self._enforce_path_policy(
+                        sandbox_id, sandbox_path, op="write", windows_write=True, runtime=runtime,
+                    )
                 await self._upload_via_exec_fallback(sandbox_id, sandbox_path, content)
             except Exception as exc:
                 _emit_result(False, error=repr(exc), path="exec_fallback")
@@ -2046,11 +2060,12 @@ class SandboxManager:
             action_desc="access snapshot in",
         ) as (_, runtime, _):
             operation = payload["operation"]
-            await self._enforce_path_policy(
-                sandbox_id,
-                payload["path"],
+            checked = await self._enforce_path_policy(
+                sandbox_id, payload["path"],
                 op="write" if operation == "compare_replace" else "read",
+                windows_write=runtime.runtime_name == "windows", runtime=runtime,
             )
+            payload = {**payload, "path": checked}
             response, raw = await runtime.file_snapshot(sandbox_id, payload, content)
             self.audit.log(
                 AuditEventType.FILE_TRANSFER,
@@ -2085,19 +2100,25 @@ class SandboxManager:
         sandbox_id: str,
         sandbox_path: str,
         op: str,
-    ) -> None:
+        *,
+        windows_write: bool = sys.platform == "win32",
+        runtime=None,
+    ) -> str:
         """Code-level path policy check used when ACL/Landlock is unavailable."""
         if op not in ("read", "write"):
             raise ValueError(f"invalid op {op!r}, must be 'read' or 'write'")
 
         policy = await self.get_policy(sandbox_id)
-        if policy is None:
-            return
-
         windows = getattr(policy, "windows", None)
         fs = getattr(windows, "filesystem", None) if windows else None
+        if op == "write" and windows_write:
+            frozen = getattr(runtime, "write_roots", None)
+            return self._checked_write_path(
+                sandbox_id, sandbox_path, fs, getattr(policy, "filesystem_policy", None),
+                frozen(sandbox_id) if frozen else None,
+            )
         if fs is None:
-            return
+            return sandbox_path
 
         if op == "read":
             deny_rules = list(getattr(fs, "deny_read", None) or [])
@@ -2106,7 +2127,7 @@ class SandboxManager:
 
         deny_rules = [rule for rule in deny_rules if rule and "{{" not in rule]
         if not deny_rules:
-            return
+            return sandbox_path
 
         target_norm = self._normalize_policy_path(sandbox_path)
         for rule in deny_rules:
@@ -2115,6 +2136,52 @@ class SandboxManager:
                     f"Code-enforced policy denial: {op} '{sandbox_path}' "
                     f"matched deny rule '{rule}' (sandbox={sandbox_id})"
                 )
+
+        return sandbox_path
+
+    @staticmethod
+    def _checked_write_path(sandbox_id, path, fs, files, frozen=None) -> str:
+        """Use the same long, absolute path for policy, IPC and fallback."""
+        from jiuwenbox.supervisor.win_acl import _acl_rule_covers, path_through_reparse
+
+        workspace = str(WIN_SANDBOX_WORKSPACE_ROOT / sandbox_id)
+
+        def covers(expanded, *, grant=False):
+            if grant and path_through_reparse(expanded):
+                return False
+            root = os.path.normcase(os.path.realpath(expanded)).rstrip(os.sep)
+            return _acl_rule_covers(root, key)
+
+        try:
+            allowed, denied = windows_write_roots(workspace, fs, files)
+            reserved = getattr(os.path, "isreserved", lambda name: Path(name).is_reserved())
+            target = Path(path)
+            if not target.is_absolute() or target.drive.startswith(("\\\\?", "\\\\.")):
+                raise ValueError("Unsafe Windows target")
+            if any(":" in part or part.endswith((" ", ".")) or reserved(part)
+                   for part in target.parts[1:]):
+                raise ValueError("Unsafe Windows target")
+            if os.path.expandvars(path) != path or path_through_reparse(path):
+                raise ValueError("Unsafe Windows target")
+            resolved = os.path.realpath(path)
+            try:
+                if os.stat(resolved).st_nlink > 1:
+                    raise ValueError("Multiple links to Windows write target")
+            except FileNotFoundError:
+                pass
+            key = os.path.normcase(resolved)
+            # Policy changes can restrict access, never enlarge the runner's original grant.
+            if frozen is not None:
+                grants, blocks = frozen
+                if any(_acl_rule_covers(root, key) for root in blocks):
+                    raise ValueError("Denied by runner ACL policy")
+                if not any(_acl_rule_covers(root, key) for root in grants):
+                    raise ValueError("Outside runner ACL policy")
+            if not any(map(covers, denied)) and any(covers(r, grant=True) for r in allowed):
+                return resolved
+        except (OSError, ValueError, RuntimeError, PolicyValidationError) as exc:
+            raise CodePolicyDenialError(f"Invalid Windows write path: {path}") from exc
+        raise CodePolicyDenialError(f"Write outside permitted roots: {path} (sandbox={sandbox_id})")
 
     async def get_policy(self, sandbox_id: str) -> SecurityPolicy | None:
         async with self._lock:

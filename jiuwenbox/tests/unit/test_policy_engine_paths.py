@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from jiuwenbox.models.policy import SecurityPolicy
@@ -83,6 +85,10 @@ class TestAbsoluteSandboxPaths:
         policy = _policy(read_write=[reserved])
         with pytest.raises(PolicyValidationError, match="server-managed backing storage"):
             _engine(tmp_path).validate_policy(policy)
+        if os.name == "nt":
+            alias = reserved.swapcase().replace("\\", "/")
+            with pytest.raises(PolicyValidationError, match="server-managed backing storage"):
+                _engine(tmp_path).validate_policy(_policy(read_write=[alias]))
 
     @staticmethod
     def test_posix_reserved_launcher_path_stays_rejected(tmp_path):

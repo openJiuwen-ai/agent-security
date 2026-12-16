@@ -14,9 +14,11 @@ from ..engine import PermissionEngine as SDKEngine
 from ..engine import _parse_always_on_components
 from ..fileguard.component import FileGuardComponent, _permissions_for_file_guard
 from ..fileguard.file_guard import build_file_guard_checker
+from ..fileguard.git_control_plane import check_git_accesses, check_git_tool
 from ..fileguard.immutable_control_plane import (
     ImmutableControlPlaneGuard,
 )
+from ..fileguard.outbound_paths import resolve_policy_path
 from ..netguard.component import NetGuardComponent
 from ..routing import CandidateKind, RouteContext, resolve_dialect
 from ..shell_structure import ShellStructureOutcome
@@ -36,6 +38,7 @@ def _runtime_result(result):
         warnings=result.warnings.copy() if result.warnings is not None else None,
         ask_accesses=result.ask_accesses.copy() if result.ask_accesses is not None else None,
         risk_level=result.risk_level,
+        manual_approval_required=result.manual_approval_required,
     )
 
 
@@ -334,12 +337,14 @@ class PermissionEngine:
             self._active = callback
 
     def check_file_accesses(self, accesses):
+        accesses = list(accesses)
+        git = check_git_accesses(accesses, self.workspace_root)
+        accesses = [(path, "write" if action == "delete" else action) for path, action in accesses]
+        results = [git]
         if self.permission_checks_enabled:
-            results = [self._immutable.evaluate_accesses(accesses)]
-        elif "file_guard" in self._always_on and self._policy_active():
-            results = []
-        else:
-            return _runtime_result(None)
+            results.append(self._immutable.evaluate_accesses(accesses))
+        elif "file_guard" not in self._always_on or not self._policy_active():
+            return _runtime_result(git)
         if self._files is not None:
             single_read = isinstance(accesses, (list, tuple)) and len(accesses) == 1
             path = str(accesses[0][0]) if single_read else ""
@@ -349,9 +354,10 @@ class PermissionEngine:
                 decision = self._files.evaluate_accesses(accesses)
             results.append(decision)
         present = [r for r in results if r is not None]
-        return (
-            _runtime_result(SDKEngine.merge_results(present)) if present else _runtime_result(None)
-        )
+        result = _runtime_result(SDKEngine.merge_results(present) if present else None)
+        if git is not None:
+            result.ask_accesses = []
+        return result
 
     def check_network_access(self, resource):
         if not self.permission_checks_enabled:
@@ -363,8 +369,6 @@ class PermissionEngine:
         return _runtime_result(_network_rule(self._dns, self._network, resource))
 
     async def check_permission(self, tool, args, *, file_accesses=None):
-        if not self.permission_checks_enabled and not (self._always_on and self._policy_active()):
-            return _runtime_result(None)
         from contextlib import nullcontext
 
         from ..fileguard.native_context import bind_native_accesses
@@ -376,8 +380,13 @@ class PermissionEngine:
         if observed is not None and bound is not None and bound[3]:
             cwd = Path(args.get("workdir") or self.workspace_root or Path.cwd())
             observed.extend(
-                ((cwd / Path(path)).resolve(), "exec")
+                (resolve_policy_path(cwd / Path(path)), "exec")
                 for path in _interpreter_operands(list(bound[3]))
+            )
+        if not self._policy_active():
+            return _runtime_result(
+                check_git_accesses(observed, self.workspace_root) if observed is not None
+                else check_git_tool(tool, args, self.config)
             )
         if self.permission_checks_enabled:
             immutable = (

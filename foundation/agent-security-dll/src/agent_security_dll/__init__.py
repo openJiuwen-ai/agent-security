@@ -12,7 +12,7 @@ def binary_directory() -> Path:
     """Root containing the per-architecture bundle directories."""
     package = Path(__file__).resolve().parent
     project = package.parents[1]
-    if (project / "scripts" / "build-windows.ps1").is_file():
+    if (project / "scripts" / "build-windows.ps1").is_file() and (project / "build").is_dir():
         return project / "build"
     return package / "bin"
 

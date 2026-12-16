@@ -18,5 +18,5 @@
   ],
   "hook_backend": "detours",
   "detours_commit": "e4bfd6b03e50de46b47abfbd1e46b384f0c5f833",
-  "sha256": "591ad33481e9759903ff8fae83ed8dd34a41cc2f29614b29381a9592f6c22b4b"
+  "sha256": "bca69cefd1192ee456b797e30e881cb5115947fa1a225dbbe6a9527f8917a256"
 }

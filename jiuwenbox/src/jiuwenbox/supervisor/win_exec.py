@@ -362,6 +362,10 @@ def get_kernel32() -> ctypes.WinDLL:
             ctypes.POINTER(SecurityAttr), wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
         ]
         _kernel32.CreateFileW.restype = wintypes.HANDLE
+        _kernel32.SetFileInformationByHandle.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD,
+        ]
+        _kernel32.SetFileInformationByHandle.restype = wintypes.BOOL
         _kernel32.CreatePipe.argtypes = [
             ctypes.POINTER(wintypes.HANDLE),
             ctypes.POINTER(wintypes.HANDLE),
@@ -2182,7 +2186,7 @@ def _handle_exec_request(stream, header, restricted_token, workspace, stdin_byte
 
 
 def open_runner_write_stream(path: str):
-    """Open a sandbox upload with data-only access and bounded sharing retries."""
+    """Request deletion rights only for files created by this upload."""
     if sys.platform != "win32":
         return open(path, "wb")
 
@@ -2193,32 +2197,53 @@ def open_runner_write_stream(path: str):
         raise ValueError("embedded null character")
     kernel32 = get_kernel32()
     synchronize, share_read_write = 0x00100000, 0x00000003
-    open_always, normal_attributes = 4, 0x00000080
+    create_new, open_existing, normal_attributes = 1, 3, 0x00000080
     invalid_handle = ctypes.c_void_p(-1).value
     delays = (0.02, 0.05, 0.1)
     for attempt in range(len(delays) + 1):
+        created = False
         raw_handle = kernel32.CreateFileW(
             path, const.FILE_WRITE_DATA | synchronize, share_read_write,
-            None, open_always, normal_attributes, None,
+            None, open_existing, normal_attributes, None,
         )
+        if raw_handle == invalid_handle and ctypes.get_last_error() == 2:
+            raw_handle = kernel32.CreateFileW(
+                path, const.FILE_WRITE_DATA | synchronize | const.FILE_DELETE_ACCESS,
+                0, None, create_new, normal_attributes, None,
+            )
+            created = raw_handle != invalid_handle
         if raw_handle != invalid_handle:
             break
         winerror = ctypes.get_last_error()
-        if winerror not in {32, 33} or attempt == len(delays):
+        if winerror not in {32, 33, 80, 183} or attempt == len(delays):
             error = ctypes.WinError(winerror)
             error.filename = path
             raise error
         time.sleep(delays[attempt])
+    fd = None
     try:
         fd = msvcrt.open_osfhandle(raw_handle, os.O_WRONLY | os.O_BINARY | os.O_NOINHERIT)
-    except BaseException:
-        kernel32.CloseHandle(raw_handle)
-        raise
-    try:
+        opened = os.fstat(fd)
+        if (opened.st_nlink != 1 or not os.path.samestat(opened, os.stat(path))
+                or os.path.normcase(os.path.realpath(path)) != os.path.normcase(path)):
+            raise PermissionError("Upload handle does not match the checked path")
         os.ftruncate(fd, 0)
         return os.fdopen(fd, "wb")
-    except BaseException:
-        os.close(fd)
+    except BaseException as exc:
+        try:
+            if created:
+                # FileDispositionInfo applies to the opened object even if the
+                # parent path no longer names the directory we checked.
+                delete = ctypes.c_ubyte(1)
+                if not kernel32.SetFileInformationByHandle(
+                    raw_handle, 4, ctypes.byref(delete), ctypes.sizeof(delete),
+                ):
+                    raise ctypes.WinError(ctypes.get_last_error()) from exc
+        finally:
+            if fd is None:
+                kernel32.CloseHandle(raw_handle)
+            else:
+                os.close(fd)
         raise
 
 
@@ -2233,6 +2258,10 @@ def _handle_write_file_request(stream, header, stdin) -> None:
             raise ConnectionError(
                 f"write_file content size mismatch: got {len(content)} want {size}"
             )
+        from jiuwenbox.supervisor.win_acl import path_through_reparse
+
+        if not Path(path).is_absolute() or path_through_reparse(path):
+            raise PermissionError("Unsafe Windows upload path")
         if mkdir_parents:
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         with open_runner_write_stream(path) as fh:

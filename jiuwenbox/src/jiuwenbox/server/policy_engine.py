@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 
 import yaml
 from jiuwenbox.server.runtime.errors import PolicyValidationError
+from jiuwenbox.server.runtime.windows.write_roots import windows_write_roots
 from jiuwenbox.server.conch_policy import ConchRunAsError, resolve_conch_run_as
 
 from jiuwenbox.logging_config import configure_logging
@@ -45,15 +47,11 @@ class PolicyEngine:
 
     @staticmethod
     def _is_sandbox_internal_path(path: str, workspace_root: str) -> bool:
-        normalized = PurePosixPath(path)
-        workspace = PurePosixPath(workspace_root)
-        return normalized == workspace or normalized.is_relative_to(workspace)
+        return Path(os.path.normpath(path)).is_relative_to(workspace_root)
 
     @staticmethod
     def _is_jiuwenbox_path(path: str) -> bool:
-        normalized = PurePosixPath(path)
-        jiuwenbox_root = PurePosixPath(str(JIUWENBOX_HOME))
-        return normalized == jiuwenbox_root or normalized.is_relative_to(jiuwenbox_root)
+        return Path(os.path.normpath(path)).is_relative_to(JIUWENBOX_HOME)
 
     @classmethod
     def _is_reserved_workspace_path(cls, path: str, workspace_root: str) -> bool:
@@ -132,6 +130,9 @@ class PolicyEngine:
             raise PolicyValidationError("Policy name is required")
 
         self.validate_filesystem_policy(policy.filesystem_policy)
+        if os.name == "nt":
+            # Only the Windows section is host-specific before runtime selection.
+            windows_write_roots(str(SANDBOX_WORKSPACE), policy.windows.filesystem, None)
 
         if policy.network.mode.value == "isolated":
             if self._denies_without_allow_rules(policy.network.egress):
@@ -320,9 +321,12 @@ class PolicyEngine:
     @staticmethod
     def load_policy_from_file(path: str | Path) -> SecurityPolicy:
         """Load a SecurityPolicy from a YAML file."""
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             data = yaml.safe_load(f)
-        return SecurityPolicy.model_validate(data)
+        policy = SecurityPolicy.model_validate(data)
+        if os.name == "nt":
+            windows_write_roots(str(SANDBOX_WORKSPACE), policy.windows.filesystem, None)
+        return policy
 
     def get_sandbox_policy_path(self, sandbox_id: str) -> Path | None:
         """Get the path to a sandbox's resolved policy file."""
