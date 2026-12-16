@@ -595,11 +595,13 @@ class TestHostileArchives:
         ctx = await builder.build(skill)
 
         assert len(_member_keys(ctx, wheel_rel)) == 2
-        gaps = [
-            ef for ef in ctx.excluded_files
-            if ef.relative_path == wheel_rel
-            and ef.reason == "exceeds_total_scan_size"
-        ]
+        gaps = []
+        for ef in ctx.excluded_files:
+            if (
+                ef.relative_path == wheel_rel
+                and ef.reason == "exceeds_total_scan_size"
+            ):
+                gaps.append(ef)
         if count == 2:
             assert gaps == []
         else:
@@ -623,11 +625,13 @@ class TestHostileArchives:
 
         assert f"{wheel_rel}!/a.txt" in ctx.chunks
         assert f"{wheel_rel}!/b.txt" in ctx.chunks
-        gaps = [
-            ef for ef in ctx.excluded_files
-            if ef.relative_path == wheel_rel
-            and ef.reason == "exceeds_total_scan_size"
-        ]
+        gaps = []
+        for ef in ctx.excluded_files:
+            if (
+                ef.relative_path == wheel_rel
+                and ef.reason == "exceeds_total_scan_size"
+            ):
+                gaps.append(ef)
         if not extra:
             assert gaps == []
         else:
@@ -650,11 +654,13 @@ class TestHostileArchives:
 
         ctx = await builder.build(skill)
 
-        gaps = [
-            ef for ef in ctx.excluded_files
-            if ef.relative_path == wheel_rel
-            and ef.reason == "exceeds_total_scan_size"
-        ]
+        gaps = []
+        for ef in ctx.excluded_files:
+            if (
+                ef.relative_path == wheel_rel
+                and ef.reason == "exceeds_total_scan_size"
+            ):
+                gaps.append(ef)
         assert len(gaps) == 1
         assert gaps[0].size_bytes == 18
 

@@ -2211,17 +2211,21 @@ class TestHardFailures:
         result = await scan_skill(tmp_path)
 
         assert result.status == "completed"
-        findings = [
-            f for f in result.risks
-            if f.rule_id == "file_integrity.scan_budget_exceeded"
-            and f.file_path == "bundle.zip"
-        ]
+        findings = []
+        for f in result.risks:
+            if (
+                f.rule_id == "file_integrity.scan_budget_exceeded"
+                and f.file_path == "bundle.zip"
+            ):
+                findings.append(f)
         assert len(findings) == 1
-        events = [
-            event for event in result.audit_log
-            if event.event_type == "file_excluded"
-            and event.payload.get("relative_path") == "bundle.zip"
-        ]
+        events = []
+        for event in result.audit_log:
+            if (
+                event.event_type == "file_excluded"
+                and event.payload.get("relative_path") == "bundle.zip"
+            ):
+                events.append(event)
         assert len(events) == 1
         assert events[0].payload["reason"] == "exceeds_total_scan_size"
         assert events[0].payload["size_bytes"] == 18

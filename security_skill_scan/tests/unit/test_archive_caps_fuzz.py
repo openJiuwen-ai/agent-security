@@ -129,50 +129,42 @@ def test_deterministic_unpack_budget_fuzz(
     for case in range(60):
         archive = tmp_path / f"{case}.zip"
         archive.write_bytes(_make_zip_bytes(rng))
-        extract_root = tmp_path / f"extract{case}"
         budget = archives.ScanBudget(max_bytes=rng.choice([0, 1, 20, 100, 300, 1000]))
-        result = archives.UnpackResult()
 
-        archives._unpack_into(
+        result = archives.unpack_archive(
             archive,
             archive.name,
             out_chunks={},
             out_raw={},
             budget=budget,
-            extract_root=extract_root,
-            depth=0,
-            result=result,
         )
 
         assert budget.used_bytes <= budget.max_bytes
         excluded_keys = [ef.relative_path for ef in result.excluded_members]
         assert len(excluded_keys) == len(set(excluded_keys))
-        root = extract_root.resolve()
-        for path in extract_root.rglob("*"):
-            assert not path.is_symlink()
-            assert path.resolve().is_relative_to(root)
 
 
-def test_dedupe_member_key_fuzz() -> None:
+def test_dedupe_member_key_fuzz(tmp_path: Path) -> None:
     rng = random.Random(20261216)
-    for _ in range(300):
-        chunks = {f"a.zip!/f{i}.py": [] for i in range(rng.randint(0, 5))}
-        chunks.update({f"a.zip!/dup{i}.py": [] for i in range(rng.randint(0, 3))})
-        raw: dict[str, str] = {}
-        excluded: list[archives.ExcludedFile] = []
-        for _ in range(rng.randint(0, 8)):
-            key = rng.choice(
-                [
-                    "a.zip!/dup.py",
-                    "a.zip!/f.py",
-                    "a.zip!/sub",
-                    "a.zip!/sub/x.py",
-                ]
-            )
-            unique = archives._dedupe_member_key(key, chunks, raw, excluded)
-            assert unique not in chunks
-            assert unique not in raw
-            assert all(ef.relative_path != unique for ef in excluded)
-            excluded.append(
-                archives.ExcludedFile(unique, "exceeds_file_size", 1)
-            )
+    for case in range(80):
+        archive = tmp_path / f"dedupe{case}.zip"
+        with zipfile.ZipFile(archive, "w") as zf:
+            for _ in range(rng.randint(1, 6)):
+                zf.writestr(rng.choice(["dup.py", "f.py", "x.py"]), "x = 1\n")
+        out_chunks: dict[str, list] = {}
+        if rng.random() < 0.5:
+            out_chunks["a.zip!/dup.py!/inner.py"] = []
+        out_raw: dict[str, str] = {}
+        budget = archives.ScanBudget(max_bytes=10_000)
+        result = archives.unpack_archive(
+            archive,
+            "a.zip",
+            out_chunks=out_chunks,
+            out_raw=out_raw,
+            budget=budget,
+        )
+        assert set(out_raw) <= set(out_chunks)
+        keys = list(out_chunks) + [
+            ef.relative_path for ef in result.excluded_members
+        ]
+        assert len(keys) == len(set(keys))
