@@ -26,8 +26,8 @@ Five gaps are reported:
   4. File too large — a declaration document, ordinary code/text file or
      archive member above the per-file size cap.  Direct high-severity
      finding (``file_integrity.file_size_exceeded``, confidence 0.6).
-  5. Scan budget exceeded — a file that did not fit in the cumulative scan
-     budget.  Direct high-severity finding
+  5. Scan budget exceeded — a file or archive remainder that did not fit in
+     the cumulative scan budget.  Direct high-severity finding
      (``file_integrity.scan_budget_exceeded``, confidence 0.6).
 
 All five read only metadata already collected in ``ctx.files`` and

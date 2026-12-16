@@ -2038,6 +2038,43 @@ class TestHardFailures:
         assert len(excluded_payloads) == 1
         assert excluded_payloads[0]["reason"] == "exceeds_file_size"
 
+    async def test_archive_budget_cap_completes_with_high_finding(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import security_skill_scan.readers._archives as archives
+
+        monkeypatch.setattr(archives, "MAX_ARCHIVE_TOTAL_BYTES", 250)
+        monkeypatch.setattr(
+            "security_skill_scan.core.orchestrator.load_config",
+            lambda: (_ for _ in ()).throw(RuntimeError("no LLM in unit test")),
+        )
+        (tmp_path / "SKILL.md").write_text("# demo\n", encoding="utf-8")
+        with zipfile.ZipFile(tmp_path / "bundle.zip", "w") as zf:
+            zf.writestr("a.txt", "A" * 200)
+            zf.writestr("b.txt", "B" * 200)
+
+        result = await scan_skill(tmp_path)
+
+        assert result.status == "completed"
+        assert result.error is None
+        budget_findings = []
+        for finding in result.risks:
+            if finding.rule_id == "file_integrity.scan_budget_exceeded":
+                budget_findings.append(finding)
+        assert len(budget_findings) == 1
+        assert budget_findings[0].severity == "high"
+        assert budget_findings[0].file_path == "bundle.zip"
+        excluded_payloads = []
+        for event in result.audit_log:
+            if (
+                event.event_type == "file_excluded"
+                and event.payload.get("relative_path") == "bundle.zip"
+            ):
+                excluded_payloads.append(event.payload)
+        assert len(excluded_payloads) == 1
+        assert excluded_payloads[0]["reason"] == "exceeds_total_scan_size"
+        assert excluded_payloads[0]["size_bytes"] == 200
+
     async def test_a_symlink_declaration_is_failed_as_unscannable(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

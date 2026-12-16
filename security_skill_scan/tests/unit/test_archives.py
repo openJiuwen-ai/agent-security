@@ -428,6 +428,13 @@ class TestHostileArchives:
 
         assert len(_member_keys(ctx, "dist/bomb-1.0-py3-none-any.whl")) == 2
         assert any("member" in w.lower() for w in ctx.warnings)
+        budget_gaps = []
+        for ef in ctx.excluded_files:
+            if ef.reason == "exceeds_total_scan_size":
+                budget_gaps.append(ef)
+        assert len(budget_gaps) == 1
+        assert budget_gaps[0].relative_path == "dist/bomb-1.0-py3-none-any.whl"
+        assert budget_gaps[0].size_bytes == 48
 
     async def test_total_uncompressed_size_bomb_is_capped(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -444,6 +451,36 @@ class TestHostileArchives:
 
         assert len(_member_keys(ctx, "dist/bomb-1.0-py3-none-any.whl")) == 1
         assert any("size" in w.lower() or "byte" in w.lower() for w in ctx.warnings)
+        budget_gaps = []
+        for ef in ctx.excluded_files:
+            if ef.reason == "exceeds_total_scan_size":
+                budget_gaps.append(ef)
+        assert len(budget_gaps) == 1
+        assert budget_gaps[0].relative_path == "dist/bomb-1.0-py3-none-any.whl"
+        assert budget_gaps[0].size_bytes == 800
+
+    async def test_archive_members_stopped_by_scan_budget_are_reported(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(SkillContextBuilder, "MAX_TOTAL_SCAN_SIZE", 800)
+        builder = SkillContextBuilder()
+        skill = _make_skill(tmp_path)
+        _write_wheel(
+            skill / "dist" / "budget-1.0-py3-none-any.whl",
+            {"pkg/a.txt": "A" * 400, "pkg/b.txt": "B" * 400},
+        )
+
+        ctx = await builder.build(skill)
+
+        assert "dist/budget-1.0-py3-none-any.whl!/pkg/a.txt" in ctx.chunks
+        assert "dist/budget-1.0-py3-none-any.whl!/pkg/b.txt" not in ctx.chunks
+        budget_gaps = []
+        for ef in ctx.excluded_files:
+            if ef.reason == "exceeds_total_scan_size":
+                budget_gaps.append(ef)
+        assert len(budget_gaps) == 1
+        assert budget_gaps[0].relative_path == "dist/budget-1.0-py3-none-any.whl"
+        assert budget_gaps[0].size_bytes == 400
 
     async def test_oversized_single_member_is_skipped(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

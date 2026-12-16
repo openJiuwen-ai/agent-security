@@ -128,7 +128,7 @@ class UnpackResult:
     """``(archive_rel, size)`` of archives too deeply nested to unpack."""
 
     excluded_members: list[ExcludedFile] = field(default_factory=list)
-    """Scannable members skipped without content because of the size cap."""
+    """Members left unscanned by a size, budget or member-count cap."""
 
     hard_failure: str | None = None
     """Set when members could not be read, so the scan must be reported failed."""
@@ -239,14 +239,18 @@ def _unpack_into(
     root = extract_root.resolve()
     with zf:
         infos = zf.infolist()
+        inspected = infos[:MAX_ARCHIVE_MEMBERS]
         if len(infos) > MAX_ARCHIVE_MEMBERS:
             result.warnings.append(
                 f"{archive_rel}: holds {len(infos)} members; only the first "
                 f"{MAX_ARCHIVE_MEMBERS} are inspected"
             )
+            _record_unscanned_archive_members(
+                infos[MAX_ARCHIVE_MEMBERS:], archive_rel, result
+            )
 
         declared_total = 0
-        for info in infos[:MAX_ARCHIVE_MEMBERS]:
+        for idx, info in enumerate(inspected):
             target = _member_target(info, archive_rel, root, result.warnings)
             if target is None:
                 continue
@@ -272,12 +276,18 @@ def _unpack_into(
                     f"{archive_rel}: stopped unpacking — {declared_total} uncompressed bytes "
                     f"reached the {MAX_ARCHIVE_TOTAL_BYTES} byte cap"
                 )
+                _record_unscanned_archive_members(
+                    inspected[idx:], archive_rel, result
+                )
                 break
 
             if not budget.can_admit(size):
                 result.warnings.append(
                     f"{archive_rel}: stopped unpacking — remaining members exceed the "
                     "total scan size budget"
+                )
+                _record_unscanned_archive_members(
+                    inspected[idx:], archive_rel, result
                 )
                 break
 
@@ -344,6 +354,22 @@ def _unpack_into(
                     out_raw=out_raw,
                 ):
                     result.hard_failure = "archive_member_read_failed"
+
+
+def _record_unscanned_archive_members(
+    infos: list[zipfile.ZipInfo],
+    archive_rel: str,
+    result: UnpackResult,
+) -> None:
+    """Record one coverage-gap entry for members a cap left unread."""
+    remaining_bytes = 0
+    for info in infos:
+        remaining_bytes += info.file_size
+    if remaining_bytes <= 0:
+        return
+    result.excluded_members.append(
+        ExcludedFile(archive_rel, "exceeds_total_scan_size", remaining_bytes)
+    )
 
 
 def _member_target(
