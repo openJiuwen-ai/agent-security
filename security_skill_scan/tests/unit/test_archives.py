@@ -461,6 +461,13 @@ class TestHostileArchives:
         assert "dist/bomb-1.0-py3-none-any.whl!/pkg/small.txt" in ctx.chunks
         assert "dist/bomb-1.0-py3-none-any.whl!/pkg/big.txt" not in ctx.chunks
         assert any("big.txt" in w for w in ctx.warnings)
+        excluded = []
+        for ef in ctx.excluded_files:
+            if ef.relative_path == "dist/bomb-1.0-py3-none-any.whl!/pkg/big.txt":
+                excluded.append(ef)
+        assert len(excluded) == 1
+        assert excluded[0].reason == "exceeds_file_size"
+        assert excluded[0].size_bytes == 500
 
     async def test_nested_archive_is_not_chunked_as_text(self, tmp_path: Path):
         """A container is descended into, not scanned as garbled binary."""

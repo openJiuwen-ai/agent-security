@@ -421,8 +421,8 @@ class TestFailedScanResult:
     async def test_oversized_skill_md_is_failed_and_reported_over_rest(
         self, client: httpx.AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """TC-ZP-202: oversized SKILL.md fails, keeps the file_excluded trace
-        and exposes the coverage-gap finding through REST GET."""
+        # TC-ZP-202: oversized SKILL.md fails, keeps the file_excluded trace
+        # and exposes the coverage-gap finding through REST GET.
         monkeypatch.setattr(SkillContextBuilder, "MAX_TEXT_FILE_SIZE", 64)
         monkeypatch.setattr(
             "security_skill_scan.core.orchestrator.load_config",

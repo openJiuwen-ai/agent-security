@@ -30,7 +30,7 @@ import zlib
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
-from security_skill_scan.core.types import FileChunk
+from security_skill_scan.core.types import ExcludedFile, FileChunk
 from security_skill_scan.readers._chunking import _add_chunks_for_file
 from security_skill_scan.readers._extensions import (
     CODE_EXTENSIONS,
@@ -126,6 +126,9 @@ class UnpackResult:
 
     depth_exceeded: list[tuple[str, int]] = field(default_factory=list)
     """``(archive_rel, size)`` of archives too deeply nested to unpack."""
+
+    excluded_members: list[ExcludedFile] = field(default_factory=list)
+    """Scannable members skipped without content because of the size cap."""
 
     hard_failure: str | None = None
     """Set when members could not be read, so the scan must be reported failed."""
@@ -251,6 +254,13 @@ def _unpack_into(
 
             size = info.file_size
             if size > MAX_ARCHIVE_MEMBER_BYTES:
+                result.excluded_members.append(
+                    ExcludedFile(
+                        f"{archive_rel}{ARCHIVE_MEMBER_SEPARATOR}{member_rel}",
+                        "exceeds_file_size",
+                        size,
+                    )
+                )
                 result.warnings.append(
                     f"{archive_rel}: skipped member {info.filename!r} "
                     f"({size} bytes > {MAX_ARCHIVE_MEMBER_BYTES})"
@@ -322,6 +332,7 @@ def _unpack_into(
                 )
                 result.warnings.extend(nested.warnings)
                 result.depth_exceeded.extend(nested.depth_exceeded)
+                result.excluded_members.extend(nested.excluded_members)
                 if nested.hard_failure is not None:
                     result.hard_failure = nested.hard_failure
             else:

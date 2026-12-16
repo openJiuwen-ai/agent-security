@@ -419,6 +419,7 @@ class SkillContextBuilder:
                         ExcludedFile(rel, unpacked.hard_failure, 0)
                     )
                 warnings.extend(unpacked.warnings)
+                excluded_files.extend(unpacked.excluded_members)
                 for deep_rel, deep_size in unpacked.depth_exceeded:
                     excluded_files.append(
                         ExcludedFile(deep_rel, "nested_archive_depth_exceeded", deep_size)

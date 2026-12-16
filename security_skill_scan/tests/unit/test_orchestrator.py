@@ -1962,11 +1962,13 @@ class TestHardFailures:
         assert len(hits) == 1
         assert hits[0].severity == "high"
         assert hits[0].file_path == "big.py"
-        excluded = [
-            e for e in result.audit_log
-            if e.event_type == "file_excluded"
-            and e.payload.get("relative_path") == "big.py"
-        ]
+        excluded = []
+        for event in result.audit_log:
+            if (
+                event.event_type == "file_excluded"
+                and event.payload.get("relative_path") == "big.py"
+            ):
+                excluded.append(event)
         assert len(excluded) == 1
         assert excluded[0].payload["reason"] == "exceeds_file_size"
 
@@ -1998,6 +2000,62 @@ class TestHardFailures:
             and e.payload.get("error_type") == "ScanIncomplete"
             for e in result.audit_log
         )
+
+    async def test_an_oversized_archive_member_completes_with_high_finding(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import security_skill_scan.readers._archives as archives
+
+        monkeypatch.setattr(archives, "MAX_ARCHIVE_MEMBER_BYTES", 100)
+        monkeypatch.setattr(
+            "security_skill_scan.core.orchestrator.load_config",
+            lambda: (_ for _ in ()).throw(RuntimeError("no LLM in unit test")),
+        )
+        (tmp_path / "SKILL.md").write_text("# demo\n", encoding="utf-8")
+        with zipfile.ZipFile(tmp_path / "bundle.zip", "w") as zf:
+            zf.writestr("payload.py", "x = 1\n" * 100)
+
+        result = await scan_skill(tmp_path)
+
+        assert result.status == "completed"
+        assert result.error is None
+        expected_path = "bundle.zip!/payload.py"
+        finding_paths = []
+        for finding in result.risks:
+            if (
+                finding.rule_id == "file_integrity.file_size_exceeded"
+                and finding.severity == "high"
+            ):
+                finding_paths.append(finding.file_path)
+        assert finding_paths == [expected_path]
+        excluded_payloads = []
+        for event in result.audit_log:
+            if (
+                event.event_type == "file_excluded"
+                and event.payload.get("relative_path") == expected_path
+            ):
+                excluded_payloads.append(event.payload)
+        assert len(excluded_payloads) == 1
+        assert excluded_payloads[0]["reason"] == "exceeds_file_size"
+
+    async def test_a_symlink_declaration_is_failed_as_unscannable(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "security_skill_scan.core.orchestrator.load_config",
+            lambda: (_ for _ in ()).throw(RuntimeError("no LLM in unit test")),
+        )
+        outside = tmp_path / "outside.md"
+        outside.write_text("# outside\n", encoding="utf-8")
+        skill = tmp_path / "skill"
+        skill.mkdir()
+        (skill / "SKILL.md").symlink_to(outside)
+
+        result = await scan_skill(skill)
+
+        assert result.status == "failed"
+        assert result.error is not None
+        assert "declaration_unscannable: SKILL.md (symlink_escape)" in result.error
 
     async def test_an_oversized_package_readme_completes_with_high_finding(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

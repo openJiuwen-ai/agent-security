@@ -9,7 +9,7 @@ target's behaviour.  Content-level risks are the other stages' job:
 (prompts carry the detection items), and ``llm_tp4`` cross-checks the
 declaration against the code.
 
-Four gaps are reported:
+Five gaps are reported:
 
   1. Symlink escape — a symlink whose target resolves outside the target
      directory.  The content behind it is never read, so no content
@@ -23,11 +23,14 @@ Four gaps are reported:
   3. Nested archive depth — an archive nested past the unpack limit,
      whose content therefore stays unread.  Direct high-severity finding
      (``file_integrity.nested_archive_depth``, confidence 0.6).
-  4. File too large — a declaration document or ordinary code/text file
-     above the per-file size cap.  Direct high-severity finding
-     (``file_integrity.file_size_exceeded``, confidence 0.6).
+  4. File too large — a declaration document, ordinary code/text file or
+     archive member above the per-file size cap.  Direct high-severity
+     finding (``file_integrity.file_size_exceeded``, confidence 0.6).
+  5. Scan budget exceeded — a file that did not fit in the cumulative scan
+     budget.  Direct high-severity finding
+     (``file_integrity.scan_budget_exceeded``, confidence 0.6).
 
-All four read only metadata already collected in ``ctx.files`` and
+All five read only metadata already collected in ``ctx.files`` and
 ``ctx.excluded_files``; neither path re-stats the filesystem.  A file that
 is *both* an escaping symlink and an unknown extension is reported once,
 as the (more severe) symlink escape, so the report does not double-count
