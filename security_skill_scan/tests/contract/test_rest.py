@@ -28,6 +28,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport
 from security_skill_scan.api import create_app
 from security_skill_scan.api.registry import ScanEntry
+from security_skill_scan.core.context import SkillContextBuilder
 from security_skill_scan.core.types import ScanResult
 
 # Path to the example clean skill (used as a valid scan target)
@@ -416,6 +417,52 @@ class TestDeleteScan:
 
 class TestFailedScanResult:
     """A failed scan must be distinguishable from a clean scan."""
+
+    async def test_oversized_skill_md_is_failed_and_reported_over_rest(
+        self, client: httpx.AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """TC-ZP-202: oversized SKILL.md fails, keeps the file_excluded trace
+        and exposes the coverage-gap finding through REST GET."""
+        monkeypatch.setattr(SkillContextBuilder, "MAX_TEXT_FILE_SIZE", 64)
+        monkeypatch.setattr(
+            "security_skill_scan.core.orchestrator.load_config",
+            lambda: (_ for _ in ()).throw(RuntimeError("no LLM in contract test")),
+        )
+        target = tmp_path / "skill"
+        target.mkdir()
+        (target / "SKILL.md").write_text("x" * 200, encoding="utf-8")
+        (target / "tool.py").write_text("x = 1\n", encoding="utf-8")
+
+        create_resp = await _post_target(client, "/scans", target)
+        assert create_resp.status_code == 202
+        scan_id = create_resp.json()["scan_id"]
+
+        body: dict[str, object] = {}
+        for _ in range(600):
+            body = (await client.get(f"/scans/{scan_id}")).json()
+            if body.get("status") in ("completed", "failed"):
+                break
+            await asyncio.sleep(0.05)
+
+        assert body["status"] == "failed"
+        assert "SKILL.md" in str(body["error"])
+        assert "exceeds_file_size" in str(body["error"])
+        risks = body["risks"]
+        assert isinstance(risks, list)
+        assert any(
+            risk["rule_id"] == "file_integrity.file_size_exceeded"
+            and risk["severity"] == "high"
+            and risk["file_path"] == "SKILL.md"
+            for risk in risks
+        )
+        audit_log = body["audit_log"]
+        assert isinstance(audit_log, list)
+        assert any(
+            event["event_type"] == "file_excluded"
+            and event["payload"].get("relative_path") == "SKILL.md"
+            and event["payload"].get("reason") == "exceeds_file_size"
+            for event in audit_log
+        )
 
     async def test_failed_status_is_serialised(
         self, app: FastAPI, client: httpx.AsyncClient

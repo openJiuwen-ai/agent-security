@@ -67,6 +67,7 @@ class TestTheStageKeepsOnlyCoverageGaps:
         assert 'rule_id="file_integrity.unknown_extension"' in source
         assert 'rule_id="file_integrity.nested_archive_depth"' in source
         assert 'rule_id="file_integrity.scan_budget_exceeded"' in source
+        assert 'rule_id="file_integrity.file_size_exceeded"' in source
         for moved in (
             "wheel_pth_hook",
             "package_entry_point",

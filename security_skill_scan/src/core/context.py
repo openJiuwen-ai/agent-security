@@ -4,7 +4,8 @@ and produces a fully populated ``SkillContext`` (§10.4).
 Responsibilities:
   1. Walk the directory tree, classify files by extension.
   2. Detect symlink escape attempts (defense).
-  3. Enforce total (100 MB) scan size limit; track excluded files.
+  3. Enforce per-file (10 MB) and total (100 MB) scan size limits; track
+     excluded files.
   4. Special-case the declaration document (``SKILL.md`` for a skill target,
      ``README.md`` for a package target) as raw content plus a synthetic text
      chunk.
@@ -64,9 +65,9 @@ class SkillContextBuilder:
     """
 
     MAX_TEXT_FILE_SIZE: int = 10_000_000
-    """Maximum per-file size (10 MB) — a safety net; chunking normally
-    handles large files so this limit is only reached for truly enormous
-    single files."""
+    """Maximum per-file size (10 MB) — a safety net for declaration
+    documents and ordinary code/text files.  Larger files stay metadata-only
+    and are recorded in ``excluded_files`` as ``exceeds_file_size``."""
 
     MAX_TOTAL_SCAN_SIZE: int = 100_000_000
     """Cumulative limit (100 MB) — once total scanned bytes exceeds this,
@@ -360,6 +361,9 @@ class SkillContextBuilder:
 
             # ── 3. Extension-based content processing ──
             if ext in CODE_EXTENSIONS:
+                if size > self.MAX_TEXT_FILE_SIZE:
+                    excluded_files.append(ExcludedFile(rel, "exceeds_file_size", size))
+                    continue
                 if total_bytes + size > self.MAX_TOTAL_SCAN_SIZE:
                     excluded_files.append(ExcludedFile(rel, "exceeds_total_scan_size", size))
                     continue
@@ -377,6 +381,9 @@ class SkillContextBuilder:
                 total_bytes += size
 
             elif ext in TEXT_EXTENSIONS:
+                if size > self.MAX_TEXT_FILE_SIZE:
+                    excluded_files.append(ExcludedFile(rel, "exceeds_file_size", size))
+                    continue
                 if total_bytes + size > self.MAX_TOTAL_SCAN_SIZE:
                     excluded_files.append(ExcludedFile(rel, "exceeds_total_scan_size", size))
                     continue

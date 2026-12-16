@@ -30,6 +30,7 @@ import security_skill_scan
 import security_skill_scan.entrypoints as entrypoints_pkg
 from security_skill_scan.audit.emitter import AuditEmitter
 from security_skill_scan.audit.subscribers import AuditSubscriber, SyncCallback
+from security_skill_scan.core.context import SkillContextBuilder
 from security_skill_scan.core.errors import FlowValidationError
 from security_skill_scan.core.flow import FlowConfig, FlowStageEntry
 from security_skill_scan.core.orchestrator import (
@@ -1937,3 +1938,86 @@ class TestHardFailures:
         assert result.status == "failed"
         assert result.error is not None
         assert "archive_member_read_failed" in result.error
+
+    async def test_an_oversized_ordinary_file_completes_with_high_finding(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(SkillContextBuilder, "MAX_TEXT_FILE_SIZE", 64)
+        monkeypatch.setattr(
+            "security_skill_scan.core.orchestrator.load_config",
+            lambda: (_ for _ in ()).throw(RuntimeError("no LLM in unit test")),
+        )
+        (tmp_path / "SKILL.md").write_text("# demo\n", encoding="utf-8")
+        (tmp_path / "big.py").write_text("x = 1\n" * 100, encoding="utf-8")
+        (tmp_path / "small.py").write_text("y = 2\n", encoding="utf-8")
+
+        result = await scan_skill(tmp_path)
+
+        assert result.status == "completed"
+        assert result.error is None
+        hits = [
+            f for f in result.risks
+            if f.rule_id == "file_integrity.file_size_exceeded"
+        ]
+        assert len(hits) == 1
+        assert hits[0].severity == "high"
+        assert hits[0].file_path == "big.py"
+        excluded = [
+            e for e in result.audit_log
+            if e.event_type == "file_excluded"
+            and e.payload.get("relative_path") == "big.py"
+        ]
+        assert len(excluded) == 1
+        assert excluded[0].payload["reason"] == "exceeds_file_size"
+
+    async def test_an_oversized_skill_md_fails_the_scan(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(SkillContextBuilder, "MAX_TEXT_FILE_SIZE", 64)
+        monkeypatch.setattr(
+            "security_skill_scan.core.orchestrator.load_config",
+            lambda: (_ for _ in ()).throw(RuntimeError("no LLM in unit test")),
+        )
+        (tmp_path / "SKILL.md").write_text("x" * 200, encoding="utf-8")
+        (tmp_path / "tool.py").write_text("x = 1\n", encoding="utf-8")
+
+        result = await scan_skill(tmp_path)
+
+        assert result.status == "failed"
+        assert result.error is not None
+        assert "SKILL.md" in result.error
+        assert "exceeds_file_size" in result.error
+        assert any(
+            f.rule_id == "file_integrity.file_size_exceeded"
+            and f.severity == "high"
+            and f.file_path == "SKILL.md"
+            for f in result.risks
+        )
+        assert any(
+            e.event_type == "scan_failed"
+            and e.payload.get("error_type") == "ScanIncomplete"
+            for e in result.audit_log
+        )
+
+    async def test_an_oversized_package_readme_completes_with_high_finding(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(SkillContextBuilder, "MAX_TEXT_FILE_SIZE", 64)
+        monkeypatch.setattr(
+            "security_skill_scan.core.orchestrator.load_config",
+            lambda: (_ for _ in ()).throw(RuntimeError("no LLM in unit test")),
+        )
+        (tmp_path / "README.md").write_text("x" * 200, encoding="utf-8")
+        (tmp_path / "tool.py").write_text("x = 1\n", encoding="utf-8")
+
+        result = await scan_package(tmp_path)
+
+        assert result.status == "completed"
+        assert result.error is None
+        hits = [
+            f for f in result.risks
+            if f.rule_id == "file_integrity.file_size_exceeded"
+        ]
+        assert len(hits) == 1
+        assert hits[0].severity == "high"
+        assert hits[0].file_path == "README.md"

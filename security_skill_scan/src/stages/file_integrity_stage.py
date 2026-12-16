@@ -9,7 +9,7 @@ target's behaviour.  Content-level risks are the other stages' job:
 (prompts carry the detection items), and ``llm_tp4`` cross-checks the
 declaration against the code.
 
-Three gaps are reported:
+Four gaps are reported:
 
   1. Symlink escape — a symlink whose target resolves outside the target
      directory.  The content behind it is never read, so no content
@@ -23,8 +23,11 @@ Three gaps are reported:
   3. Nested archive depth — an archive nested past the unpack limit,
      whose content therefore stays unread.  Direct high-severity finding
      (``file_integrity.nested_archive_depth``, confidence 0.6).
+  4. File too large — a declaration document or ordinary code/text file
+     above the per-file size cap.  Direct high-severity finding
+     (``file_integrity.file_size_exceeded``, confidence 0.6).
 
-All three read only metadata already collected in ``ctx.files`` and
+All four read only metadata already collected in ``ctx.files`` and
 ``ctx.excluded_files``; neither path re-stats the filesystem.  A file that
 is *both* an escaping symlink and an unknown extension is reported once,
 as the (more severe) symlink escape, so the report does not double-count
@@ -84,6 +87,8 @@ class FileIntegrityStage(SyncStage):
             (low, 0.3)
           - an archive nested past the depth limit →
             ``file_integrity.nested_archive_depth`` (high, 0.6)
+          - an excluded file above the per-file size cap →
+            ``file_integrity.file_size_exceeded`` (high, 0.6)
 
         An escaping symlink is reported only as a symlink escape, never
         additionally as an unknown extension, so a single file never yields
@@ -157,12 +162,12 @@ class FileIntegrityStage(SyncStage):
     def _unscanned_content_findings(self, ctx: SkillContext) -> list[Finding]:
         """Report content the context builder never read.
 
-        Two exclusion reasons mean "bytes exist but were not scanned": an
-        archive nested below the depth limit, and a file that did not fit in
-        the total scan budget (nested archives expand while counting).  Both
-        are reported rather than dropped — the same direct-verdict treatment a
-        symlink escape gets, because in all three cases the scanner never saw
-        the bytes that will run.
+        Exclusion reasons mean "bytes exist but were not scanned": a file
+        above the per-file capacity, an archive nested below the depth limit,
+        or a file that did not fit in the total scan budget (nested archives
+        expand while counting).  Each is reported rather than dropped — the
+        same direct-verdict treatment a symlink escape gets, because in all
+        cases the scanner never saw the bytes that will run.
         """
         findings: list[Finding] = []
         for excluded in ctx.excluded_files:
@@ -183,6 +188,27 @@ class FileIntegrityStage(SyncStage):
                             "behind it is never scanned"
                         ),
                         category=category_for_rule("file_integrity.nested_archive_depth"),
+                        stage=self.name,
+                    )
+                )
+            elif excluded.reason == "exceeds_file_size":
+                findings.append(
+                    Finding(
+                        rule_id="file_integrity.file_size_exceeded",
+                        severity="high",
+                        confidence=0.6,
+                        file_path=excluded.relative_path,
+                        evidence=(
+                            f"{excluded.relative_path}: exceeds the per-file "
+                            f"size limit ({excluded.size_bytes} bytes) — "
+                            f"content never scanned"
+                        ),
+                        risk_point=(
+                            "Content exceeded the per-file size limit and was "
+                            "never scanned; an oversized payload would pass "
+                            "unnoticed"
+                        ),
+                        category=category_for_rule("file_integrity.file_size_exceeded"),
                         stage=self.name,
                     )
                 )

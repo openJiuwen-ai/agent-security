@@ -451,6 +451,50 @@ class TestSizeLimits:
         assert excluded.reason == "exceeds_file_size"
         assert excluded.size_bytes == 100
 
+    async def test_oversized_readme_is_excluded_but_other_files_continue(
+        self, builder: SkillContextBuilder, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """README.md is an ordinary text file for size-limit purposes."""
+        monkeypatch.setattr(SkillContextBuilder, "MAX_TEXT_FILE_SIZE", 32)
+        pkg = tmp_path / "pkg"
+        pkg.mkdir()
+        (pkg / "README.md").write_text("x" * 100)
+        (pkg / "tool.py").write_text("x = 1\n")
+
+        ctx = await builder.build(pkg, declaration_doc="README.md")
+
+        assert "README.md" not in ctx.raw_files
+        assert "README.md" not in ctx.chunks
+        excluded = next(ef for ef in ctx.excluded_files if ef.relative_path == "README.md")
+        assert excluded.reason == "exceeds_file_size"
+        assert excluded.size_bytes == 100
+        assert "tool.py" in ctx.chunks
+
+    @pytest.mark.parametrize("name", ["big.py", "big.md"])
+    async def test_oversized_ordinary_file_is_excluded_and_others_continue(
+        self,
+        builder: SkillContextBuilder,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        name: str,
+    ):
+        monkeypatch.setattr(SkillContextBuilder, "MAX_TEXT_FILE_SIZE", 32)
+        skill = tmp_path / "skill"
+        skill.mkdir()
+        (skill / "SKILL.md").write_text("# x\n")
+        (skill / name).write_text("x" * 100)
+        (skill / "small.py").write_text("x = 1\n")
+
+        ctx = await builder.build(skill)
+
+        assert name not in ctx.chunks
+        assert name not in ctx.raw_files
+        excluded = next(ef for ef in ctx.excluded_files if ef.relative_path == name)
+        assert excluded.reason == "exceeds_file_size"
+        assert excluded.size_bytes == 100
+        assert "small.py" in ctx.chunks
+        assert "SKILL.md" in ctx.chunks
+
     async def test_declaration_bytes_count_toward_total_budget(
         self, builder: SkillContextBuilder, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):

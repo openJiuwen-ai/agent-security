@@ -485,6 +485,17 @@ async def _scan(
         for ef in ctx.excluded_files:
             if ef.reason in _HARD_FAILURE_REASONS:
                 failures.append(f"unreadable: {ef.relative_path} ({ef.reason})")
+            elif (
+                target_kind == TARGET_KIND_SKILL
+                and ef.relative_path == declaration_doc
+            ):
+                # A skill's declaration document is mandatory: if it could
+                # not be scanned (oversized, symlink escape, ...), the scan
+                # must not report completed.  Ordinary files and a package's
+                # README.md stay coverage findings without failing.
+                failures.append(
+                    f"declaration_unscannable: {ef.relative_path} ({ef.reason})"
+                )
         # A declaration doc can be recorded twice (declaration read + walk);
         # keep the public error text free of duplicates.
         failures = list(dict.fromkeys(failures))
