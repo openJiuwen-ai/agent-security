@@ -284,7 +284,7 @@ class ThreatAnalysisPipeline:
                 )
                 if report is not None:
                     reports.append(report)
-            except TimeoutError:
+            except (TimeoutError, asyncio.TimeoutError):
                 logger.warning(
                     "auth 模式检测超时,按默认策略返回: "
                     "module_name=%s, timeout=%ss",
