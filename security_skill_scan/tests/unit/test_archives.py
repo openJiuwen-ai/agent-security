@@ -506,6 +506,55 @@ class TestHostileArchives:
         assert excluded[0].reason == "exceeds_file_size"
         assert excluded[0].size_bytes == 500
 
+    async def test_duplicate_oversized_members_get_distinct_keys(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(f"{ARCHIVES_MODULE}.MAX_ARCHIVE_MEMBER_BYTES", 100)
+        builder = SkillContextBuilder()
+        skill = _make_skill(tmp_path)
+        wheel = skill / "dist" / "bomb-1.0-py3-none-any.whl"
+        wheel.parent.mkdir(parents=True, exist_ok=True)
+        with pytest.warns(UserWarning, match="Duplicate name"):
+            with zipfile.ZipFile(wheel, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("pkg/big.txt", "B" * 500)
+                zf.writestr("pkg/big.txt", "C" * 600)
+
+        ctx = await builder.build(skill)
+
+        base = "dist/bomb-1.0-py3-none-any.whl!/pkg/big.txt"
+        excluded = []
+        for ef in ctx.excluded_files:
+            if ef.reason == "exceeds_file_size":
+                excluded.append(ef)
+        assert [ef.relative_path for ef in excluded] == [
+            base,
+            f"{base} (duplicate 2)",
+        ]
+        assert [ef.size_bytes for ef in excluded] == [500, 600]
+
+    async def test_oversized_member_reserves_key_for_duplicate_sibling(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(f"{ARCHIVES_MODULE}.MAX_ARCHIVE_MEMBER_BYTES", 100)
+        builder = SkillContextBuilder()
+        skill = _make_skill(tmp_path)
+        wheel = skill / "dist" / "bomb-1.0-py3-none-any.whl"
+        wheel.parent.mkdir(parents=True, exist_ok=True)
+        with pytest.warns(UserWarning, match="Duplicate name"):
+            with zipfile.ZipFile(wheel, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("pkg/big.txt", "B" * 500)
+                zf.writestr("pkg/big.txt", "small")
+
+        ctx = await builder.build(skill)
+
+        base = "dist/bomb-1.0-py3-none-any.whl!/pkg/big.txt"
+        excluded = []
+        for ef in ctx.excluded_files:
+            if ef.reason == "exceeds_file_size":
+                excluded.append(ef)
+        assert [ef.relative_path for ef in excluded] == [base]
+        assert f"{base} (duplicate 2)" in ctx.chunks
+
     async def test_nested_archive_is_not_chunked_as_text(self, tmp_path: Path):
         """A container is descended into, not scanned as garbled binary."""
         builder = SkillContextBuilder()

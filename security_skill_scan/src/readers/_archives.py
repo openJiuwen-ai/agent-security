@@ -258,12 +258,17 @@ def _unpack_into(
 
             size = info.file_size
             if size > MAX_ARCHIVE_MEMBER_BYTES:
-                result.excluded_members.append(
-                    ExcludedFile(
-                        f"{archive_rel}{ARCHIVE_MEMBER_SEPARATOR}{member_rel}",
-                        "exceeds_file_size",
-                        size,
+                member_key = f"{archive_rel}{ARCHIVE_MEMBER_SEPARATOR}{member_rel}"
+                unique_key = _dedupe_member_key(
+                    member_key, out_chunks, out_raw, result.excluded_members
+                )
+                if unique_key != member_key:
+                    result.warnings.append(
+                        f"{archive_rel}: duplicate member {member_rel!r} kept as "
+                        f"{unique_key!r}"
                     )
+                result.excluded_members.append(
+                    ExcludedFile(unique_key, "exceeds_file_size", size)
                 )
                 result.warnings.append(
                     f"{archive_rel}: skipped member {info.filename!r} "
@@ -321,7 +326,9 @@ def _unpack_into(
             # earlier chunks would let an attacker hide malicious content in
             # the first copy while the report shows the benign second one, so
             # keep every copy under a distinct key.
-            unique_key = _dedupe_member_key(nested_key, out_chunks, out_raw)
+            unique_key = _dedupe_member_key(
+                nested_key, out_chunks, out_raw, result.excluded_members
+            )
             if unique_key != nested_key:
                 result.warnings.append(
                     f"{archive_rel}: duplicate member {member_rel!r} kept as "
@@ -447,8 +454,11 @@ def _dedupe_member_key(
     key: str,
     out_chunks: dict[str, list[FileChunk]],
     out_raw: dict[str, str],
+    excluded_members: list[ExcludedFile],
 ) -> str:
     """Return *key*, or ``key (duplicate N)`` if it is already in use."""
+    excluded_keys = {excluded.relative_path for excluded in excluded_members}
+
     def taken(candidate: str) -> bool:
         # A candidate is busy when the key itself exists (or an archive was
         # already unpacked under it).  The prefix must be built from the
@@ -459,7 +469,9 @@ def _dedupe_member_key(
         return (
             candidate in out_chunks
             or candidate in out_raw
+            or candidate in excluded_keys
             or any(existing.startswith(child_prefix) for existing in out_chunks)
+            or any(existing.startswith(child_prefix) for existing in excluded_keys)
         )
 
     if not taken(key):
