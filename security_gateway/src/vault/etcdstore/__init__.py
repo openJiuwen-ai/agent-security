@@ -160,7 +160,7 @@ from .store import (
     split_endpoint,
     tls_client_kwargs,
 )
-from .etcd3 import transaction_revision
+from .etcd3gw import transaction_revision
 from .watch import (
     ClusterWatcherSource,
     ErrNoWatch,
