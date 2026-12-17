@@ -90,6 +90,7 @@ from .model import (
     ROTATION_BATCH_SIZE,
     Config,
     Entry,
+    NodeKeyStoreConfig,
     Status,
 )
 from .record import Record, Value
@@ -124,6 +125,7 @@ __all__ = [
     "ROTATION_BATCH_SIZE",
     "Config",
     "Entry",
+    "NodeKeyStoreConfig",
     "Status",
     "Vault",
     "check_data_dir",
@@ -220,6 +222,42 @@ class _NoLock:
     @staticmethod
     def __exit__(*exc: object) -> None:
         return None
+
+
+def _load_node_key_store(cfg: Config) -> None:
+    """Replace configured files with the node key store's records.
+
+    The store is node-scoped and read-only here. It is opened after the
+    data directory's guard so the mode fingerprint stays about the
+    configuration, not the material the store happens to hold.
+    """
+    store_cfg = getattr(cfg, "node_key_store", None)
+    if store_cfg is None or cfg.etcd is None:
+        return
+    from .certificates import NodeCredentials, TransportTLS
+    from .key_store import (
+        NodeKeyStore,
+        etcd_client_record,
+        node_identity_record,
+    )
+
+    data_dir = getattr(store_cfg, "data_dir", "")
+    logical = getattr(store_cfg, "logical_name", "vault")
+    if not data_dir:
+        raise InvalidError("vault: node_key_store.data_dir must not be empty")
+    with NodeKeyStore.open(data_dir) as store:
+        cert, key = store.credentials(node_identity_record(logical))
+        cfg.etcd.node = NodeCredentials(cert_pem=cert, key_pem=key)
+        if store.has(etcd_client_record(logical)):
+            client_cert, client_key = store.credentials(etcd_client_record(logical))
+            tls = cfg.etcd.tls or TransportTLS()
+            cfg.etcd.tls = TransportTLS(
+                server_ca_file=tls.server_ca_file,
+                client_cert_file=tls.client_cert_file,
+                client_key_file=tls.client_key_file,
+                client_cert_pem=client_cert,
+                client_key_pem=client_key,
+            )
 
 
 class Vault(AuthorityMixin):
@@ -346,11 +384,6 @@ class Vault(AuthorityMixin):
                 raise InvalidError("vault: etcd endpoints must be a list of addresses")
             if not isinstance(node_id, str):
                 raise InvalidError("vault: etcd node_id must be a string")
-            if not node_id.strip():
-                raise InvalidError(
-                    "vault: etcd requires a node_id; an etcd authority without a "
-                    "node identity cannot share the DEK"
-                )
             dial_timeout = getattr(cfg.etcd, "dial_timeout", 0.0)
             if not isinstance(dial_timeout, (int, float)) or not math.isfinite(
                 dial_timeout
@@ -368,41 +401,58 @@ class Vault(AuthorityMixin):
             namespace = getattr(cfg.etcd, "namespace", "")
             if not isinstance(namespace, str):
                 raise InvalidError("vault: etcd namespace must be a string")
-            identity_ca = getattr(cfg.etcd, "identity_ca_file", "")
-            if not isinstance(identity_ca, str):
-                raise InvalidError("vault: etcd identity_ca_file must be a string")
-            cert_file = getattr(cfg.etcd, "identity_cert_file", "")
-            key_file = getattr(cfg.etcd, "identity_key_file", "")
-            if not isinstance(cert_file, str) or not isinstance(key_file, str):
-                raise InvalidError("vault: etcd identity files must be strings")
-            if bool(cert_file) != bool(key_file):
-                raise InvalidError(
-                    "vault: etcd identity_cert_file and identity_key_file must be set together"
-                )
-            trusted = getattr(cfg.etcd, "trusted_cert_sha256", ())
-            if not isinstance(trusted, (list, tuple)) or not all(
-                isinstance(item, str) and item for item in trusted
-            ):
-                raise InvalidError(
-                    "vault: etcd trusted_cert_sha256 must be a list of fingerprints"
-                )
+            from .certificates import NodeCredentials, PeerTrust, TransportTLS
+
+            node = getattr(cfg.etcd, "node", None)
+            if node is not None:
+                if not isinstance(node, NodeCredentials):
+                    raise InvalidError(
+                        "vault: etcd node credentials must be a NodeCredentials"
+                    )
+                if not isinstance(node.cert_file, str) or not isinstance(
+                    node.key_file, str
+                ):
+                    raise InvalidError("vault: etcd node certificate files must be strings")
+                if bool(node.cert_file) != bool(node.key_file):
+                    raise InvalidError(
+                        "vault: cluster.node_cert_file and cluster.node_key_file "
+                        "must be set together"
+                    )
+            trust = getattr(cfg.etcd, "trust", None)
+            if trust is not None:
+                if not isinstance(trust, PeerTrust):
+                    raise InvalidError("vault: etcd peer trust must be a PeerTrust")
+                if not isinstance(trust.ca_file, str):
+                    raise InvalidError("vault: cluster.node_ca_file must be a string")
+                pins = trust.fingerprints
+                if not isinstance(pins, (list, tuple)) or not all(
+                    isinstance(item, str) and item for item in pins
+                ):
+                    raise InvalidError(
+                        "vault: cluster.trusted_peer_fingerprints must be a list "
+                        "of fingerprints"
+                    )
             tls = getattr(cfg.etcd, "tls", None)
             if tls is not None:
-                tls_files = (
-                    getattr(tls, "ca_file", ""),
-                    getattr(tls, "cert_file", ""),
-                    getattr(tls, "key_file", ""),
-                )
-                if not all(isinstance(item, str) for item in tls_files):
-                    raise InvalidError("vault: etcd TLS files must be strings")
-                if any(tls_files) and not all(tls_files):
-                    raise InvalidError("vault: etcd TLS files must be set together")
+                if not isinstance(tls, TransportTLS):
+                    raise InvalidError("vault: etcd tls must be a TransportTLS")
+                try:
+                    tls.validate()
+                except ValueError as exc:
+                    raise InvalidError(str(exc)) from exc
         mode = cfg.crypto_mode
         db_path = cfg.db_path or os.path.join(cfg.data_dir, DEFAULT_DB_NAME)
         secrets_dir = os.path.join(cfg.data_dir, DEFAULT_SECRETS_SUBDIR)
 
         mkdir_all_secure(cfg.data_dir, DEFAULT_DATA_DIR_PERM)
         check_data_dir(cfg.data_dir)
+
+        if cfg.etcd is not None:
+            from .nodeid import load_or_create_node_id
+
+            cfg.etcd.node_id = load_or_create_node_id(
+                cfg.data_dir, seed=getattr(cfg.etcd, "node_id", "") or ""
+            )
 
         dir_guard = None
         registry_key = None
@@ -414,6 +464,7 @@ class Vault(AuthorityMixin):
                 _release_registry(registry_key)
                 raise
         try:
+            _load_node_key_store(cfg)
             return cls._open(
                 cfg, schema, db_path, secrets_dir, mode, registry_key, dir_guard
             )
@@ -509,6 +560,19 @@ class Vault(AuthorityMixin):
                 from .etcd import dial_etcd
 
                 authority = dial_etcd(cfg.etcd)
+                entries = read_schema_entries(db)
+                registry = {
+                    entry.version: parse_schema(entry.definition)
+                    for entry in entries
+                }
+                _validate_cluster_schema_watermark(
+                    authority,
+                    schema,
+                    entries,
+                    registry,
+                    schema.hash(),
+                    create=False,
+                )
                 node_id = getattr(cfg.etcd, "node_id", "")
                 if multi_process and not node_id:
                     raise InvalidError("vault: multi_process requires cluster.node_id")
@@ -1459,11 +1523,15 @@ class Vault(AuthorityMixin):
     def _presence_loop(self, stop, store, leases, node_id: str) -> None:
         from security_gateway.vault.etcdstore import (
             PRESENCE_TTL_SECONDS,
+            prune_roster,
             put_presence,
             renew_presence,
+            touch_node,
         )
 
         last = -1
+        last_touch = 0.0
+        last_prune = 0.0
         while not stop.is_set():
             try:
                 generation = self._local_dek_version()
@@ -1479,6 +1547,16 @@ class Vault(AuthorityMixin):
                 # exception; forget it so the next pass publishes a new one.
                 self._presence_lease = 0
                 _log.debug("vault: could not publish presence: %s", exc)
+            now = time.monotonic()
+            try:
+                if now - last_touch >= 60:
+                    touch_node(store.kv, store.ns, node_id)
+                    last_touch = now
+                if now - last_prune >= 900:
+                    prune_roster(store.kv, store.ns)
+                    last_prune = now
+            except Exception as exc:  # noqa: BLE001 - housekeeping is best effort
+                _log.debug("vault: could not refresh the roster: %s", exc)
             stop.wait(max(PRESENCE_TTL_SECONDS / 3.0, 1.0))
 
     def _local_dek_version(self) -> int:
@@ -1753,111 +1831,9 @@ class Vault(AuthorityMixin):
         the cluster still holds older records. The watermark is the
         cluster's declared schema; every node compares against it.
         """
-        from .etcdstore.keys import schema_key
-        from .etcdstore.protocol import PutOp, compare_create
-
-        # The watermark is an extra cluster constraint, not a replacement
-        # for the local invariants: a local store newer than the declared
-        # schema must not be silently downgraded, and an older one must
-        # not be silently upgraded.
-        if entries:
-            latest = entries[-1]
-            if latest.version > declared.version:
-                raise SchemaMismatchError(
-                    f"the local store is schema v{latest.version}, but the "
-                    f"declared schema is v{declared.version}; the data is newer "
-                    "than the code"
-                )
-            if latest.version != declared.version:
-                raise SchemaMismatchError(
-                    f"the local store is schema v{latest.version}, but the "
-                    f"declared schema is v{declared.version}; schema upgrades "
-                    "are not supported"
-                )
-            if latest.hash != declared_hash:
-                raise SchemaMismatchError(
-                    f"the local store's schema v{latest.version} does not match "
-                    "the declared schema"
-                )
-
-        kv = self.authority.store.kv
-        key = schema_key(self.authority.ns)
-        payload = json.dumps(
-            {
-                "version": declared.version,
-                "hash": declared_hash.hex(),
-                "definition": declared.canonical_json().decode("utf-8"),
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-
-        found = kv.get(key)
-        if found is None:
-            if entries:
-                latest = entries[-1]
-                if (
-                    latest.version != declared.version
-                    or latest.hash != declared_hash
-                ):
-                    raise SchemaMismatchError(
-                        f"the local store is schema v{latest.version}, but the "
-                        f"declared schema is v{declared.version}; schema upgrades "
-                        "are not supported"
-                    )
-                payload = json.dumps(
-                    {
-                        "version": latest.version,
-                        "hash": latest.hash.hex(),
-                        "definition": latest.definition,
-                    },
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ).encode("utf-8")
-            else:
-                records, _ = self.authority.store.list_records(limit=1)
-                if records:
-                    cluster_version = int(records[0].entry.schema_version)
-                    if cluster_version != declared.version:
-                        raise SchemaMismatchError(
-                            f"the cluster holds records written with schema "
-                            f"v{cluster_version}, but the declared schema is "
-                            f"v{declared.version}; schema upgrades are not supported"
-                        )
-            created = kv.transaction([compare_create(key)], [PutOp(key, payload)])
-            if not created.succeeded:
-                found = kv.get(key)
-            else:
-                found = None
-
-        if found is not None:
-            try:
-                stored = json.loads(found.value)
-                stored_version = int(stored["version"])
-                stored_hash = str(stored["hash"])
-            except (ValueError, KeyError, TypeError) as exc:
-                raise SchemaMismatchError(
-                    f"the cluster's schema watermark is not readable: {exc}"
-                ) from exc
-            if stored_version != declared.version:
-                raise SchemaMismatchError(
-                    f"the cluster is on schema v{stored_version}, but the declared "
-                    f"schema is v{declared.version}; schema upgrades are not supported"
-                )
-            if stored_hash != declared_hash.hex():
-                raise SchemaMismatchError(
-                    f"the cluster's schema v{stored_version} does not match the "
-                    "declared schema; the schema changed without its version being bumped"
-                )
-            if (
-                declared.version in registry
-                and registry[declared.version].hash() != declared_hash
-            ):
-                raise SchemaMismatchError(
-                    f"the local store's schema v{declared.version} does not match "
-                    "the declared schema"
-                )
-
+        _validate_cluster_schema_watermark(
+            self.authority, declared, entries, registry, declared_hash
+        )
         local_versions = {entry.version for entry in read_schema_entries(self.db)}
         if declared.version not in local_versions:
             insert_schema_entry(
@@ -1872,3 +1848,124 @@ class Vault(AuthorityMixin):
         self._schemas = registry
         self._schema = declared
         self._fields = declared.field_lookup()
+
+
+def _validate_cluster_schema_watermark(
+    authority: Any,
+    declared: Schema,
+    entries: list[SchemaEntry],
+    registry: dict[int, Schema],
+    declared_hash: bytes,
+    *,
+    create: bool = True,
+) -> None:
+    """Check the cluster schema watermark, creating it when ``create`` is set."""
+    from .etcdstore.keys import schema_key
+    from .etcdstore.protocol import PutOp, compare_create
+
+    # The watermark is an extra cluster constraint, not a replacement
+    # for the local invariants: a local store newer than the declared
+    # schema must not be silently downgraded, and an older one must
+    # not be silently upgraded.
+    if entries:
+        latest = entries[-1]
+        if latest.version > declared.version:
+            raise SchemaMismatchError(
+                f"the local store is schema v{latest.version}, but the "
+                f"declared schema is v{declared.version}; the data is newer "
+                "than the code"
+            )
+        if latest.version != declared.version:
+            raise SchemaMismatchError(
+                f"the local store is schema v{latest.version}, but the "
+                f"declared schema is v{declared.version}; schema upgrades "
+                "are not supported"
+            )
+        if latest.hash != declared_hash:
+            raise SchemaMismatchError(
+                f"the local store's schema v{latest.version} does not match "
+                "the declared schema"
+            )
+
+    kv = authority.store.kv
+    key = schema_key(authority.ns)
+    payload = json.dumps(
+        {
+            "version": declared.version,
+            "hash": declared_hash.hex(),
+            "definition": declared.canonical_json().decode("utf-8"),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+    found = kv.get(key)
+    if found is None:
+        if entries:
+            latest = entries[-1]
+            if (
+                latest.version != declared.version
+                or latest.hash != declared_hash
+            ):
+                raise SchemaMismatchError(
+                    f"the local store is schema v{latest.version}, but the "
+                    f"declared schema is v{declared.version}; schema upgrades "
+                    "are not supported"
+                )
+            payload = json.dumps(
+                {
+                    "version": latest.version,
+                    "hash": latest.hash.hex(),
+                    "definition": latest.definition,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        else:
+            records, _ = authority.store.list_records(limit=1)
+            if records:
+                cluster_version = int(records[0].entry.schema_version)
+                if cluster_version != declared.version:
+                    raise SchemaMismatchError(
+                        f"the cluster holds records written with schema "
+                        f"v{cluster_version}, but the declared schema is "
+                        f"v{declared.version}; schema upgrades are not supported"
+                    )
+        if not create:
+            return
+        created = kv.transaction([compare_create(key)], [PutOp(key, payload)])
+        if not created.succeeded:
+            found = kv.get(key)
+        else:
+            found = None
+
+    if found is not None:
+        try:
+            stored = json.loads(found.value)
+            stored_version = int(stored["version"])
+            stored_hash = str(stored["hash"])
+        except (ValueError, KeyError, TypeError) as exc:
+            raise SchemaMismatchError(
+                f"the cluster's schema watermark is not readable: {exc}"
+            ) from exc
+        if stored_version != declared.version:
+            raise SchemaMismatchError(
+                f"the cluster is on schema v{stored_version}, but the declared "
+                f"schema is v{declared.version}; schema upgrades are not supported"
+            )
+        if stored_hash != declared_hash.hex():
+            raise SchemaMismatchError(
+                f"the cluster's schema v{stored_version} does not match the "
+                "declared schema; the schema changed without its version being bumped"
+            )
+        if (
+            declared.version in registry
+            and registry[declared.version].hash() != declared_hash
+        ):
+            raise SchemaMismatchError(
+                f"the local store's schema v{declared.version} does not match "
+                "the declared schema"
+            )
+
+
+

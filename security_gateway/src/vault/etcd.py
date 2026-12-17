@@ -32,7 +32,6 @@ generation record holds.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Protocol
 
 from security_gateway.platform.config_sections import DEFAULT_ETCD_NAMESPACE
@@ -40,7 +39,9 @@ from security_gateway.vault.etcdstore.errors import ConflictError as _StoreConfl
 from security_gateway.crypto import decrypt_credential, encrypt_credential
 from security_gateway.crypto.errors import CryptoError
 
+from .certificates import TransportTLS
 from .clock import now_timestamp as _now_timestamp
+from .cluster import EtcdConfig
 from .codec import ContainerField, decode_container, encode_container
 from .errors import (
     ConflictError,
@@ -66,7 +67,6 @@ __all__ = [
     "DEFAULT_FETCH_TIMEOUT_SECONDS",
     "EtcdAuthority",
     "EtcdConfig",
-    "EtcdTLSConfig",
     "FencedWriteError",
     "converge_authority",
     "dial_etcd",
@@ -93,69 +93,6 @@ class FencedWriteError(VaultError):
     """
 
     code = "fenced"
-
-
-@dataclass(frozen=True)
-class EtcdTLSConfig:
-    """The etcd TLS material.
-
-    It is all-or-nothing: a partially filled set is refused rather than
-    silently downgraded to plaintext.
-    """
-
-    ca_file: str = ""
-    cert_file: str = ""
-    key_file: str = ""
-
-    def all_set(self) -> bool:
-        """Whether every TLS file was named."""
-        return bool(self.ca_file and self.cert_file and self.key_file)
-
-    def partially_set(self) -> bool:
-        """Whether some, but not all, of the TLS files were named."""
-        named = bool(self.ca_file or self.cert_file or self.key_file)
-        return named and not self.all_set()
-
-
-@dataclass
-class EtcdConfig:
-    """Makes etcd the write authority for the store's records.
-
-    The namespace is the keyspace the store's records live under, and it
-    defaults to :data:`DEFAULT_ETCD_NAMESPACE`.
-    """
-
-    #: The etcd client endpoints. At least one is required.
-    endpoints: tuple[str, ...] = ()
-
-    #: The keyspace namespace the store's records live under.
-    namespace: str = ""
-
-    #: The TLS material, or ``None`` for a plaintext deployment.
-    tls: EtcdTLSConfig | None = None
-
-    #: Bounds the initial connection. Zero means the client's default.
-    dial_timeout: float = 0.0
-
-    #: This node's identity in the cluster.
-    node_id: str = ""
-
-    #: The identity used for the fleet's key handover, separate from the
-    #: transport TLS material so a TLS-terminating proxy still works.
-    identity_cert_file: str = ""
-    identity_key_file: str = ""
-
-    #: The CA that signs the fleet's node certificates, used by the
-    #: handover trust anchor. It is separate from ``tls.ca_file`` on
-    #: purpose: the etcd connection may trust one CA while the fleet's
-    #: identities are issued by another.
-    identity_ca_file: str = ""
-
-    #: The certificate fingerprints the fleet's key may be handed to.
-    trusted_cert_sha256: tuple[str, ...] = ()
-
-    #: How long a node waits for a peer to seal the fleet's key.
-    fetch_timeout: float = DEFAULT_FETCH_TIMEOUT_SECONDS
 
 
 class AuthorityConvergence(Protocol):
@@ -196,11 +133,15 @@ class EtcdAuthority:
     the store's verbs, so the same handle serves a live etcd and a fake.
     """
 
-    def __init__(self, client: Any, store: Any, ns: str) -> None:
+    def __init__(
+        self, client: Any, store: Any, ns: str, material: list[Any] | None = None
+    ) -> None:
         """Build an authority over a store."""
         self._client = client
         self._store = store
         self._ns = ns
+        #: The in-memory TLS files the client may re-read on reconnect.
+        self._material = list(material or [])
 
     @classmethod
     def over(cls, store: Any, ns: str | None = None) -> "EtcdAuthority":
@@ -238,8 +179,11 @@ class EtcdAuthority:
         return self._ns
 
     def close(self) -> None:
-        """Release the etcd connection."""
+        """Release the etcd connection and its in-memory TLS material."""
         client, self._client = self._client, None
+        material, self._material = self._material, []
+        for item in material:
+            item.close()
         if client is None:
             return
         closer = getattr(client, "close", None)
@@ -497,33 +441,93 @@ def dial_etcd(cfg: EtcdConfig) -> EtcdAuthority:
         raise VaultError("vault: etcd: at least one endpoint is required")
 
     tls = cfg.tls
-    if tls is not None and not isinstance(tls, EtcdTLSConfig):
-        raise VaultError("vault: etcd: tls must be an EtcdTLSConfig")
-    if tls is not None and tls.partially_set():
-        raise VaultError(
-            "vault: etcd: the TLS material is incomplete: a CA without a client "
-            "certificate would silently fall back to plaintext, which would hand "
-            "every record to the network"
-        )
+    if tls is not None and not isinstance(tls, TransportTLS):
+        raise VaultError("vault: etcd: tls must be a TransportTLS")
+    if tls is not None:
+        try:
+            tls.validate()
+        except ValueError as exc:
+            raise VaultError(str(exc)) from exc
 
     ns = cfg.namespace or DEFAULT_ETCD_NAMESPACE
     kwargs: dict[str, Any] = {}
+    material: list[Any] = []
     if tls is not None:
-        kwargs.update(tls_client_kwargs(tls.ca_file, tls.cert_file, tls.key_file))
-    client = build_failover_client(
-        cfg.endpoints,
-        timeout=cfg.dial_timeout or 5.0,
-        **kwargs,
-    )
+        try:
+            if tls.client_cert_pem or tls.client_key_pem:
+                from .memfd import Memfd
 
-    store = Store.from_client(client, ns, generation_key=generation_key(ns))
+                cert = Memfd(tls.client_cert_pem, "etcd-client-cert")
+                key = Memfd(tls.client_key_pem, "etcd-client-key")
+                material = [cert, key]
+                kwargs.update(
+                    tls_client_kwargs(tls.server_ca_file, cert.path, key.path)
+                )
+            else:
+                kwargs.update(
+                    tls_client_kwargs(
+                        tls.server_ca_file,
+                        tls.client_cert_file,
+                        tls.client_key_file,
+                    )
+                )
+        except Exception:
+            for item in material:
+                item.close()
+            raise
+    backend = getattr(cfg, "client", "etcd3gw") or "etcd3gw"
+    try:
+        if backend == "etcd3gw":
+            from .etcdstore.etcd3gw import (
+                Etcd3gwFailoverClient,
+                Etcd3gwKV,
+                Etcd3gwLeases,
+                Etcd3gwWatcherSource,
+            )
+
+            client = Etcd3gwFailoverClient(
+                cfg.endpoints,
+                timeout=cfg.dial_timeout or 5.0,
+                **kwargs,
+            )
+            store = Store(
+                kv=Etcd3gwKV(client),
+                ns=ns,
+                generation_key=generation_key(ns),
+                watch_source=Etcd3gwWatcherSource(client),
+                leases=Etcd3gwLeases(client),
+            )
+        elif backend == "etcd3":
+            client = build_failover_client(
+                cfg.endpoints,
+                timeout=cfg.dial_timeout or 5.0,
+                **kwargs,
+            )
+            store = Store.from_client(client, ns, generation_key=generation_key(ns))
+        else:
+            raise VaultError(
+                "vault: etcd: client must be 'etcd3gw' or 'etcd3', "
+                f"not {backend!r}"
+            )
+    except Exception:
+        for item in material:
+            item.close()
+        raise
     try:
         ensure_generation(store.kv, ns)
     except Exception as exc:  # noqa: BLE001 - remapped to a vault error
+        closer = getattr(client, "close", None)
+        if closer is not None:
+            try:
+                closer()
+            except Exception:  # noqa: BLE001 - best effort
+                pass
+        for item in material:
+            item.close()
         raise VaultError(
             f"vault: etcd: seed the authority's generation: {exc}"
         ) from exc
-    return EtcdAuthority(client, store, ns)
+    return EtcdAuthority(client, store, ns, material)
 
 
 def converge_authority(

@@ -47,6 +47,22 @@ DEFAULT_SECRETS_SUBDIR = "secrets"
 ROTATION_BATCH_SIZE = 100
 
 
+@dataclass(frozen=True)
+class NodeKeyStoreConfig:
+    """Where this node keeps its provisioned identities.
+
+    The store is shared by every logical vault on the node; each vault
+    reads its own ``<logical_name>/node_identity`` and optional
+    ``<logical_name>/etcd_client`` records.
+    """
+
+    #: The standalone key store's data directory.
+    data_dir: str
+
+    #: This logical vault's record prefix in the store.
+    logical_name: str = "vault"
+
+
 @dataclass
 class Config:
     """The store's operational settings.
@@ -85,6 +101,14 @@ class Config:
     #: left untyped here so that importing this module does not drag the
     #: etcd half in.
     etcd: Any = None
+
+    #: The node key store this vault reads its identity from. ``None``
+    #: keeps the identity and etcd client certificate on the configured
+    #: file paths.
+    #:
+    #: The type is :class:`NodeKeyStoreConfig`, left untyped here so this
+    #: module does not import the store.
+    node_key_store: Any = None
 
     #: Whether processes on one host share this store. They then share
     #: the data directory and key metadata; a host-local leader only

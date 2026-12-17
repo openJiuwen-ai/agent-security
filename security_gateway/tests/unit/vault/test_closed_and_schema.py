@@ -48,6 +48,7 @@ class FakeStore:
     def __init__(self, kv: FakeKV, schema_version: int | None = None):
         self.kv = kv
         self.schema_version = schema_version
+        self.leases = None
 
     def list_records(self, limit: int = 0):
         if self.schema_version is None:
@@ -60,6 +61,9 @@ class FakeAuthority:
     def __init__(self, kv: FakeKV, schema_version: int | None = None):
         self.ns = "cluster"
         self.store = FakeStore(kv, schema_version)
+
+    def close(self) -> None:
+        pass
 
 
 def _open(tmp_path, version: int) -> Vault:
@@ -330,3 +334,62 @@ def test_node_id_fuzz_never_escapes_a_key_segment():
         value = str(uuid.uuid4())
         assert node_key("ns", value) == posixpath.join("/security_gateway/ns/nodes", value)
         assert node_key("ns", value).count("/") == 4
+
+
+def test_a_newer_node_is_refused_before_minting(tmp_path, monkeypatch):
+    from security_gateway.vault.cluster import EtcdConfig
+
+    class FakeLeader:
+        def start(self) -> None:
+            pass
+
+        def release(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+    kv = FakeKV()
+    kv.values["/security_gateway/cluster/schema"] = (
+        b'{"definition":"{}","hash":"x","version":1}'
+    )
+
+    class FakeClusterAuthority(FakeAuthority):
+        def generation(self) -> int:
+            return 1
+
+    authority = FakeClusterAuthority(kv)
+    mint_calls = []
+
+    def fake_obtain(*args, **kwargs):
+        mint_calls.append((args, kwargs))
+        raise AssertionError("obtain_cluster_dek ran before schema validation")
+
+    monkeypatch.setattr(
+        "security_gateway.vault.etcd.dial_etcd", lambda cfg: authority
+    )
+    monkeypatch.setattr(
+        "security_gateway.vault.cluster.load_cluster_identity", lambda cfg: object()
+    )
+    monkeypatch.setattr(
+        "security_gateway.vault.cluster.cluster_anchor_for", lambda cfg: None
+    )
+    monkeypatch.setattr(
+        "security_gateway.vault.cluster.obtain_cluster_dek", fake_obtain
+    )
+    monkeypatch.setattr(
+        "security_gateway.vault.etcdstore.leader.acquire_host_leader",
+        lambda *args, **kwargs: FakeLeader(),
+    )
+    cfg = Config(
+        data_dir=str(tmp_path / "new"),
+        multi_process=True,
+        etcd=EtcdConfig(
+            endpoints=("http://127.0.0.1:2379",),
+            node_id="new-node",
+        ),
+    )
+    with pytest.raises(SchemaMismatchError, match="cluster is on schema v1"):
+        Vault.open(cfg, _schema(2))
+    assert mint_calls == []
+    assert set(kv.values) == {"/security_gateway/cluster/schema"}

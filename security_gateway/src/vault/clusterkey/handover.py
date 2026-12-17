@@ -8,11 +8,11 @@ the requester opens the answer and throws the key away.  Nothing in the
 authority can open the answer afterwards, so the copy the write-ahead
 log keeps is inert.
 
-The request is signed with the node's etcd client key, and the holder
-checks that signature against the certificate the roster already vouches
-for.  An unsigned request would hand the fleet's key to whoever asked:
-anyone who can write to the authority could publish a key of their own
-and be answered.
+The request is signed with the node's handover identity key, and the
+holder checks that signature against the certificate the roster already
+vouches for.  An unsigned request would hand the fleet's key to whoever
+asked: anyone who can write to the authority could publish a key of
+their own and be answered.
 
 The arrangement lives here rather than in a caller because there are
 two callers — the credential router's own store and the vault — and a

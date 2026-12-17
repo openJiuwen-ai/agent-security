@@ -1,9 +1,13 @@
 """The trust anchor that decides who may be handed the fleet's key.
 
 The Anchor decides whether a certificate presented by a node joining the
-cluster may be handed the fleet's key.  It is the second line behind
-etcd's own client authentication: an open roster must not be enough to
-harvest the DEK when etcd is started without mutual TLS.
+cluster may be handed the fleet's key.  It is independent of etcd's
+transport TLS: the etcd client certificate authenticates the connection
+to etcd, while this anchor is the application-layer authorization check
+on the roster certificate a peer signs its handover request with.  When
+etcd mutual TLS is enabled the explicit CA/pin anchor may be omitted, in
+which case a valid client-auth certificate from the roster is accepted
+because etcd authentication is assumed to guard the roster.
 
 A pin list takes over outright: when pins are configured the CA pool is
 not consulted at all.  A pin is strictly stronger than a CA, because a
@@ -37,7 +41,7 @@ __all__ = [
     "ErrNoTrustAnchor",
     "Fingerprint",
     "new_anchor",
-    "new_anchor",
+    "new_roster_anchor",
 ]
 
 
@@ -81,9 +85,10 @@ class Fingerprint(str):
 class Anchor:
     """Decides whether a certificate may be handed the fleet's key.
 
-    At least one of the two sources has to be configured: a CA pool to
-    chain against, or a pin list to match against. An anchor with
-    neither decides nothing, and :meth:`validate` says so.
+    One of the sources has to be configured: a CA pool to chain against,
+    a pin list to match against, or the roster fallback used with etcd
+    mutual TLS. An anchor with none decides nothing, and :meth:`validate`
+    says so.
     """
 
     def __init__(
@@ -91,10 +96,18 @@ class Anchor:
         *,
         roots: list[x509.Certificate] | None = None,
         pins: set[str] | None = None,
+        roster: bool = False,
     ) -> None:
-        """``roots`` is the parsed CA pool and ``pins`` the pinned fingerprints."""
+        """``roots`` is the parsed CA pool and ``pins`` the pinned fingerprints.
+
+        ``roster`` marks the etcd-mTLS fallback: no separate node CA or
+        pin list is configured, so a valid client certificate from the
+        roster is accepted. That mode is only selected when the etcd
+        connection itself uses mutual TLS.
+        """
         self._roots = roots
         self._pins = pins
+        self._roster = bool(roster)
 
     def pins_take_over(self) -> bool:
         """Report whether the pin list is the effective anchor."""
@@ -104,11 +117,17 @@ class Anchor:
         """Report whether a CA bundle was parsed, consulted or not."""
         return self._roots is not None
 
+    def trusts_roster(self) -> bool:
+        """Report whether this anchor accepts any valid roster certificate."""
+        return self._roster
+
     def validate(self) -> None:
         """Report whether this anchor can decide anything.
 
         Raises :class:`ErrNoTrustAnchor` when neither source is set.
         """
+        if self._roster:
+            return
         if self._roots is None and self._pins is None:
             raise ErrNoTrustAnchor("clusterdek: no trust anchor configured")
 
@@ -121,6 +140,14 @@ class Anchor:
         self.validate()
         if cert is None:
             raise AnchorError("clusterdek: no certificate presented")
+
+        if self._roster:
+            problem = _client_auth_problem(cert)
+            if problem is not None:
+                raise AnchorError(
+                    f"clusterdek: certificate is not a usable client certificate: {problem}"
+                )
+            return
 
         if self._pins is not None:
             digest = Fingerprint(cert)
@@ -189,6 +216,16 @@ def new_anchor(
     anchor = Anchor(roots=roots, pins=pin_set)
     anchor.validate()
     return anchor
+
+
+def new_roster_anchor() -> Anchor:
+    """The fallback anchor when etcd mTLS authenticates the roster.
+
+    No separate node CA or pin list is configured, so a currently valid
+    client certificate from the roster is accepted. Request signatures
+    are still verified against that certificate.
+    """
+    return Anchor(roster=True)
 
 
 #: The snake_case spelling of :func:`new_anchor`, for callers that prefer it.
@@ -285,10 +322,8 @@ def _may_sign_certificates(cert: x509.Certificate) -> bool:
     return bool(usage.key_cert_sign)
 
 
-def _client_chain_problem(
-    leaf: x509.Certificate, pool: list[x509.Certificate]
-) -> str | None:
-    """Return why ``leaf`` may not be a client certificate, or None."""
+def _client_auth_problem(leaf: x509.Certificate) -> str | None:
+    """Return why ``leaf`` is not a usable client certificate, or None."""
     if not _valid_now(leaf):
         return "the certificate is outside its validity window"
 
@@ -303,6 +338,16 @@ def _client_chain_problem(
         }
         if not allowed.intersection(set(eku)):
             return "the certificate is not usable for client authentication"
+    return None
+
+
+def _client_chain_problem(
+    leaf: x509.Certificate, pool: list[x509.Certificate]
+) -> str | None:
+    """Return why ``leaf`` may not be a client certificate, or None."""
+    problem = _client_auth_problem(leaf)
+    if problem is not None:
+        return problem
 
     chain = _build_chain(leaf, pool)
     if chain is None:

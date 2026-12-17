@@ -26,6 +26,11 @@ import types
 import pytest
 
 from security_gateway.crypto import KeyBytes, Mode
+from security_gateway.vault.certificates import (
+    NodeCredentials,
+    PeerTrust,
+    TransportTLS,
+)
 from security_gateway.vault.cluster import (
     cluster_anchor_for,
     held_deks,
@@ -37,15 +42,6 @@ from security_gateway.vault.errors import InvalidError
 from security_gateway.vault.keys import KeySnapshot
 
 
-class FakeTls:
-    def __init__(
-        self, ca_file: str = "", cert_file: str = "", key_file: str = ""
-    ) -> None:
-        self.ca_file = ca_file
-        self.cert_file = cert_file
-        self.key_file = key_file
-
-
 class FakeEtcdConfig:
     """The vault's own etcd configuration, as far as these tests read it."""
 
@@ -53,18 +49,22 @@ class FakeEtcdConfig:
         self,
         node_id: str = "node-a",
         pins=None,
-        tls: FakeTls | None = None,
-        identity_ca_file: str = "",
-        identity_cert_file: str = "",
-        identity_key_file: str = "",
+        tls: TransportTLS | None = None,
+        node_ca_file: str = "",
+        node_cert_file: str = "",
+        node_key_file: str = "",
+        endpoints: tuple[str, ...] = ("http://127.0.0.1:2379",),
+        trust_roster: bool = False,
     ) -> None:
         self.node_id = node_id
-        self.trusted_cert_sha256 = list(pins or [])
-        self.identity_cert_file = identity_cert_file
-        self.identity_key_file = identity_key_file
-        self.identity_ca_file = identity_ca_file
-        self.tls = tls if tls is not None else FakeTls()
-        self.endpoints = ("http://127.0.0.1:2379",)
+        self.node = NodeCredentials(cert_file=node_cert_file, key_file=node_key_file)
+        self.trust = PeerTrust(
+            ca_file=node_ca_file,
+            fingerprints=tuple(pins or ()),
+            trust_roster=trust_roster,
+        )
+        self.tls = tls
+        self.endpoints = endpoints
         self.namespace = "credential-router-vault"
         self.dial_timeout = 5.0
         self.fetch_timeout = 30.0
@@ -75,7 +75,7 @@ class FakeEtcdConfig:
 
 def test_a_missing_anchor_is_refused():
     """A node with neither a CA nor pins cannot verify a peer's identity."""
-    with pytest.raises(InvalidError, match="identity_ca_file"):
+    with pytest.raises(InvalidError, match="node_ca_file"):
         cluster_anchor_for(FakeEtcdConfig())
 
 
@@ -86,9 +86,108 @@ def test_an_unbuildable_anchor_is_refused():
     not quietly become a node that hands nothing over - that is how a
     broken CA file turns into a fleet that stops handing over.
     """
-    cfg = FakeEtcdConfig(tls=FakeTls(ca_file="/nonexistent/ca.pem"))
+    cfg = FakeEtcdConfig(pins=["not-hex"])
     with pytest.raises(Exception):
         cluster_anchor_for(cfg)
+
+
+def test_trust_roster_with_etcd_mtls_allows_omitting_the_anchor():
+    """Explicit roster trust plus mTLS authenticates the roster instead of an anchor."""
+    cfg = FakeEtcdConfig(
+        endpoints=("https://127.0.0.1:2379",),
+        tls=TransportTLS(
+            server_ca_file="/etc/etcd/ca.pem",
+            client_cert_file="/etc/etcd/client.pem",
+            client_key_file="/etc/etcd/client.key",
+        ),
+        trust_roster=True,
+    )
+    anchor = cluster_anchor_for(cfg)
+    assert anchor is not None
+    assert anchor.trusts_roster() is True
+
+
+def test_etcd_mtls_alone_does_not_switch_the_trust_policy():
+    """Providing a transport client pair must not implicitly trust the roster."""
+    cfg = FakeEtcdConfig(
+        endpoints=("https://127.0.0.1:2379",),
+        tls=TransportTLS(
+            server_ca_file="/etc/etcd/ca.pem",
+            client_cert_file="/etc/etcd/client.pem",
+            client_key_file="/etc/etcd/client.key",
+        ),
+    )
+    with pytest.raises(InvalidError, match="trust_roster"):
+        cluster_anchor_for(cfg)
+
+
+def test_a_key_store_client_pair_also_counts_as_mtls():
+    """The vault accepts the client pair the node key store supplies."""
+    cfg = FakeEtcdConfig(
+        endpoints=("https://127.0.0.1:2379",),
+        tls=TransportTLS(
+            server_ca_file="/etc/etcd/ca.pem",
+            client_cert_pem=b"cert",
+            client_key_pem=b"key",
+        ),
+        trust_roster=True,
+    )
+    anchor = cluster_anchor_for(cfg)
+    assert anchor is not None
+    assert anchor.trusts_roster() is True
+
+
+def test_mtls_files_on_http_endpoints_do_not_allow_omitting_the_anchor():
+    """A plain http endpoint never performs TLS or client authentication."""
+    cfg = FakeEtcdConfig(
+        endpoints=("http://127.0.0.1:2379",),
+        tls=TransportTLS(
+            server_ca_file="/etc/etcd/ca.pem",
+            client_cert_file="/etc/etcd/client.pem",
+            client_key_file="/etc/etcd/client.key",
+        ),
+        trust_roster=True,
+    )
+    with pytest.raises(InvalidError, match="trust_roster"):
+        cluster_anchor_for(cfg)
+
+
+def test_server_only_tls_still_requires_an_anchor():
+    """Server authentication alone does not authenticate the roster."""
+    cfg = FakeEtcdConfig(
+        tls=TransportTLS(server_ca_file="/etc/etcd/ca.pem"),
+        trust_roster=True,
+    )
+    with pytest.raises(InvalidError, match="trust_roster"):
+        cluster_anchor_for(cfg)
+
+
+def test_an_explicit_anchor_wins_over_etcd_mtls():
+    """A configured CA or pin list stays in charge when mTLS is also on."""
+    cfg = FakeEtcdConfig(
+        pins=["ab" * 32],
+        tls=TransportTLS(
+            server_ca_file="/etc/etcd/ca.pem",
+            client_cert_file="/etc/etcd/client.pem",
+            client_key_file="/etc/etcd/client.key",
+        ),
+    )
+    anchor = cluster_anchor_for(cfg)
+    assert anchor is not None
+    assert anchor.trusts_roster() is False
+    assert anchor.pins_take_over() is True
+
+
+def test_trust_roster_and_an_anchor_are_alternatives():
+    cfg = FakeEtcdConfig(pins=["ab" * 32], trust_roster=True)
+    with pytest.raises(InvalidError, match="alternative"):
+        cluster_anchor_for(cfg)
+
+
+def test_peer_trust_anchor_builds_a_roster_anchor():
+    anchor = PeerTrust(trust_roster=True).anchor()
+    assert anchor is not None
+    assert anchor.trusts_roster() is True
 
 
 def test_a_pin_list_is_an_anchor():
@@ -106,7 +205,7 @@ def test_a_pin_list_is_an_anchor():
 
 def test_an_unreadable_ca_file_is_refused(tmp_path):
     """An anchor that is configured but cannot be built is an error."""
-    cfg = FakeEtcdConfig(identity_ca_file=str(tmp_path / "missing.pem"))
+    cfg = FakeEtcdConfig(node_ca_file=str(tmp_path / "missing.pem"))
     with pytest.raises(Exception):
         cluster_anchor_for(cfg)
 
@@ -117,7 +216,7 @@ def test_an_unreadable_ca_file_is_refused(tmp_path):
 def test_a_missing_identity_is_refused():
     """The transport TLS certificate is not the node's identity."""
     cfg = FakeEtcdConfig(
-        tls=FakeTls(cert_file="/etc/etcd/node.pem", key_file="/etc/etcd/node.key")
+        tls=TransportTLS(client_cert_file="/etc/etcd/node.pem", client_key_file="/etc/etcd/node.key")
     )
     with pytest.raises(InvalidError, match="explicit node identity"):
         load_cluster_identity(cfg)
@@ -125,7 +224,7 @@ def test_a_missing_identity_is_refused():
 
 def test_a_half_configured_identity_is_refused():
     """A certificate without its key cannot identify the node."""
-    cfg = FakeEtcdConfig(identity_cert_file="/etc/vault/node.pem")
+    cfg = FakeEtcdConfig(node_cert_file="/etc/vault/node.pem")
     with pytest.raises(InvalidError, match="explicit node identity"):
         load_cluster_identity(cfg)
 
@@ -134,9 +233,9 @@ def test_the_identity_is_read_from_its_own_files(tmp_path):
     """The identity paths win, even when TLS names a different keypair."""
     cfg = FakeEtcdConfig(
         node_id="node-b",
-        identity_cert_file=str(tmp_path / "id.pem"),
-        identity_key_file=str(tmp_path / "id.key"),
-        tls=FakeTls(cert_file="/etc/etcd/node.pem", key_file="/etc/etcd/node.key"),
+        node_cert_file=str(tmp_path / "id.pem"),
+        node_key_file=str(tmp_path / "id.key"),
+        tls=TransportTLS(client_cert_file="/etc/etcd/node.pem", client_key_file="/etc/etcd/node.key"),
     )
     with pytest.raises(ValueError, match="id.pem"):
         # The read fails at the identity file, not at the TLS one.
@@ -356,3 +455,11 @@ def test_the_tick_is_the_backstop_when_there_is_no_watch(monkeypatch):
         assert loop.wait_for_a_round(3.0) is True
     finally:
         loop.shutdown()
+
+
+def test_a_ca_and_a_pin_list_are_alternatives():
+    cfg = FakeEtcdConfig(
+        pins=["ab" * 32], node_ca_file="/etc/vault/node-ca.pem"
+    )
+    with pytest.raises(InvalidError, match="alternatives"):
+        cluster_anchor_for(cfg)
