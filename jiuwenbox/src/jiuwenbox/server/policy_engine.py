@@ -41,6 +41,23 @@ class PolicyEngine:
     # tiny on purpose - a single dedicated namespace - so users have no
     # legitimate reason to ever name it.
     _RESERVED_SANDBOX_PATHS: tuple[str, ...] = ("/jiuwenbox",)
+    _SENSITIVE_HOST_POSIX_PATHS: tuple[str, ...] = (
+        "/etc",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/boot",
+        "/root",
+        "/var/run/docker.sock",
+        "/run/docker.sock",
+        "/var/run/containerd",
+    )
+    _SENSITIVE_HOST_WIN_SUBPATHS: tuple[str, ...] = (
+        "windows",
+        "programdata",
+        "program files",
+        "program files (x86)",
+    )
 
     def __init__(self, policies_dir: Path | None = None) -> None:
         self.policies_dir = policies_dir or JIUWENBOX_HOME / "policies"
@@ -111,6 +128,49 @@ class PolicyEngine:
         return PolicyValidationError(
             f"Policy cannot reference '{path}'; this path is reserved by "
             "jiuwenbox for the in-sandbox launcher and daemon scripts"
+        )
+
+    @classmethod
+    def _is_sensitive_host_path(cls, path: str) -> bool:
+        """Return True iff ``path`` targets a sensitive host system path or contains traversal."""
+        if not path:
+            return False
+        from pathlib import PureWindowsPath
+
+        raw = path.strip()
+        if "\x00" in raw:
+            return True
+        if PurePosixPath(raw).parts and ".." in PurePosixPath(raw).parts:
+            return True
+        if PureWindowsPath(raw).parts and ".." in PureWindowsPath(raw).parts:
+            return True
+
+        win = PureWindowsPath(raw)
+        if win.drive or raw.startswith("\\\\"):
+            # Reject bare drive roots like C:\ or C:/
+            parts_lower = [p.lower() for p in win.parts]
+            if len(parts_lower) <= 1:
+                return True
+            first_rel = parts_lower[1]
+            if first_rel in cls._SENSITIVE_HOST_WIN_SUBPATHS:
+                return True
+            if first_rel == "users" and len(parts_lower) == 2:
+                return True
+            return False
+
+        posix = PurePosixPath(raw.replace("\\", "/"))
+        if posix == PurePosixPath("/"):
+            return True
+        for sensitive in cls._SENSITIVE_HOST_POSIX_PATHS:
+            sens_path = PurePosixPath(sensitive)
+            if posix == sens_path or posix.is_relative_to(sens_path):
+                return True
+        return False
+
+    @staticmethod
+    def _sensitive_host_path_error(path: str) -> PolicyValidationError:
+        return PolicyValidationError(
+            f"Policy cannot grant host access to sensitive system path '{path}'"
         )
 
     @staticmethod
@@ -225,6 +285,10 @@ class PolicyEngine:
             if cls._is_reserved_sandbox_path(root_entry.sandbox_path):
                 raise cls._reserved_sandbox_error(root_entry.sandbox_path)
 
+        for path in filesystem.read_write:
+            if cls._is_sensitive_host_path(path):
+                raise cls._sensitive_host_path_error(path)
+
         for mount in filesystem.bind_mounts:
             if (
                 not cls._is_absolute_sandbox_path(mount.host_path)
@@ -233,6 +297,8 @@ class PolicyEngine:
                 raise PolicyValidationError(
                     "Filesystem bind mount paths must be absolute paths"
                 )
+            if cls._is_sensitive_host_path(mount.host_path):
+                raise cls._sensitive_host_path_error(mount.host_path)
             if (
                 cls._is_reserved_workspace_path(mount.host_path, workspace_root)
                 or cls._is_reserved_workspace_path(
