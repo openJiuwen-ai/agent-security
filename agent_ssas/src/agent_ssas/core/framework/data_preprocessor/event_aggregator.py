@@ -210,8 +210,14 @@ class EventAggregator:
         if start_index >= 0:
             for j in range(start_index + 1, len(self._stack)):
                 stack_node = self._stack[j].event_node
+                # 只收集同一 interaction 内的事件,避免交错会话串用
+                if (
+                    stack_node.interaction_seq != interaction_seq
+                    or stack_node.session_id != session_id
+                ):
+                    continue
                 if stack_node.event_type == "llm_output":
-                    # 向前查找同 llm_call_seq 的 llm_input 事件,
+                    # 向前查找同 llm_call_seq 且同 session 的 llm_input 事件,
                     # 配对 input/output,而非硬编码空 input。
                     llm_input_content = ""
                     llm_start_time = stack_node.timestamp
@@ -220,6 +226,7 @@ class EventAggregator:
                         if (
                             prev_node.event_type == "llm_input"
                             and prev_node.llm_call_seq == stack_node.llm_call_seq
+                            and prev_node.session_id == session_id
                         ):
                             llm_input_content = prev_node.input_content
                             llm_start_time = prev_node.timestamp
@@ -239,9 +246,16 @@ class EventAggregator:
             aux_ids=self._build_aux_ids(end_event),
         )
 
-        # 从栈中移除已聚合的整个 interaction 的事件
+        # 从栈中移除已聚合的本次 interaction 的事件。
+        # 只移除同一 interaction_seq + session_id 的事件,
+        # 避免交错会话时误删其他会话的事件。
         if start_index >= 0:
-            del self._stack[start_index:]
+            self._stack[:] = [
+                ev for i, ev in enumerate(self._stack)
+                if i < start_index
+                or ev.event_node.interaction_seq != interaction_seq
+                or ev.event_node.session_id != session_id
+            ]
 
         return [aggregated]
 
