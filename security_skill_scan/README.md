@@ -87,10 +87,13 @@ Notes:
   run in Level 0.
 - `file_integrity` is both a Level-0 source **and** a direct dependency of
   `summary`. Its findings bypass the validator chain so coverage gaps reach
-  the sink unmodified. It owns three rules, all of them coverage gaps —
-  the content the other stages could not read: symlink escape, unknown
-  extension, and nested archive too deep to unpack. Both flows run the very
-  same stage with the very same three checks.
+  the sink unmodified. It owns coverage-gap rules — the content the other
+  stages could not read: symlink escape, unknown extension, nested archive
+  too deep to unpack, total scan budget exceeded, and per-file size limit
+  exceeded. Both flows run the very same stage with the very same checks.
+  A skill whose mandatory `SKILL.md` cannot be scanned (for example, it
+  exceeds the per-file limit) also fails the scan; an oversized ordinary
+  file or package `README.md` stays a high-severity coverage finding.
 - The content-level checks live in the discovery stages' prompts: wheel
   `.pth` startup hooks, tool-schema parameter names and `package.json`
   entry points are named by the *text* prompt (`EXECUTION SURFACE` item),

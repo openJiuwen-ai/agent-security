@@ -55,6 +55,7 @@ def test_bundled_static_rules_are_fully_mapped() -> None:
 def test_rule_mapping_beats_a_legacy_letter() -> None:
     assert category_for_rule("regex-invisible-control-chars", "F") == "obfuscation"
     assert category_for_rule("file_integrity.unknown_extension") == "coverage-gap"
+    assert category_for_rule("file_integrity.file_size_exceeded") == "coverage-gap"
 
 
 def test_custom_rule_falls_back_to_declared_value() -> None:

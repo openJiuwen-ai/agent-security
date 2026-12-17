@@ -339,3 +339,16 @@ class TestNestedArchiveDepth:
         assert "never scanned" in (hit[0].evidence or "")
         # The depth rule keeps its own id.
         assert _by_rule(findings, "file_integrity.nested_archive_depth") == []
+
+    def test_file_size_exclusion_is_reported_as_high_coverage_gap(self) -> None:
+        findings = FileIntegrityStage().run(
+            self._ctx("exceeds_file_size"), upstream={}
+        )
+        hit = _by_rule(findings, "file_integrity.file_size_exceeded")
+        assert len(hit) == 1
+        assert hit[0].severity == "high"
+        assert hit[0].confidence == 0.6
+        assert hit[0].verdict is None
+        assert hit[0].category == "coverage-gap"
+        assert "never scanned" in (hit[0].evidence or "")
+        assert _by_rule(findings, "file_integrity.scan_budget_exceeded") == []
