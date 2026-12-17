@@ -52,6 +52,10 @@ class PolicyEngine:
         "/run/docker.sock",
         "/var/run/containerd",
     )
+    _STANDARD_READ_ONLY_MOUNTS = frozenset({
+        "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/host.conf",
+        "/etc/ssl/certs", "/etc/ssl/openssl.cnf", "/etc/pki",
+    })
     _SENSITIVE_HOST_WIN_SUBPATHS: tuple[str, ...] = (
         "windows",
         "programdata",
@@ -131,7 +135,7 @@ class PolicyEngine:
         )
 
     @classmethod
-    def _is_sensitive_host_path(cls, path: str) -> bool:
+    def is_sensitive_host_path(cls, path: str) -> bool:
         """Return True iff ``path`` targets a sensitive host system path or contains traversal."""
         if not path:
             return False
@@ -146,7 +150,7 @@ class PolicyEngine:
             return True
 
         win = PureWindowsPath(raw)
-        if win.drive or raw.startswith("\\\\"):
+        if (win.drive and not raw.startswith("/")) or raw.startswith("\\\\"):
             # Reject bare drive roots like C:\ or C:/
             parts_lower = [p.lower() for p in win.parts]
             if len(parts_lower) <= 1:
@@ -158,7 +162,10 @@ class PolicyEngine:
                 return True
             return False
 
-        posix = PurePosixPath(raw.replace("\\", "/"))
+        posix_text = raw.replace("\\", "/")
+        if posix_text.startswith("/"):
+            posix_text = "/" + posix_text.lstrip("/")
+        posix = PurePosixPath(posix_text)
         if posix == PurePosixPath("/"):
             return True
         for sensitive in cls._SENSITIVE_HOST_POSIX_PATHS:
@@ -286,7 +293,7 @@ class PolicyEngine:
                 raise cls._reserved_sandbox_error(root_entry.sandbox_path)
 
         for path in filesystem.read_write:
-            if cls._is_sensitive_host_path(path):
+            if cls.is_sensitive_host_path(path):
                 raise cls._sensitive_host_path_error(path)
 
         for mount in filesystem.bind_mounts:
@@ -297,7 +304,12 @@ class PolicyEngine:
                 raise PolicyValidationError(
                     "Filesystem bind mount paths must be absolute paths"
                 )
-            if cls._is_sensitive_host_path(mount.host_path):
+            standard_read_only_mount = (
+                mount.mode == "ro"
+                and mount.host_path == mount.sandbox_path
+                and mount.host_path in cls._STANDARD_READ_ONLY_MOUNTS
+            )
+            if cls.is_sensitive_host_path(mount.host_path) and not standard_read_only_mount:
                 raise cls._sensitive_host_path_error(mount.host_path)
             if (
                 cls._is_reserved_workspace_path(mount.host_path, workspace_root)
@@ -459,6 +471,8 @@ class PolicyEngine:
                 raise PolicyValidationError(
                     "conch.filesystem_policy.bind_mounts paths must be absolute"
                 )
+            if self.is_sensitive_host_path(mount.host_path):
+                raise self._sensitive_host_path_error(mount.host_path)
             host = Path(mount.host_path)
             if not host.exists():
                 raise PolicyValidationError(

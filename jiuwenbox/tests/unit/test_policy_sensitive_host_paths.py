@@ -29,6 +29,7 @@ def _policy(**filesystem_policy: object) -> SecurityPolicy:
         "/",
         "/etc",
         "/etc/shadow",
+        "//etc/shadow",
         "/proc/1/environ",
         "/sys/kernel",
         "/dev/sda",
@@ -42,7 +43,7 @@ def _policy(**filesystem_policy: object) -> SecurityPolicy:
     ],
 )
 def test_is_sensitive_host_path_blocks_dangerous_roots(host_path: str) -> None:
-    assert PolicyEngine._is_sensitive_host_path(host_path) is True
+    assert PolicyEngine.is_sensitive_host_path(host_path) is True
 
 
 @pytest.mark.parametrize(
@@ -56,7 +57,7 @@ def test_is_sensitive_host_path_blocks_dangerous_roots(host_path: str) -> None:
     ],
 )
 def test_is_sensitive_host_path_allows_project_paths(safe_path: str) -> None:
-    assert PolicyEngine._is_sensitive_host_path(safe_path) is False
+    assert PolicyEngine.is_sensitive_host_path(safe_path) is False
 
 
 @pytest.mark.parametrize(
@@ -107,3 +108,19 @@ def test_windows_bounded_acl_roots_rejects_sensitive_host_paths() -> None:
         [],
     )
     assert roots == [r"C:\Users\alice\.jiuwenbox\workspace\sbx1", r"C:\Users\project"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX standard mount")
+@pytest.mark.parametrize("mode", ["ro", "rw"])
+def test_standard_dns_mount_is_only_allowed_read_only(tmp_path, mode):
+    policy = _policy(bind_mounts=[{
+        "host_path": "/etc/resolv.conf",
+        "sandbox_path": "/etc/resolv.conf",
+        "mode": mode,
+    }])
+    engine = _engine(tmp_path)
+    if mode == "ro":
+        engine.validate_policy(policy)
+    else:
+        with pytest.raises(PolicyValidationError, match="sensitive system path"):
+            engine.validate_policy(policy)

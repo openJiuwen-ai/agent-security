@@ -130,7 +130,7 @@ def _bounded_acl_roots(workspace, read_write, bind_mounts) -> list[str]:
     roots = []
     for path in candidates:
         if path:
-            if path != workspace and PolicyEngine._is_sensitive_host_path(str(path)):
+            if path != workspace and PolicyEngine.is_sensitive_host_path(str(path)):
                 raise ValueError(f"Refusing to grant sandbox ACL on sensitive host path: {path!r}")
             roots.append(path)
     return roots
