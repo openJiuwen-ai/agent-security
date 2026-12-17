@@ -177,6 +177,7 @@ STATIC_RULE_CATEGORIES: dict[str, str] = {
     "file_integrity.unknown_extension": "coverage-gap",
     "file_integrity.nested_archive_depth": "coverage-gap",
     "file_integrity.scan_budget_exceeded": "coverage-gap",
+    "file_integrity.file_size_exceeded": "coverage-gap",
     # llm_tp4
     "llm_tp4.declared_mismatch": CATEGORY_OTHER,
 }

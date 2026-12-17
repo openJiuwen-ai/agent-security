@@ -30,7 +30,7 @@ import zlib
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
-from security_skill_scan.core.types import FileChunk
+from security_skill_scan.core.types import ExcludedFile, FileChunk
 from security_skill_scan.readers._chunking import _add_chunks_for_file
 from security_skill_scan.readers._extensions import (
     CODE_EXTENSIONS,
@@ -126,6 +126,9 @@ class UnpackResult:
 
     depth_exceeded: list[tuple[str, int]] = field(default_factory=list)
     """``(archive_rel, size)`` of archives too deeply nested to unpack."""
+
+    excluded_members: list[ExcludedFile] = field(default_factory=list)
+    """Members left unscanned by a size, budget or member-count cap."""
 
     hard_failure: str | None = None
     """Set when members could not be read, so the scan must be reported failed."""
@@ -236,14 +239,18 @@ def _unpack_into(
     root = extract_root.resolve()
     with zf:
         infos = zf.infolist()
+        inspected = infos[:MAX_ARCHIVE_MEMBERS]
         if len(infos) > MAX_ARCHIVE_MEMBERS:
             result.warnings.append(
                 f"{archive_rel}: holds {len(infos)} members; only the first "
                 f"{MAX_ARCHIVE_MEMBERS} are inspected"
             )
+            _record_unscanned_archive_members(
+                infos[MAX_ARCHIVE_MEMBERS:], archive_rel, result
+            )
 
         declared_total = 0
-        for info in infos[:MAX_ARCHIVE_MEMBERS]:
+        for idx, info in enumerate(inspected):
             target = _member_target(info, archive_rel, root, result.warnings)
             if target is None:
                 continue
@@ -251,6 +258,18 @@ def _unpack_into(
 
             size = info.file_size
             if size > MAX_ARCHIVE_MEMBER_BYTES:
+                member_key = f"{archive_rel}{ARCHIVE_MEMBER_SEPARATOR}{member_rel}"
+                unique_key = _dedupe_member_key(
+                    member_key, out_chunks, out_raw, result.excluded_members
+                )
+                if unique_key != member_key:
+                    result.warnings.append(
+                        f"{archive_rel}: duplicate member {member_rel!r} kept as "
+                        f"{unique_key!r}"
+                    )
+                result.excluded_members.append(
+                    ExcludedFile(unique_key, "exceeds_file_size", size)
+                )
                 result.warnings.append(
                     f"{archive_rel}: skipped member {info.filename!r} "
                     f"({size} bytes > {MAX_ARCHIVE_MEMBER_BYTES})"
@@ -262,12 +281,18 @@ def _unpack_into(
                     f"{archive_rel}: stopped unpacking — {declared_total} uncompressed bytes "
                     f"reached the {MAX_ARCHIVE_TOTAL_BYTES} byte cap"
                 )
+                _record_unscanned_archive_members(
+                    inspected[idx:], archive_rel, result
+                )
                 break
 
             if not budget.can_admit(size):
                 result.warnings.append(
                     f"{archive_rel}: stopped unpacking — remaining members exceed the "
                     "total scan size budget"
+                )
+                _record_unscanned_archive_members(
+                    inspected[idx:], archive_rel, result
                 )
                 break
 
@@ -301,7 +326,9 @@ def _unpack_into(
             # earlier chunks would let an attacker hide malicious content in
             # the first copy while the report shows the benign second one, so
             # keep every copy under a distinct key.
-            unique_key = _dedupe_member_key(nested_key, out_chunks, out_raw)
+            unique_key = _dedupe_member_key(
+                nested_key, out_chunks, out_raw, result.excluded_members
+            )
             if unique_key != nested_key:
                 result.warnings.append(
                     f"{archive_rel}: duplicate member {member_rel!r} kept as "
@@ -322,6 +349,7 @@ def _unpack_into(
                 )
                 result.warnings.extend(nested.warnings)
                 result.depth_exceeded.extend(nested.depth_exceeded)
+                result.excluded_members.extend(nested.excluded_members)
                 if nested.hard_failure is not None:
                     result.hard_failure = nested.hard_failure
             else:
@@ -333,6 +361,38 @@ def _unpack_into(
                     out_raw=out_raw,
                 ):
                     result.hard_failure = "archive_member_read_failed"
+
+
+def _record_unscanned_archive_members(
+    infos: list[zipfile.ZipInfo],
+    archive_rel: str,
+    result: UnpackResult,
+) -> None:
+    """Record one coverage-gap entry for members a cap left unread.
+
+    Calls for the same archive cover disjoint ranges (the tail past the
+    member cap and the inspected remainder stopped by a byte cap), so their
+    byte counts are merged instead of emitting duplicate entries/findings.
+    """
+    remaining_bytes = 0
+    for info in infos:
+        remaining_bytes += info.file_size
+    if remaining_bytes <= 0:
+        return
+    for index, existing in enumerate(result.excluded_members):
+        if (
+            existing.relative_path == archive_rel
+            and existing.reason == "exceeds_total_scan_size"
+        ):
+            result.excluded_members[index] = ExcludedFile(
+                archive_rel,
+                "exceeds_total_scan_size",
+                existing.size_bytes + remaining_bytes,
+            )
+            return
+    result.excluded_members.append(
+        ExcludedFile(archive_rel, "exceeds_total_scan_size", remaining_bytes)
+    )
 
 
 def _member_target(
@@ -410,8 +470,11 @@ def _dedupe_member_key(
     key: str,
     out_chunks: dict[str, list[FileChunk]],
     out_raw: dict[str, str],
+    excluded_members: list[ExcludedFile],
 ) -> str:
     """Return *key*, or ``key (duplicate N)`` if it is already in use."""
+    excluded_keys = {excluded.relative_path for excluded in excluded_members}
+
     def taken(candidate: str) -> bool:
         # A candidate is busy when the key itself exists (or an archive was
         # already unpacked under it).  The prefix must be built from the
@@ -422,7 +485,9 @@ def _dedupe_member_key(
         return (
             candidate in out_chunks
             or candidate in out_raw
+            or candidate in excluded_keys
             or any(existing.startswith(child_prefix) for existing in out_chunks)
+            or any(existing.startswith(child_prefix) for existing in excluded_keys)
         )
 
     if not taken(key):

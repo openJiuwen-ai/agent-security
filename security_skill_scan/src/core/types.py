@@ -275,11 +275,11 @@ class SkillFile:
 class ExcludedFile:
     """A file that was excluded from content scanning (metadata only).
 
-    Populated when a file cannot be scanned: it exceeds the total size
-    limit, could not be read/stat'ed, sits in an unreadable directory, or
-    lives inside an archive that could not be opened.  The orchestrator
-    emits ``file_excluded`` audit events; unreadable input also fails the
-    scan.
+    Populated when a file cannot be scanned: it exceeds the per-file or
+    total size limit, could not be read/stat'ed, sits in an unreadable
+    directory, or lives inside an archive that could not be opened.  The
+    orchestrator emits ``file_excluded`` audit events; unreadable input
+    also fails the scan.
     """
 
     relative_path: str
@@ -331,8 +331,9 @@ class SkillContext:
 
     excluded_files: list[ExcludedFile] = field(default_factory=list)
     """Files excluded from content scanning (metadata only), e.g. because
-    the total scan size limit was exceeded.  The orchestrator emits
-    ``file_excluded`` audit events for each entry."""
+    a file exceeded the per-file limit or the total scan size limit was
+    exceeded.  The orchestrator emits ``file_excluded`` audit events for
+    each entry."""
 
     warnings: list[str] = field(default_factory=list)
     """Warnings accumulated during stage execution.  The orchestrator reads
