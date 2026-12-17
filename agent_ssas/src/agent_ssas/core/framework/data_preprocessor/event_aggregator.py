@@ -250,12 +250,17 @@ class EventAggregator:
         # 只移除同一 interaction_seq + session_id 的事件,
         # 避免交错会话时误删其他会话的事件。
         if start_index >= 0:
-            self._stack[:] = [
-                ev for i, ev in enumerate(self._stack)
-                if i < start_index
-                or ev.event_node.interaction_seq != interaction_seq
-                or ev.event_node.session_id != session_id
-            ]
+            keep: list[UnifiedEvent] = []
+            for i, ev in enumerate(self._stack):
+                if i < start_index:
+                    keep.append(ev)
+                    continue
+                if ev.event_node.interaction_seq != interaction_seq:
+                    keep.append(ev)
+                    continue
+                if ev.event_node.session_id != session_id:
+                    keep.append(ev)
+            self._stack[:] = keep
 
         return [aggregated]
 
