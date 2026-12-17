@@ -120,6 +120,7 @@ class BackgroundJob:
 
 def _bounded_acl_roots(workspace, read_write, bind_mounts) -> list[str]:
     """Collect non-empty ACL roots from the workspace and policy paths."""
+    from jiuwenbox.server.policy_engine import PolicyEngine
 
     candidates = [workspace]
     if read_write:
@@ -129,6 +130,8 @@ def _bounded_acl_roots(workspace, read_write, bind_mounts) -> list[str]:
     roots = []
     for path in candidates:
         if path:
+            if path != workspace and PolicyEngine.is_sensitive_host_path(str(path)):
+                raise ValueError(f"Refusing to grant sandbox ACL on sensitive host path: {path!r}")
             roots.append(path)
     return roots
 
