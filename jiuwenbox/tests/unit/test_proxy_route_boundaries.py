@@ -99,7 +99,18 @@ async def test_connection_consumes_proxy_token_without_forwarding_it(monkeypatch
     connect = AsyncMock(return_value=(upstream_reader, upstream_writer))
     monkeypatch.setattr("asyncio.open_connection", connect)
 
-    await proxy._handle_connection(client_reader, client_writer)
+    server_socket = MagicMock()
+    server_socket.getsockname.return_value = ("localhost", 8080)
+    server = MagicMock(sockets=[server_socket], wait_closed=AsyncMock())
+    start_server = AsyncMock(return_value=server)
+    monkeypatch.setattr("asyncio.start_server", start_server)
+
+    await proxy.start()
+    try:
+        handler = start_server.await_args.args[0]
+        await handler(client_reader, client_writer)
+    finally:
+        await proxy.stop()
 
     connect.assert_awaited_once()
     forwarded = upstream_writer.write.call_args.args[0]
