@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hmac
 import logging
 import re
 import ssl
@@ -358,21 +359,22 @@ class InferencePrivacyProxy:
                 await client_writer.drain()
                 return
 
-            if self.config.auth_token:
-                import hmac
-                header_block = request_data[:headers_end].decode("latin-1", errors="replace")
-                supplied = ""
-                for line in header_block.split("\r\n")[1:]:
-                    if ":" not in line:
+            proxy_token = self.config.auth_token.encode("utf-8") if self.config.auth_token else b""
+            if proxy_token:
+                header_block = request_data[:headers_end]
+                supplied = b""
+                for line in header_block.split(b"\r\n")[1:]:
+                    name, sep, value = line.partition(b":")
+                    if not sep:
                         continue
-                    k, v = line.split(":", 1)
-                    k_low = k.strip().lower()
-                    if k_low == "x-proxy-auth":
-                        supplied = v.strip()
+                    name = name.strip().lower()
+                    value = value.strip()
+                    if name == b"x-proxy-auth":
+                        supplied = value
                         break
-                    if k_low == "authorization" and v.strip().lower().startswith("bearer "):
-                        supplied = v.strip()[7:].strip()
-                if not supplied or not hmac.compare_digest(supplied, self.config.auth_token):
+                    if name == b"authorization" and value.lower().startswith(b"bearer "):
+                        supplied = value[7:].strip()
+                if not supplied or not hmac.compare_digest(supplied, proxy_token):
                     body = b"Unauthorized"
                     resp = (
                         b"HTTP/1.1 401 Unauthorized\r\n"
@@ -430,9 +432,18 @@ class InferencePrivacyProxy:
             for i, line in enumerate(header_lines):
                 if i == 0:
                     new_headers.append(new_request_line)
-                elif line.lower().startswith("host:"):
-                    new_headers.append(f"Host: {route.target_host}")
                 else:
+                    header_name, _, value = line.partition(":")
+                    header_name = header_name.strip().lower()
+                    if header_name == "host":
+                        new_headers.append(f"Host: {route.target_host}")
+                        continue
+                    if proxy_token and header_name == "x-proxy-auth":
+                        continue
+                    if proxy_token and header_name == "authorization":
+                        scheme, _, token = value.strip().partition(" ")
+                        if scheme.lower() == "bearer" and hmac.compare_digest(token.strip().encode(), proxy_token):
+                            continue
                     new_headers.append(line)
             
             new_headers_raw = "\r\n".join(new_headers)

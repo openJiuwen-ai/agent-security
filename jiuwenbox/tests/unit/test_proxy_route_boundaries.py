@@ -3,6 +3,10 @@
 
 from __future__ import annotations
 
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
 from jiuwenbox.proxy.inference_privacy_proxy import (
     InferencePrivacyProxy,
     InferencePrivacyProxyConfig,
@@ -71,3 +75,34 @@ class TestRouteMatchingBoundaries:
     def test_fragment_is_ignored_for_matching():
         proxy = _proxy(_route("/api"))
         assert proxy.match_route("/api#frag") is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header,upstream_auth", [
+    ("X-Proxy-Auth: ejemplo-ñ", "Bearer upstream-credential"),
+    ("Authorization: Bearer ejemplo-ñ", ""),
+])
+async def test_connection_consumes_proxy_token_without_forwarding_it(monkeypatch, header, upstream_auth):
+    route = _route()
+    proxy = InferencePrivacyProxy(InferencePrivacyProxyConfig(
+        auth_token="ejemplo-ñ", routes=[route],
+    ))
+    proxy.enable_route(route.path_prefix)
+    headers = [header]
+    if upstream_auth:
+        headers.append(f"Authorization: {upstream_auth}")
+    request = "\r\n".join(["GET /llm HTTP/1.1", "Host: test", *headers, "", ""]).encode("utf-8")
+    client_reader = MagicMock(read=AsyncMock(side_effect=[request, b""]))
+    client_writer = MagicMock(drain=AsyncMock(), wait_closed=AsyncMock())
+    upstream_reader = MagicMock(read=AsyncMock(return_value=b""))
+    upstream_writer = MagicMock(drain=AsyncMock())
+    connect = AsyncMock(return_value=(upstream_reader, upstream_writer))
+    monkeypatch.setattr("asyncio.open_connection", connect)
+
+    await proxy._handle_connection(client_reader, client_writer)
+
+    connect.assert_awaited_once()
+    forwarded = upstream_writer.write.call_args.args[0]
+    assert "ejemplo-ñ".encode() not in forwarded
+    if upstream_auth:
+        assert upstream_auth.encode() in forwarded
