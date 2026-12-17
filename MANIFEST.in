@@ -7,4 +7,7 @@ include agent_ssas/pyproject.toml
 include jiuwenbox/pyproject.toml
 include security_gateway/pyproject.toml
 include foundation/agent-security-dll/pyproject.toml
+include foundation/security-accel/pyproject.toml
+include foundation/security-accel/build_native.py
+include foundation/security-accel/csrc/security_accel.cpp
 include foundation/security-mask/pyproject.toml
