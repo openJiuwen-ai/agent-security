@@ -8,6 +8,7 @@ import uuid
 import pytest
 
 from security_gateway.vault import Config, Record, Schema, Type, Vault, Value
+from security_gateway.vault.certificates import NodeCredentials, PeerTrust
 from security_gateway.vault.etcd import EtcdConfig
 from security_gateway.vault.errors import SchemaMismatchError
 from security_gateway.vault.schema import FieldDef
@@ -28,16 +29,16 @@ def _schema(version: int) -> Schema:
     return Schema(version=version, fields=fields)
 
 
-def _cfg(directory, cert, key, pin, namespace):
+def _cfg(directory, cert, key, pin, namespace, node_id="schema-node-a"):
     return Config(
         data_dir=str(directory),
+        multi_process=True,
         etcd=EtcdConfig(
             endpoints=(os.environ["CRED_ROUTER_ETCD_ENDPOINT"],),
             namespace=namespace,
-            node_id="schema-" + uuid.uuid4().hex[:8],
-            identity_cert_file=str(cert),
-            identity_key_file=str(key),
-            trusted_cert_sha256=(pin,),
+            node_id=node_id,
+            node=NodeCredentials(cert_file=str(cert), key_file=str(key)),
+            trust=PeerTrust(ca_file="", fingerprints=(pin,)),
             fetch_timeout=2.0,
         ),
     )
@@ -59,16 +60,24 @@ def test_a_fresh_node_cannot_declare_a_newer_schema(tmp_path):
 
         with pytest.raises(SchemaMismatchError, match="cluster is on schema v1"):
             Vault.open(
-                _cfg(tmp_path / "second", cert, key, pin, namespace), _schema(2)
+                _cfg(
+                    tmp_path / "second",
+                    cert,
+                    key,
+                    pin,
+                    namespace,
+                    node_id="schema-node-b",
+                ),
+                _schema(2),
             )
 
-        third = Vault.open(
-            _cfg(tmp_path / "third", cert, key, pin, namespace), _schema(1)
+        existing = Vault.open(
+            _cfg(tmp_path / "first", cert, key, pin, namespace), _schema(1)
         )
         try:
-            assert third.get("one").get("secret").as_bytes() == b"x"
+            assert existing.get("one").get("secret").as_bytes() == b"x"
         finally:
-            third.close()
+            existing.close()
     finally:
         drop_namespace(os.environ["CRED_ROUTER_ETCD_ENDPOINT"], namespace)
 

@@ -56,12 +56,17 @@ def split_endpoint(endpoint: str, default_port: int = 2379) -> tuple[str, int]:
 
 
 def tls_client_kwargs(ca_file: str, cert_file: str, key_file: str) -> dict[str, Any]:
-    """The keyword arguments the etcd client takes for its TLS material."""
-    return {
-        "ca_cert": ca_file,
-        "cert_cert": cert_file,
-        "cert_key": key_file,
-    }
+    """The keyword arguments the etcd client takes for its TLS material.
+
+    ``python-etcd3`` takes ``cert_cert``/``cert_key`` whenever they are
+    not ``None``; an empty string still makes it open ``""``. Omit the
+    pair when the client certificate is not configured.
+    """
+    kwargs: dict[str, Any] = {"ca_cert": ca_file}
+    if cert_file and key_file:
+        kwargs["cert_cert"] = cert_file
+        kwargs["cert_key"] = key_file
+    return kwargs
 
 
 def build_etcd_client(

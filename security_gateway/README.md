@@ -99,14 +99,127 @@ vault.put(record)
 secret = vault.get("some/record/id").get_bytes("secret")
 ```
 
+## etcd and the cluster
+
+etcd is the write authority for the vault. With no `etcd` section, the vault
+is a local single-machine store.
+
+### Client
+
+`etcd.client` selects the backend. The two backends are mutually exclusive
+optional extras and there is **no automatic fallback**:
+
+```sh
+pip install "security-gateway[etcd3gw]"   # default; HTTP/JSON gateway, no protobuf
+pip install "security-gateway[etcd3]"     # gRPC; needs protobuf<4
+```
+
+`etcd3gw` needs the server's `/v3/*` HTTP gateway and Python 3.11+. If the
+selected backend is not installed, connecting fails; it never silently
+switches to the other one.
+
+### Node identity
+
+The node id is no longer configured. The first etcd-mode open generates and
+persists a UUID in `<data_dir>/node-id`; losing the data directory makes the
+node new. An old deployment may use `cluster.node_id` as a one-time migration
+seed; once the file exists it is not read again.
+
+The identity keypair belongs in the node key store: a standalone, single-node
+vault whose path is outside every vault's data directory.
+
+```yaml
+node_key_store:
+  data_dir: /var/lib/security-gateway/node-keys
+  logical_name: vault
+cluster:
+  node_ca_file: /etc/security-gateway/node-ca.pem
+```
+
+```sh
+python -m security_gateway.vault.provision \
+  --store /var/lib/security-gateway/node-keys \
+  --logical vault \
+  --cert /etc/security-gateway/node.pem \
+  --key /etc/security-gateway/node.key
+```
+
+The router's own credential vault uses `--logical credentials`. The runtime
+only reads the store; it never writes it.
+
+### The four certificate roles
+
+| Setting | Role |
+|---|---|
+| `etcd.tls.server_ca_file` | Authenticates the etcd server |
+| `etcd.tls.client_cert_file` / `client_key_file` | The certificate this node presents to etcd (mTLS) |
+| `cluster.node_cert_file` / `node_key_file` | The node's handover identity; must be ECDSA (or supplied by `node_key_store`) |
+| `cluster.node_ca_file` / `trusted_peer_fingerprints` / `trust_roster` | Which node certificates may receive the fleet key; set either the CA or the pins, or set `trust_roster: true` with etcd mTLS |
+
+`etcd.tls.server_ca_file` may stand alone; the client certificate and key must
+be set together. The node identity and the etcd client certificate are
+different material and are never substituted for each other.
+
+The cluster trust anchor may be replaced by explicit roster trust: set
+`cluster.trust_roster: true` together with etcd mutual TLS
+(`etcd.tls.server_ca_file` plus `client_cert_file`/`client_key_file`) and every
+endpoint using `https://`. Merely configuring mTLS does not switch the trust
+policy: without `trust_roster` a missing anchor is still refused. In roster
+mode the node trusts a valid client-auth certificate from the etcd roster,
+assuming etcd itself enforces `--client-cert-auth` and RBAC and that only
+trusted fleet nodes hold etcd client certificates. Plaintext etcd and
+server-only TLS still require exactly one of `cluster.node_ca_file` or
+`cluster.trusted_peer_fingerprints`. `platform.Config.validate()` recognizes mTLS from the explicit `etcd.tls` files,
+or from `node_key_store` when it is enabled (the vault verifies the stored
+client pair when opening); when opening the vault `Config` directly, a client
+pair supplied by `node_key_store` also counts.
+
+Three configurations:
+
+```yaml
+# 1. Plaintext etcd
+etcd:
+  endpoints: ["http://127.0.0.1:2379"]
+  namespace: credential-router
+  client: etcd3gw
+cluster:
+  node_ca_file: /etc/security-gateway/node-ca.pem
+node_key_store:
+  data_dir: /var/lib/security-gateway/node-keys
+```
+
+```yaml
+# 2. Server authentication only
+etcd:
+  endpoints: ["https://etcd.example:2379"]
+  tls:
+    server_ca_file: /etc/etcd/ca.pem
+```
+
+```yaml
+# 3. mTLS
+etcd:
+  endpoints: ["https://etcd.example:2379"]
+  tls:
+    server_ca_file: /etc/etcd/ca.pem
+    client_cert_file: /etc/etcd/client.pem
+    client_key_file: /etc/etcd/client.key
+```
+
+> Examples 2 and 3 show only the `etcd` section. A real configuration also needs the `cluster` identity and `node_key_store` (or `cluster.node_cert_file`/`node_key_file`). Examples 1 and 2 also need a `cluster` trust anchor; to omit it, example 3 must also set `cluster.trust_roster: true` (mTLS on `https://` endpoints is a prerequisite, not an implicit switch), otherwise `validate()` refuses it.
+
+### Departing nodes
+
+Each node refreshes its roster `last_seen`. A node with neither presence nor a
+refresh for `ROSTER_GRACE_SECONDS` (one hour today) is pruned from the roster.
+The grace is far longer than the 15-second presence lease, so a short
+partition never deletes a live node.
+
 ## Current scope
 
 - The package does not open a port and does not implement a UDS server. HTTP
   APIs, credential routing, and the LLM-gateway integration belong to the
   consuming application.
-- etcd and cluster sync are port skeletons and currently cannot be imported:
-  they reference a `security_gateway.credmgr` subpackage that is not shipped.
-  These modules are not usable yet; only the single-machine vault works today.
 - The on-disk VREC container, the wrapped DEK, the key snapshot file, the SQLite
   DDL, and the key derivation parameters are compatibility contracts. Changing
   one requires a migration on both sides.

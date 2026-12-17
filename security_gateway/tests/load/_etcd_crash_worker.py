@@ -21,6 +21,7 @@ import traceback
 from pathlib import Path
 
 from security_gateway.vault import Config, Schema, Type, Vault, rotate_dek
+from security_gateway.vault.certificates import NodeCredentials, PeerTrust
 from security_gateway.vault.etcd import EtcdConfig
 from security_gateway.vault.record import Record, Value
 from security_gateway.vault.schema import FieldDef
@@ -56,9 +57,11 @@ def _open() -> Vault:
                 endpoints=(os.environ["CRASH_ENDPOINT"],),
                 namespace=os.environ["CRASH_NS"],
                 node_id=os.environ["CRASH_NODE"],
-                trusted_cert_sha256=pins,
-                identity_cert_file=os.environ["CRASH_CERT"],
-                identity_key_file=os.environ["CRASH_KEY"],
+                node=NodeCredentials(
+                    cert_file=os.environ["CRASH_CERT"],
+                    key_file=os.environ["CRASH_KEY"],
+                ),
+                trust=PeerTrust(ca_file="", fingerprints=tuple(pins)),
                 fetch_timeout=15.0,
             ),
         ),
