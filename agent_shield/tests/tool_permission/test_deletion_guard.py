@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_shield.tool_permission.delguard import deletion_guard as deletion_guard_module
 from agent_shield.tool_permission.delguard.del_count import count_deletion_targets
 from agent_shield.tool_permission.delguard.deletion_guard import DeletionGuard
 from agent_shield.tool_permission.models import PermissionLevel
@@ -87,3 +88,21 @@ def test_quoted_comma_in_delete_filename_is_one_target(tmp_path):
     )
     assert count == 1
     assert [Path(path).resolve() for path in paths] == [target]
+
+
+def test_unexpected_count_failure_asks_instead_of_bypassing(tmp_path, monkeypatch):
+    def _raise(*_args, **_kwargs):
+        raise RuntimeError("count crashed")
+
+    monkeypatch.setattr(deletion_guard_module, "count_deletion_targets", _raise)
+    guard = DeletionGuard(
+        soft_delete_enabled=True,
+        workspace_root=str(tmp_path),
+    )
+
+    result = guard.evaluate("bash", {"command": "rm -rf victim"})
+
+    assert result is not None
+    assert result.permission is PermissionLevel.ASK
+    assert result.matched_rule == "del_guard:batch_delete"
+    assert result.reason == "删除数量估算失败，无法确认删除范围，需要确认"
