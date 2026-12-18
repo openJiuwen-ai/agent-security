@@ -563,17 +563,27 @@ class InferencePrivacyProxyManager:
             if route_idx is None:
                 raise ValueError(f"Proxy '{name}' not found")
 
+            removed_route = global_instance.config.routes[route_idx]
+            if global_instance.proxy is not None:
+                global_instance.proxy.disable_route(removed_route.path_prefix)
             global_instance.config.routes.pop(route_idx)
+            global_instance.route_states.pop(name, None)
             global_instance.add_log(f"Deleted route: {name}")
             logger.info("Deleted route '%s'", name)
 
+            if (
+                global_instance.get_enabled_route_count() == 0
+                and global_instance.proxy is not None
+            ):
+                try:
+                    await global_instance.proxy.stop()
+                except Exception as e:
+                    logger.warning("Error stopping proxy during delete: %s", e)
+                global_instance.proxy = None
+                global_instance.state = ProxyState.STOPPED
+                global_instance.started_at = None
+
             if len(global_instance.config.routes) == 0:
-                if global_instance.state == ProxyState.RUNNING:
-                    try:
-                        if global_instance.proxy:
-                            await global_instance.proxy.stop()
-                    except Exception as e:
-                        logger.warning("Error stopping proxy during delete: %s", e)
                 del self._proxies["default"]
                 logger.info("Deleted global proxy (no routes remaining)")
 
