@@ -123,7 +123,7 @@ def _get_syscall_numbers() -> dict[str, int]:
         if not header.exists():
             continue
         try:
-            for line in header.read_text().splitlines():
+            for line in header.read_text(encoding="utf-8").splitlines():
                 line = line.strip()
                 if not line.startswith("#define __NR_"):
                     continue
@@ -137,7 +137,7 @@ def _get_syscall_numbers() -> dict[str, int]:
                     table.setdefault(name, int(parts[2]))
                 except ValueError:
                     continue
-        except OSError:
+        except (OSError, UnicodeError):
             continue
 
     return table

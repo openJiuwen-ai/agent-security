@@ -312,7 +312,7 @@ class PolicyEngine:
         self.policies_dir.mkdir(parents=True, exist_ok=True)
         policy_path = self.policies_dir / f"{sandbox_id}_sandbox_policy.yaml"
 
-        with open(policy_path, "w") as f:
+        with open(policy_path, "w", encoding="utf-8") as f:
             yaml.safe_dump(resolved, f, default_flow_style=False, allow_unicode=True)
 
         logger.info("Wrote sandbox policy to %s", policy_path)

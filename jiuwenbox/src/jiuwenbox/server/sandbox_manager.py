@@ -290,7 +290,7 @@ class SandboxManager:
         """
         for state_file in self.state_dir.glob("*.json"):
             try:
-                data = json.loads(state_file.read_text())
+                data = json.loads(state_file.read_text(encoding="utf-8"))
                 ref = SandboxRef.model_validate(data)
                 self._sandboxes[ref.id] = ref
                 logger.info("Loaded sandbox state: %s (%s)", ref.id, ref.phase.value)
@@ -819,7 +819,7 @@ class SandboxManager:
         # would turn every create into an unhandled FileNotFoundError / HTTP 500.
         self.state_dir.mkdir(parents=True, exist_ok=True)
         path = self.state_dir / f"{sandbox.id}.json"
-        path.write_text(sandbox.model_dump_json(indent=2))
+        path.write_text(sandbox.model_dump_json(indent=2), encoding="utf-8")
 
     def _delete_state(self, sandbox_id: str) -> None:
         path = self.state_dir / f"{sandbox_id}.json"
