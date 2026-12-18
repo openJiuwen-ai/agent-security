@@ -21,7 +21,7 @@ def _verify_limits(handle: cgroup.CgroupHandle, policy: CgroupPolicy) -> None:
         for path in handle.paths:
             field = path / filename
             if field.is_file():
-                return field.read_text().strip()
+                return field.read_text(encoding="utf-8").strip()
         raise OSError("missing_controller")
 
     v2 = handle.backend is cgroup.CgroupBackend.V2
@@ -48,11 +48,11 @@ def cleanup(paths: list[Path], tracked: list[int], seconds: float, lifetime: int
             try:
                 events = path / "cgroup.events"
                 if events.is_file():
-                    if "populated 0" not in events.read_text().splitlines():
-                        (path / "cgroup.kill").write_text("1")
+                    if "populated 0" not in events.read_text(encoding="utf-8").splitlines():
+                        (path / "cgroup.kill").write_text("1", encoding="utf-8")
                         clean = False
                         continue
-                elif (path / "cgroup.procs").read_text().strip():
+                elif (path / "cgroup.procs").read_text(encoding="utf-8").strip():
                     # v1 PIDs are only inspected here. Numeric PID reuse is
                     # avoided by killing registered trees via their pidfds.
                     clean = False

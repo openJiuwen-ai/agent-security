@@ -466,7 +466,7 @@ class ConchRuntime(RuntimeAdapter):
                 raise RuntimeError(f"Conch sandbox {sandbox_id} already has an active handle")
 
         policy = SecurityPolicy.model_validate(
-            yaml.safe_load(Path(policy_path).read_text())
+            yaml.safe_load(Path(policy_path).read_text(encoding="utf-8"))
         )
         template_name = resolve_conch_template_name(policy)
         volume_mounts = map_conch_volume_mounts(policy)

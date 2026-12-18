@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """SkillContextBuilder — async builder that scans a skill directory
 and produces a fully populated ``SkillContext`` (§10.4).
 
@@ -225,7 +227,9 @@ class SkillContextBuilder:
                         )
                     else:
                         try:
-                            doc_content = declaration_path.read_text(errors="ignore")
+                            doc_content = declaration_path.read_text(
+                                encoding="utf-8", errors="ignore"
+                            )
                             raw_files[declaration_doc] = doc_content
                             doc_lines = doc_content.count("\n") + 1
                             _record_declaration(doc_content, doc_stat.st_size)
