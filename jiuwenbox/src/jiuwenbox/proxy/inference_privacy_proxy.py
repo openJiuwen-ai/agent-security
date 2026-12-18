@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 
 
 PLACEHOLDER = "<placeholder>"
+HEADER_READ_TIMEOUT_SECONDS = 10.0
 
 
 def _prefix_matches_path(prefix: str, path: str) -> bool:
@@ -326,7 +327,23 @@ class InferencePrivacyProxy:
 
         target_writer: asyncio.StreamWriter | None = None
         try:
-            request_data = await client_reader.read(65536)
+            request_data = b""
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + HEADER_READ_TIMEOUT_SECONDS
+            while b"\r\n\r\n" not in request_data and len(request_data) < 65536:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    break
+                try:
+                    chunk = await asyncio.wait_for(
+                        client_reader.read(65536 - len(request_data)),
+                        timeout=remaining,
+                    )
+                except asyncio.TimeoutError:
+                    break
+                if not chunk:
+                    break
+                request_data += chunk
             if not request_data:
                 self._log(f"[{conn_id}] No data received")
                 return
