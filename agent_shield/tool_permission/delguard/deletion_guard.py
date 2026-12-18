@@ -141,9 +141,13 @@ class DeletionGuard:
                 matched_rule="del_guard:batch_delete",
                 reason="删除范围分析或目录扫描不完整，无法完整估算删除数量，需要确认",
             )
-        except Exception:  # noqa: BLE001 - fail-open
+        except Exception:  # fail-closed: count failure must not bypass ASK
             logger.warning("[DeletionGuard] count failed tool=%s", tool_name, exc_info=True)
-            return None
+            return PermissionResult(
+                permission=PermissionLevel.ASK,
+                matched_rule="del_guard:batch_delete",
+                reason="删除数量估算失败，无法确认删除范围，需要确认",
+            )
 
         if count == 0:
             return None
