@@ -30,7 +30,7 @@ from .path_extract import (
 from .path_policy import (
     strictest as tiered_strictest,
 )
-from .policy_sources import SOURCE_BUILTIN, SOURCE_USER
+from .policy_sources import POLICY_SOURCE_IDS, SOURCE_BUILTIN, SOURCE_USER
 from .tool_categories import (
     is_shell_tool,
     shell_tools_from_config,
@@ -461,6 +461,17 @@ def _normalize_native(
                 read_level = item.get("read", defaults.read.value)
                 write_level = item.get("write", defaults.write.value)
                 exec_level = item.get("exec", defaults.exec.value)
+            source = ""
+            if composed:
+                source = item.get("layer")
+                if source is None or source == "":
+                    source = SOURCE_USER
+                    logger.warning(
+                        "file_guard.paths rule missing layer; using user (enabled: %s)",
+                        SOURCE_USER in source_order,
+                    )
+                elif not isinstance(source, str) or source not in POLICY_SOURCE_IDS:
+                    raise ValueError("invalid file_guard.paths layer")
             rule = _compile_path_entry(
                 path_v,
                 read=read_level,
@@ -468,7 +479,7 @@ def _normalize_native(
                 exec_=exec_level,
                 match=match,
                 default_level=PermissionLevel.ASK,
-                source=str(item.get("layer") or "") if composed else "",
+                source=source,
                 explicit_axes=explicit_axes,
                 ignore_case=item.get("ignore_case") is True,
                 read_deny_only=use_read_deny_only,

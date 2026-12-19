@@ -6,13 +6,43 @@ import asyncio
 import tempfile
 from pathlib import Path
 
+import pytest
+
 from agent_shield.tool_permission import PermissionLevel
 from agent_shield.tool_permission.engine import PermissionEngine
-from agent_shield.tool_permission.fileguard.file_guard import build_file_guard_checker
+from agent_shield.tool_permission.fileguard.file_guard import (
+    build_file_guard_checker,
+    normalize_path_guard_config,
+)
 
 
 def _run(awaitable):
     return asyncio.run(awaitable)
+
+
+@pytest.mark.parametrize("source_order", [["user", "cloud"], ["cloud"]])
+def test_composed_path_rule_defaults_to_user_layer(tmp_path, caplog, source_order) -> None:
+    config = normalize_path_guard_config({
+        "composition": {"source_order": source_order},
+        "file_guard": {"enabled": True, "paths": [{"path": str(tmp_path), "read": "deny"}]},
+    })
+
+    assert config.paths[0].source == "user"
+    assert config.source_order == tuple(source_order)
+    assert "file_guard.paths rule missing layer" in caplog.text
+    assert f"enabled: {'user' in source_order}" in caplog.text
+
+
+@pytest.mark.parametrize("layer", ["unknown", False])
+def test_composed_path_rule_rejects_invalid_explicit_layer(tmp_path, layer) -> None:
+    with pytest.raises(ValueError, match=r"invalid file_guard\.paths layer"):
+        normalize_path_guard_config({
+            "composition": {"source_order": ["user"]},
+            "file_guard": {
+                "enabled": True,
+                "paths": [{"path": str(tmp_path), "read": "deny", "layer": layer}],
+            },
+        })
 
 
 def test_file_guard_denies_outside_workspace() -> None:
