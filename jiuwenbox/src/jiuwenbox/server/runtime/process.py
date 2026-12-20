@@ -48,6 +48,7 @@ from jiuwenbox.models.sandbox import (
     ExecResult,
     KillBackgroundJobResult,
 )
+from jiuwenbox.server.environment import strip_service_credentials
 from jiuwenbox.server.runtime import errors as runtime_errors
 from jiuwenbox.server.runtime.base import (
     RuntimeAdapter,
@@ -122,9 +123,9 @@ DEFAULT_SERVER_PROTECT_PORTS: tuple[int, ...] = (8321,)
 def _sandbox_process_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     """Build the environment passed into the sandbox bwrap/daemon process.
 
-    Starts from the server process env (plus optional per-sandbox overrides),
-    then strips ``JIUWENBOX_API_TOKEN`` so the management Bearer credential
-    never becomes visible inside the sandbox.
+    Inherits only the curated host allowlist (plus optional sandbox-side
+    overrides) and strips service credentials so host secrets and the
+    management Bearer token never become visible to host bwrap or sandbox code.
     """
     return build_process_env(extra)
 
@@ -1295,6 +1296,7 @@ class ProcessRuntime(RuntimeAdapter):
         process_gid = config.gid
         if sandbox_env:
             config.env.update(sandbox_env)
+        strip_service_credentials(config.env)
         if workdir:
             config.workdir = workdir
 
@@ -2466,11 +2468,13 @@ class ProcessRuntime(RuntimeAdapter):
             uid = resolve_posix_id(policy.process.run_as_user, kind="user")
             gid = resolve_posix_id(policy.process.run_as_group, kind="group")
             stdout, stderr = self._output_paths.get(sandbox_id, ("", ""))
+            commit_env = dict(env)
+            strip_service_credentials(commit_env)
             message: dict[str, Any] = {
                 "uid": uid,
                 "gid": gid,
                 "landlock_b64": self._landlock_payloads[sandbox_id],
-                "env": env,
+                "env": commit_env,
             }
             pass_fds: list[int] = []
             if stdout or stderr:
@@ -2541,6 +2545,13 @@ class ProcessRuntime(RuntimeAdapter):
         commit_read_fd: int,
     ) -> None:
         """Same startup as ``create``, but stop when the launcher parks."""
+        try:
+            process_env = _sandbox_process_env(None)
+        except ValueError as exc:
+            raise runtime_errors.SandboxCreateError(
+                "Invalid sandbox environment configuration",
+                diagnostic=str(exc),
+            ) from exc
         netns_name = self._ensure_named_netns(slot_id, policy)
         if policy.network.mode == NetworkMode.ISOLATED:
             uplink = self._uplink_handles.get(slot_id)
@@ -2638,7 +2649,7 @@ class ProcessRuntime(RuntimeAdapter):
                 bwrap_args,
                 stdout=startup_log,
                 stderr=subprocess.STDOUT,
-                env=_sandbox_process_env(None),
+                env=process_env,
                 pass_fds=tuple(pass_fds),
                 start_new_session=True,
                 preexec_fn=preexec,
@@ -2702,6 +2713,13 @@ class ProcessRuntime(RuntimeAdapter):
             self._network_modes[sandbox_id] = policy.network.mode
             self._policy_paths[sandbox_id] = Path(policy_path)
         self._output_paths[sandbox_id] = (stdout, stderr)
+        try:
+            process_env = _sandbox_process_env(None)
+        except ValueError as exc:
+            raise runtime_errors.SandboxCreateError(
+                "Invalid sandbox environment configuration",
+                diagnostic=str(exc),
+            ) from exc
         adopted = await self._try_warm_adopt(sandbox_id, policy, Path(policy_path), env)
         if adopted is not None:
             return adopted
@@ -2801,7 +2819,8 @@ class ProcessRuntime(RuntimeAdapter):
             _close_identity_map_pipes(info_r, info_w, block_r, block_w, install=False)
             raise
 
-        process_env = _sandbox_process_env(env)
+        # Request env is injected into the sandbox via bwrap --setenv, never
+        # into the host bwrap process environment (PATH/LD_PRELOAD injection).
         process_env.pop(SANDBOX_IP_ENV, None)
         # ``LISTENER_FD_ENV`` is injected into the sandboxed process via
         # ``BwrapConfig.env`` -> ``bwrap --setenv``; bwrap itself never
@@ -3377,7 +3396,9 @@ class ProcessRuntime(RuntimeAdapter):
         if self._use_python_fastpath(list(call.command), call.sandbox_id):
             request_payload["python_fastpath"] = True
         if call.env:
-            request_payload["env"] = dict(call.env)
+            command_env = dict(call.env)
+            strip_service_credentials(command_env)
+            request_payload["env"] = command_env
         if call.workdir:
             request_payload["workdir"] = call.workdir
         if call.timeout is not None:
@@ -3435,7 +3456,9 @@ class ProcessRuntime(RuntimeAdapter):
             "inherit_stderr": call.inherit_stderr,
         }
         if call.env:
-            request_payload["env"] = dict(call.env)
+            command_env = dict(call.env)
+            strip_service_credentials(command_env)
+            request_payload["env"] = command_env
         if call.workdir:
             request_payload["workdir"] = call.workdir
         header_blob = encode_request(
