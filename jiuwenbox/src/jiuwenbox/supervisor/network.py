@@ -28,6 +28,7 @@ from jiuwenbox.models.policy import (
     NetworkPolicy,
     NetworkRulePolicy,
     NetworkUplinkPolicy,
+    normalize_uplink_interface,
 )
 
 configure_logging()
@@ -870,7 +871,10 @@ _cached_uplink_interface: str | None = None
 
 def resolve_uplink_interface(interface: str) -> str:
     if interface.strip():
-        return interface.strip()
+        try:
+            return normalize_uplink_interface(interface)
+        except ValueError as exc:
+            raise NetworkSetupError(str(exc)) from exc
     global _cached_uplink_interface
     if _cached_uplink_interface:
         return _cached_uplink_interface
