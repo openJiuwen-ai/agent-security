@@ -12,6 +12,7 @@ import socket
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 from jiuwenbox.models.policy import SecurityPolicy
 from jiuwenbox.server.runtime import process as process_runtime
@@ -215,6 +216,60 @@ def test_create_logs_why_the_warm_pool_was_not_used(caplog, monkeypatch):
         )
     assert adopted is None
     assert "Warm pool not used for sb-empty: no parked sandbox available (depth=4)" in caplog.text
+
+
+def test_adopt_warm_slot_installs_host_firewall_rules(monkeypatch, tmp_path):
+    class _OneSlotPool:
+        depth = 1
+
+        @staticmethod
+        def acquire(request):
+            del request
+            return True, "slot-1"
+
+        @staticmethod
+        def mismatch_reasons(request):
+            del request
+            return []
+
+    runtime = ProcessRuntime()
+    policy = SecurityPolicy.model_validate({
+        "name": "warm-host-firewall",
+        "network": {
+            "mode": "host",
+            "egress": {"allowed_domains": ["example.com"]},
+        },
+    })
+    installed = []
+    events = []
+    runtime.attach_warm_pool(_OneSlotPool())
+    monkeypatch.setattr(runtime, "_rekey_sandbox", lambda old, new: None)
+    monkeypatch.setattr(runtime, "_policy_binds_for_sandbox", lambda *args: None)
+    monkeypatch.setattr(runtime, "_mount_into_slot", lambda *args: None)
+    monkeypatch.setattr(runtime, "_rename_slot_netns", lambda *args: None)
+    monkeypatch.setattr(runtime, "_commit_warm_slot", lambda *args: events.append("commit"))
+    monkeypatch.setattr(
+        runtime,
+        "_install_sandbox_host_firewall_rules",
+        lambda sandbox_id, adopted_policy: (
+            installed.append((sandbox_id, adopted_policy)),
+            events.append("install"),
+        ),
+    )
+    monkeypatch.setattr(runtime, "_processes", {"sb-warm-fw": SimpleNamespace(pid=1234)})
+
+    pid = asyncio.run(
+        runtime.claim_warm_sandbox(
+            "sb-warm-fw",
+            policy,
+            tmp_path / "policy.yaml",
+            {},
+        )
+    )
+
+    assert pid == 1234
+    assert installed == [("sb-warm-fw", policy)]
+    assert events == ["install", "commit"]
 
 
 def test_warm_pool_size_defaults_to_eight(monkeypatch):
