@@ -463,15 +463,15 @@ def _normalize_native(
                 exec_level = item.get("exec", defaults.exec.value)
             source = ""
             if composed:
-                source = item.get("layer")
-                if source is None or source == "":
-                    source = SOURCE_USER
-                    logger.warning(
-                        "file_guard.paths rule missing layer; using user (enabled: %s)",
-                        SOURCE_USER in source_order,
-                    )
-                elif not isinstance(source, str) or source not in POLICY_SOURCE_IDS:
+                layer = item.get("layer")
+                if layer is None or layer == "":
+                    logger.warning("file_guard.paths rule missing layer; using unscoped precedence")
+                elif not isinstance(layer, str) or layer not in POLICY_SOURCE_IDS:
                     raise ValueError("invalid file_guard.paths layer")
+                else:
+                    source = layer
+                    if source not in source_order:
+                        logger.warning("file_guard.paths layer %s is not enabled; skipping rule", source)
             rule = _compile_path_entry(
                 path_v,
                 read=read_level,

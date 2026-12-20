@@ -21,16 +21,52 @@ def _run(awaitable):
 
 
 @pytest.mark.parametrize("source_order", [["user", "cloud"], ["cloud"]])
-def test_composed_path_rule_defaults_to_user_layer(tmp_path, caplog, source_order) -> None:
-    config = normalize_path_guard_config({
+def test_composed_path_rule_without_layer_keeps_deny(tmp_path, caplog, source_order) -> None:
+    checker = build_file_guard_checker({
         "composition": {"source_order": source_order},
         "file_guard": {"enabled": True, "paths": [{"path": str(tmp_path), "read": "deny"}]},
     })
 
-    assert config.paths[0].source == "user"
-    assert config.source_order == tuple(source_order)
-    assert "file_guard.paths rule missing layer" in caplog.text
-    assert f"enabled: {'user' in source_order}" in caplog.text
+    assert checker is not None
+    result = checker.evaluate_accesses([(tmp_path / "fixture.txt", "read")])
+    assert result is not None
+    assert result.permission is PermissionLevel.DENY
+    assert "missing layer; using unscoped precedence" in caplog.text
+
+
+def test_composed_unscoped_allow_does_not_override_named_layer(tmp_path) -> None:
+    checker = build_file_guard_checker({
+        "composition": {"source_order": ["user", "cloud"]},
+        "file_guard": {
+            "enabled": True,
+            "paths": [
+                {"path": str(tmp_path), "read": "allow"},
+                {"path": str(tmp_path), "read": "ask", "layer": "cloud"},
+            ],
+        },
+    })
+
+    assert checker is not None
+    result = checker.evaluate_accesses([(tmp_path / "fixture.txt", "read")])
+    assert result is not None
+    assert result.permission is PermissionLevel.ASK
+    assert result.matched_rule is not None and "source:cloud" in result.matched_rule
+
+
+def test_composed_path_rule_warns_for_disabled_explicit_layer(tmp_path, caplog) -> None:
+    checker = build_file_guard_checker({
+        "composition": {"source_order": ["user"]},
+        "file_guard": {
+            "enabled": True,
+            "paths": [{"path": str(tmp_path), "read": "allow", "layer": "cloud"}],
+        },
+    })
+
+    assert checker is not None
+    result = checker.evaluate_accesses([(tmp_path / "fixture.txt", "read")])
+    assert result is not None
+    assert result.permission is PermissionLevel.ASK
+    assert "layer cloud is not enabled; skipping rule" in caplog.text
 
 
 @pytest.mark.parametrize("layer", ["unknown", False])
