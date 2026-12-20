@@ -19,17 +19,25 @@ router = APIRouter(tags=["policies"])
 
 configure_logging()
 logger = logging.getLogger(__name__)
+_MASK = "***"
 
 
 def _mask_policy_secrets(policy_dict: dict[str, Any]) -> dict[str, Any]:
-    """Return a copy of a serialized policy dict with proxy upstream API keys masked."""
+    """Return a copy of a serialized policy dict with proxy upstream credentials masked."""
     proxy_cfg = policy_dict.get("inference_privacy_proxies")
     if isinstance(proxy_cfg, dict):
         routes = proxy_cfg.get("routes")
         if isinstance(routes, list):
             for route in routes:
-                if isinstance(route, dict) and isinstance(route.get("api_key"), str):
+                if not isinstance(route, dict):
+                    continue
+                if isinstance(route.get("api_key"), str):
                     route["api_key"] = mask_api_key(route["api_key"])
+                basic = route.get("basic_auth")
+                if isinstance(basic, dict):
+                    password = basic.get("password")
+                    if isinstance(password, str) and password:
+                        basic["password"] = _MASK
     return policy_dict
 
 

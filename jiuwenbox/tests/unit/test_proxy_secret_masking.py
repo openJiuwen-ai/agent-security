@@ -127,11 +127,13 @@ class TestPolicyRouteSecretMasking:
 
         from jiuwenbox.models.policy import (
             InferencePrivacyProxyPolicy,
+            ProxyBasicAuth,
             ProxyRouteEntry,
             SecurityPolicy,
         )
         from jiuwenbox.server.routes import policy as policy_routes
 
+        basic_secret = _api_key("basic-", "SUPERSECRETPASSWORD")
         policy_obj = SecurityPolicy(
             inference_privacy_proxies=InferencePrivacyProxyPolicy(
                 listen_port=8099,
@@ -140,7 +142,15 @@ class TestPolicyRouteSecretMasking:
                         path_prefix="/openai",
                         target_endpoint="https://api.openai.com",
                         api_key=SECRET,
-                    )
+                    ),
+                    ProxyRouteEntry(
+                        path_prefix="/basic",
+                        target_endpoint="https://example.invalid",
+                        basic_auth=ProxyBasicAuth(
+                            username="svc-user",
+                            password=basic_secret,
+                        ),
+                    ),
                 ],
             )
         )
@@ -180,9 +190,15 @@ class TestPolicyRouteSecretMasking:
 
         for payload in (default_resp, sandbox_resp, update_resp, batch_resp["default_policy"]):
             assert SECRET not in repr(payload)
-            masked = payload["inference_privacy_proxies"]["routes"][0]["api_key"]
+            assert basic_secret not in repr(payload)
+            routes = payload["inference_privacy_proxies"]["routes"]
+            masked = routes[0]["api_key"]
             assert masked == mask_api_key(SECRET)
             assert masked != SECRET
+            basic_auth = routes[1]["basic_auth"]
+            assert basic_auth["username"] == "svc-user"
+            assert basic_auth["password"] == "***"
 
         # Underlying in-memory policy object must remain intact for proxy forwarding.
         assert policy_obj.inference_privacy_proxies.routes[0].api_key == SECRET
+        assert policy_obj.inference_privacy_proxies.routes[1].basic_auth.password == basic_secret
