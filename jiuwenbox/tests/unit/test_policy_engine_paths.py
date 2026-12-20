@@ -95,3 +95,57 @@ class TestAbsoluteSandboxPaths:
         policy = _policy(read_write=["/jiuwenbox/bin"])
         with pytest.raises(PolicyValidationError, match="reserved by"):
             _engine(tmp_path).validate_policy(policy)
+
+    @staticmethod
+    @pytest.mark.parametrize("alias", [
+        "//jiuwenbox",
+        "///jiuwenbox",
+        "/tmp/../jiuwenbox",
+        "/tmp/../jiuwenbox/bin",
+    ])
+    def test_posix_reserved_launcher_path_aliases_rejected(tmp_path, alias):
+        policy = _policy(read_write=[alias])
+        with pytest.raises(PolicyValidationError, match="reserved by"):
+            _engine(tmp_path).validate_policy(policy)
+
+    @staticmethod
+    def test_posix_workspace_path_alias_rejected(tmp_path):
+        reserved = str(SANDBOX_WORKSPACE / "sbx")
+        alias = reserved.replace("/", "//", 1)
+        with pytest.raises(PolicyValidationError, match="server-managed backing storage"):
+            _engine(tmp_path).validate_policy(_policy(read_write=[alias]))
+        bind_alias = _policy(bind_mounts=[{
+            "host_path": alias,
+            "sandbox_path": "/mnt/workspace",
+            "mode": "ro",
+        }])
+        with pytest.raises(PolicyValidationError, match="server-managed backing storage"):
+            _engine(tmp_path).validate_policy(bind_alias)
+
+    @staticmethod
+    def test_bind_root_entries_paths_are_validated(tmp_path):
+        engine = _engine(tmp_path)
+        relative = _policy(bind_root_entries=[{
+            "host_root": "relative/host",
+            "sandbox_path": "/bulk",
+            "mode": "ro",
+        }])
+        with pytest.raises(PolicyValidationError, match="absolute paths"):
+            engine.validate_policy(relative)
+
+        reserved = _policy(bind_root_entries=[{
+            "host_root": "/tmp",
+            "sandbox_path": "//jiuwenbox",
+            "mode": "rw",
+        }])
+        with pytest.raises(PolicyValidationError, match="reserved by"):
+            engine.validate_policy(reserved)
+
+        workspace_alias = str(SANDBOX_WORKSPACE / "sbx").replace("/", "//", 1)
+        workspace = _policy(bind_root_entries=[{
+            "host_root": workspace_alias,
+            "sandbox_path": "/bulk",
+            "mode": "ro",
+        }])
+        with pytest.raises(PolicyValidationError, match="server-managed backing storage"):
+            engine.validate_policy(workspace)
