@@ -1537,6 +1537,7 @@ class SandboxManager:
         success/failure row from the normal path. Recording the rejection
         here keeps the audit log complete for forensic purposes.
         """
+        validate_custom_sandbox_id(sandbox_id)
         self.audit.log(
             AuditEventType.FILE_TRANSFER,
             sandbox_id,
