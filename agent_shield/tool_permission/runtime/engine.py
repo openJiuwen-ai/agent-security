@@ -158,7 +158,7 @@ class _RuntimeEngine(SDKEngine):
         return merged
 
     @staticmethod
-    def _expand(tool_name, tool_args, *, analyze=None, shell_tools=None, config=None):
+    def _expand(tool_name, tool_args, *, analyze=None, shell_tools=None):
         from .command_identity import bound_native_context
 
         if bound_native_context(tool_name, tool_args) is not None:
@@ -175,9 +175,7 @@ class _RuntimeEngine(SDKEngine):
                     tool_args,
                 )
             ], [], None
-        return SDKEngine._expand(
-            tool_name, tool_args, analyze=analyze, shell_tools=shell_tools, config=config
-        )
+        return SDKEngine._expand(tool_name, tool_args, analyze=analyze, shell_tools=shell_tools)
 
     def _analyze(self, tool_name, command, *, dialect, is_shell):
         from .command_identity import is_bound_native_command
