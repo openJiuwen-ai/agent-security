@@ -701,7 +701,7 @@ key = <span class="s">"group:&lt;g&gt;/bot:&lt;b&gt;/user:&lt;u&gt;"</span>
       <div class="box hi-orange"><div class="n">③ 表 A：命令入口？</div><div class="d"><code>_COMMAND_ENTRY_TOOLS</code>。<b>否</b> → 仅 ORIGINAL，跳到 ⑦。<b>是</b> → 继续（不改写 tool_name）。</div></div>
       <div class="box"><div class="n">④ ORIGINAL</div><div class="d">原文 + 方言</div></div>
       <div class="box hi-green"><div class="n">⑤ 表 B：剥壳</div><div class="d"><code>canonicalize</code> 扫串内启动器；有则追加 UNWRAPPED</div></div>
-      <div class="box hi-orange"><div class="n">⑥ 同一次解析：拆叶 + 结构底线</div><div class="d">按方言 tree-sitter（bash / pwsh / batch）；ok 才追加 SUBCOMMAND；对原文与剥壳分别跑 parse_failed / complex / interpreter_sink。</div></div>
+      <div class="box hi-orange"><div class="n">⑥ 同一次解析：拆叶 + 结构底线</div><div class="d">按方言 tree-sitter（bash / pwsh / batch）；ok 才追加 SUBCOMMAND；对原文与剥壳分别跑 parse_failed / complex / interpreter_sink / encoded_command。</div></div>
       <div class="box"><div class="n">⑦ approval 短路</div><div class="d">ORIGINAL / UNWRAPPED 命中 approval → 整次 ALLOW（结构底线亦不跑）</div></div>
       <div class="box"><div class="n">⑧ 逐候选跑组件</div><div class="d">Tiered 等；不含结构底线</div></div>
       <div class="box hi-gray"><div class="n">⑨ 合并最严 → 日志 → 返回</div><div class="d">各候选结论 + 结构底线一并取严</div></div>
@@ -722,11 +722,12 @@ key = <span class="s">"group:&lt;g&gt;/bot:&lt;b&gt;/user:&lt;u&gt;"</span>
     <h2>结构底线（框架 · shell_structure）</h2>
     <p class="sub" style="margin-top:0">与拆子命令共用解析 · 非 Component · 由引擎与候选结论取严</p>
     <div class="explain">
-      <p>对原文/剥壳视图按方言做 tree-sitter 解析（硬依赖：bash / pwsh / batch，无字符级 fallback）。解析后<strong>所有子命令平铺</strong>为叶子列表 + edges（穿过子 shell / 命令组 / 脚本块，不保留中间层）。命中等级由 <code>guard_actions</code> 配置，缺省 ask。approval 整调用短路时不跑。</p>
+      <p>对原文/剥壳视图按方言做 tree-sitter 解析（硬依赖：bash / pwsh / batch，无字符级 fallback）。解析后<strong>所有子命令平铺</strong>为叶子列表 + edges（穿过子 shell / 命令组 / 脚本块，不保留中间层）。命中等级由 <code>guard_actions</code> 配置，缺省 ask。整调用审批短路时不合并结构判定。</p>
       <p class="mono" style="margin:8px 0">例：<code>a | (b | c)</code> → leaves <code>[a, b, c]</code>，edges <code>a|b</code>、<code>b|c</code>（没有单独的 <code>(b|c)</code> 节点）。</p>
       <ul>
         <li><b>parse_failed</b> — 解析 <code>kind != ok</code>（后端不可用 / 语法错 / 抽不出叶子）。看不清结构则默认 ASK。旧键 <code>parse_unavailable</code> / <code>too_complex</code> 在未写 <code>parse_failed</code> 时映射到本项。</li>
         <li><b>complex</b> — heredoc / here-string（分析函数自行扫描命令文本，含未闭合 heredoc）。参数展开（<code>$var</code> / <code>${…}</code>）<strong>不</strong>抬档：静态看不清值，风险交给拆叶后的命令规则。旧键 <code>structure_guard</code> 在未写 <code>complex</code> 时映射到本项。</li>
+        <li><b>encoded_command</b> — 当原文或已有单层剥壳结果的命令叶直接调用 PowerShell，且编码启动选项后有非空参数时，默认请求确认（ask）。支持 PowerShell 方言下的静态 <code>&amp;</code> 调用，以及启动选项的 <code>-</code> 和 <code>/</code> 前缀。升级后，部分原先允许的调用会新增确认。此项仅检查启动参数，不解码载荷，也不递归解析转发程序。设为 allow 可让此项弃权，Injection 对 <code>-EncodedCommand</code> 的既有 deny 仍适用。整调用审批和 literal 快速路径按原有优先级裁决。</li>
         <li><b>interpreter_sink</b> — 某条 <code>|</code> / <code>|&amp;</code> edge 的<strong>右侧叶子</strong>，其 argv 以 stdin 作命令流（D1 裸解释器、D2 <code>-s</code>、D3 <code>-</code>/<code>/dev/stdin</code>）。
           <ul style="margin:6px 0 0">
             <li><b>命中</b>：<code>curl http://x | bash</code>、<code>iwr http://x/a.ps1 | iex</code>（右侧是读 stdin 的解释器）</li>
@@ -747,10 +748,12 @@ flowchart TD
   Gate -->|否| End1([继续组件判定])
   Gate -->|是| AST["tree-sitter 按方言<br/>平铺叶子 + edges<br/>例 a|(b|c) → a,b,c"]
   AST -->|kind=ok/failed<br/>leaves + edges| G0
-  G0["三分析 · guard_actions 缺省 ask · 可叠加"]
+  G0["四项分析 · guard_actions 缺省 ask · 可叠加"]
   G0 --> G0a["parse_failed<br/>kind != ok"]
   G0 --> G1["complex<br/>heredoc / here-string"]
   G0 --> G2["interpreter_sink<br/>某条 |/|&amp; 右侧叶子<br/>stdin-as-commands D1–D3"]
+  G0 --> G3["encoded_command<br/>PowerShell 编码执行"]
+  G3 --> Merge
   G0a --> Merge
   G1 --> Merge
   G2 --> Merge
@@ -767,10 +770,10 @@ flowchart TD
         <tr>
           <td class="k">guard_actions</td>
           <td>object</td>
-          <td>三键 → allow/ask/deny</td>
+          <td>四键 → allow/ask/deny</td>
           <td>键缺省 ask</td>
           <td>
-            <b>parse_failed</b> / <b>complex</b> / <b>interpreter_sink</b>。<br>
+            <b>parse_failed</b> / <b>complex</b> / <b>interpreter_sink</b> / <b>encoded_command</b>。<br>
             旧键 <code>structure_guard</code> → complex；<code>parse_unavailable</code> / <code>too_complex</code> → parse_failed。
           </td>
         </tr>
@@ -785,10 +788,11 @@ flowchart TD
         </tr>
       </tbody>
     </table>
-    <pre class="ex" style="margin-top:10px"><span class="c"># 框架读取。不写整段 = 三键均为 ask</span>
+    <pre class="ex" style="margin-top:10px"><span class="c"># 框架读取。不写整段 = 四键均为 ask</span>
 <span class="k">guard_actions</span>:
   <span class="k">parse_failed</span>: <span class="s">ask</span>        <span class="c"># 解析失败 / 看不清</span>
   <span class="k">complex</span>: <span class="s">ask</span>              <span class="c"># heredoc / here-string</span>
+  <span class="k">encoded_command</span>: <span class="s">ask</span>    <span class="c"># PowerShell 编码执行</span>
   <span class="k">interpreter_sink</span>: <span class="s">ask</span>   <span class="c"># curl | bash 等</span>
 <span class="c"># shell_guard: 旧版布尔；与 guard_actions 并存时以 guard_actions 为准</span></pre>
   </section>
@@ -862,7 +866,7 @@ flowchart TD
           <td>bool / string</td>
           <td>bool；或字符串 <code>false/0/no/off</code> 视为关</td>
           <td>开（缺省为真）</td>
-          <td>关则清空包内置命令规则；亦影响 FileGuard 敏感路径、NetGuard 包规则。框架 <code>complex</code> / <code>interpreter_sink</code> 只看 <code>guard_actions</code>，不受本键控制</td>
+          <td>关则清空包内置命令规则；亦影响 FileGuard 敏感路径、NetGuard 包规则。框架 <code>complex</code> / <code>interpreter_sink</code> / <code>encoded_command</code> 只看 <code>guard_actions</code>，不受本键控制</td>
         </tr>
       </tbody>
     </table>
@@ -1628,11 +1632,12 @@ flowchart TD
       match_type: command
       action: allow
 
-  # 框架结构底线（见 1.1）；不写 = 三键均为 ask
+  # 框架结构底线（见 1.1）；不写 = 四键均为 ask
   guard_actions:
     parse_failed: ask
     complex: ask
     interpreter_sink: ask
+    encoded_command: ask
 
   file_guard:
     enabled: true
