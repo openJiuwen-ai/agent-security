@@ -12,6 +12,7 @@ def _event(
     session_id: str,
     event_type: str,
     *,
+    interaction_seq: int = 0,
     llm_call_seq: int = -1,
     tool_call_seq: int = -1,
     input_content: str = "",
@@ -19,12 +20,15 @@ def _event(
     action_name: str = "",
 ) -> UnifiedEvent:
     node = EventNode(
-        node_id=f"{session_id}-{event_type}-{llm_call_seq}-{tool_call_seq}",
+        node_id=(
+            f"{session_id}-{event_type}-{interaction_seq}-"
+            f"{llm_call_seq}-{tool_call_seq}"
+        ),
         node_type=event_type.split("_")[0],
         parent_node_id="",
         next_node_id="",
         session_id=session_id,
-        interaction_seq=0,
+        interaction_seq=interaction_seq,
         event_type=event_type,
         action_name=action_name,
         input_content=input_content,
@@ -35,7 +39,10 @@ def _event(
     return UnifiedEvent(
         event_node=node,
         trace=Trace(trace_id=f"trace-{session_id}"),
-        event_id=f"event-{session_id}-{event_type}-{llm_call_seq}-{tool_call_seq}",
+        event_id=(
+            f"event-{session_id}-{event_type}-{interaction_seq}-"
+            f"{llm_call_seq}-{tool_call_seq}"
+        ),
     )
 
 
@@ -89,6 +96,7 @@ def test_llmcall_tool_calls_are_scoped_to_session() -> None:
         _event(
             "session-a",
             "tool_input",
+            llm_call_seq=0,
             tool_call_seq=0,
             action_name="A_tool",
             input_content="A args",
@@ -99,6 +107,7 @@ def test_llmcall_tool_calls_are_scoped_to_session() -> None:
         _event(
             "session-b",
             "tool_input",
+            llm_call_seq=0,
             tool_call_seq=0,
             action_name="B_tool",
             input_content="B args",
@@ -154,3 +163,152 @@ def test_interleaved_interactions_keep_events_and_llm_calls_isolated() -> None:
     assert b_result[0]["input_content"] == "B query"
     assert b_result[0]["output_content"] == "B result"
     assert [call["output_content"] for call in b_result[0]["llm_calls"]] == ["B output"]
+
+
+def test_llmcall_tool_calls_are_scoped_to_interaction_and_call() -> None:
+    """llm_output 只收集本交互本次 LLM 调用的工具事件。"""
+    aggregator = EventAggregator()
+    _process(
+        aggregator,
+        _event("session-a", "llm_input", llm_call_seq=0, input_content="A prompt"),
+    )
+    _process(
+        aggregator,
+        _event(
+            "session-a",
+            "tool_input",
+            llm_call_seq=0,
+            tool_call_seq=0,
+            action_name="A_tool_call0",
+        ),
+    )
+    _process(
+        aggregator,
+        _event(
+            "session-a",
+            "tool_input",
+            llm_call_seq=1,
+            tool_call_seq=1,
+            action_name="A_tool_call1",
+        ),
+    )
+    _process(
+        aggregator,
+        _event(
+            "session-a",
+            "tool_input",
+            interaction_seq=1,
+            llm_call_seq=0,
+            tool_call_seq=2,
+            action_name="A_tool_next_interaction",
+        ),
+    )
+
+    result = _process(
+        aggregator,
+        _event("session-a", "llm_output", llm_call_seq=0, output_content="A output"),
+    )
+
+    assert [call["tool_name"] for call in result[0]["tool_calls"]] == ["A_tool_call0"]
+    assert any(
+        event.event_node.interaction_seq == 1
+        and event.event_node.action_name == "A_tool_next_interaction"
+        for event in aggregator._stack  # pylint: disable=protected-access
+    )
+
+
+def test_interrupted_interaction_input_not_reused_by_next_interaction() -> None:
+    """上一轮中断残留的 llm_input 不能被下一轮缺少输入的 llm_output 复用。"""
+    aggregator = EventAggregator()
+    _process(
+        aggregator,
+        _event("session-b", "invoke_start", input_content="B query"),
+    )
+    _process(
+        aggregator,
+        _event("session-a", "invoke_start", input_content="A0 query"),
+    )
+    _process(
+        aggregator,
+        _event("session-a", "llm_input", llm_call_seq=0, input_content="A0 prompt"),
+    )
+
+    _process(
+        aggregator,
+        _event("session-b", "llm_input", llm_call_seq=0, input_content="B prompt"),
+    )
+    _process(
+        aggregator,
+        _event("session-b", "llm_output", llm_call_seq=0, output_content="B output"),
+    )
+    b_end = _process(
+        aggregator,
+        _event("session-b", "invoke_end", output_content="B result"),
+    )
+    assert b_end[0]["input_content"] == "B query"
+    assert b_end[0]["output_content"] == "B result"
+
+    # 会话 A 开始第 1 轮交互，此时上一轮中断残留事件应被定向清理
+    _process(
+        aggregator,
+        _event("session-a", "invoke_start", interaction_seq=1, input_content="A1 query"),
+    )
+    assert not any(
+        event.event_node.session_id == "session-a"
+        and event.event_node.interaction_seq == 0
+        for event in aggregator._stack  # pylint: disable=protected-access
+    )
+
+    result = _process(
+        aggregator,
+        _event(
+            "session-a",
+            "llm_output",
+            interaction_seq=1,
+            llm_call_seq=0,
+            output_content="A1 output",
+        ),
+    )
+    assert len(result) == 1
+    assert result[0]["input_content"] == ""
+    assert result[0]["output_content"] == "A1 output"
+    assert any(
+        event.event_node.session_id == "session-a"
+        and event.event_node.interaction_seq == 1
+        and event.event_node.event_type == "invoke_start"
+        for event in aggregator._stack  # pylint: disable=protected-access
+    )
+
+    a1_end = _process(
+        aggregator,
+        _event(
+            "session-a",
+            "invoke_end",
+            interaction_seq=1,
+            output_content="A1 result",
+        ),
+    )
+    assert a1_end[0]["input_content"] == "A1 query"
+    assert a1_end[0]["output_content"] == "A1 result"
+
+
+def test_abnormal_invoke_end_cleans_up_interaction_events() -> None:
+    """缺少 invoke_start 的 invoke_end 也应定向清理本交互未完成事件。"""
+    aggregator = EventAggregator()
+    _process(
+        aggregator,
+        _event("session-b", "invoke_start", input_content="B query"),
+    )
+    _process(
+        aggregator,
+        _event("session-a", "llm_input", llm_call_seq=0, input_content="A prompt"),
+    )
+
+    result = _process(
+        aggregator,
+        _event("session-a", "invoke_end", output_content="A result"),
+    )
+
+    assert result[0]["input_content"] == ""
+    assert result[0]["output_content"] == "A result"
+    assert [event.event_node.session_id for event in aggregator._stack] == ["session-b"]
