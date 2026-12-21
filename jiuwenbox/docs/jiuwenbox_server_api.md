@@ -13,7 +13,7 @@ Linux 默认运行时是 bubblewrap。Windows 默认运行时是 `WindowsRuntime
 
 ### TCP 监听（默认）
 
-uvicorn 直接 bind `0.0.0.0:8321`，外部走 IP:Port 访问：
+默认监听 `http://127.0.0.1:8321`（仅回环地址），需要对外监听时显式设置 `--listen` / `JIUWENBOX_LISTEN`：
 
 ```text
 http://127.0.0.1:8321
@@ -36,7 +36,7 @@ unix:///run/jiuwenbox/jiuwenbox.sock          # 容器内 uvicorn 绑定的路�
 
 ### API 认证
 
-Windows 启动服务必须通过环境变量 `JIUWENBOX_API_TOKEN` 或 `jiuwenbox-server --api-token` 配置令牌。其他平台配置令牌后启用认证。
+TCP 监听在所有平台启动时都必须通过环境变量 `JIUWENBOX_API_TOKEN` 或 `jiuwenbox-server --api-token` 配置令牌；UDS 监听依赖本地 socket 权限，可选配置令牌。
 所有 HTTP 端点（含 `/health`、`/api/v1/*`、`/mcp`）均需在请求头携带：
 
 ```http

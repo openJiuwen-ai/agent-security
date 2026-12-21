@@ -6,7 +6,7 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Mapping
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import yaml
 from jiuwenbox.server.runtime.errors import PolicyValidationError
@@ -94,12 +94,69 @@ class PolicyEngine:
             "jiuwenbox for the in-sandbox launcher and daemon scripts"
         )
 
+    # Host-backed locations that an inline/API policy must never bind into a
+    # sandbox. System runtime directories needed by the bundled policies are
+    # allowlisted explicitly instead of opening all of /etc.
+    _FORBIDDEN_BIND_ROOTS: tuple[str, ...] = (
+        "/root",
+        "/home",
+        "/proc",
+        "/sys",
+        "/run",
+        "/var/run",
+    )
+    _ALLOWED_ETC_BIND_PATHS: tuple[str, ...] = (
+        "/etc/resolv.conf",
+        "/etc/hosts",
+        "/etc/nsswitch.conf",
+        "/etc/host.conf",
+        "/etc/ssl/certs",
+        "/etc/ssl/openssl.cnf",
+        "/etc/pki",
+        "/etc/localtime",
+        "/etc/timezone",
+        "/etc/ca-certificates",
+        "/etc/alternatives",
+    )
+
+    @classmethod
+    def _is_forbidden_bind_host_path(cls, host_path: str) -> bool:
+        """Reject host bind sources that expose sensitive host roots."""
+        if not host_path:
+            return False
+        posix = PurePosixPath(host_path)
+        if posix.is_absolute():
+            if posix == PurePosixPath("/"):
+                return True
+            for root in cls._FORBIDDEN_BIND_ROOTS:
+                root_path = PurePosixPath(root)
+                if posix == root_path or posix.is_relative_to(root_path):
+                    return True
+            etc_path = PurePosixPath("/etc")
+            if posix == etc_path or posix.is_relative_to(etc_path):
+                return not any(
+                    posix == PurePosixPath(allowed)
+                    or posix.is_relative_to(PurePosixPath(allowed))
+                    for allowed in cls._ALLOWED_ETC_BIND_PATHS
+                )
+            return False
+        windows = PureWindowsPath(host_path)
+        if not windows.is_absolute():
+            return False
+        if len(windows.parts) == 1:
+            return True
+        anchor = PureWindowsPath(windows.anchor)
+        for name in ("Windows", "Program Files", "Program Files (x86)"):
+            blocked = anchor / name
+            if windows == blocked or windows.is_relative_to(blocked):
+                return True
+        return False
+
     @staticmethod
     def _is_absolute_sandbox_path(path: str) -> bool:
         """Accept POSIX absolute paths and Windows drive or UNC paths."""
         if not path:
             return False
-        from pathlib import PureWindowsPath
         return PurePosixPath(path).is_absolute() or PureWindowsPath(path).is_absolute()
 
     @staticmethod
@@ -205,6 +262,10 @@ class PolicyEngine:
                 raise cls._reserved_workspace_error(reserved_path)
             if cls._is_reserved_sandbox_path(mount.sandbox_path):
                 raise cls._reserved_sandbox_error(mount.sandbox_path)
+            if cls._is_forbidden_bind_host_path(mount.host_path):
+                raise PolicyValidationError(
+                    f"Filesystem bind mount host_path '{mount.host_path}' is not allowed"
+                )
             if mount.sandbox_path in file_paths:
                 raise PolicyValidationError(
                     f"Filesystem file path '{mount.sandbox_path}' conflicts with a bind mount"
@@ -349,6 +410,10 @@ class PolicyEngine:
             ):
                 raise PolicyValidationError(
                     "conch.filesystem_policy.bind_mounts paths must be absolute"
+                )
+            if self._is_forbidden_bind_host_path(mount.host_path):
+                raise PolicyValidationError(
+                    f"conch bind mount host_path '{mount.host_path}' is not allowed"
                 )
             host = Path(mount.host_path)
             if not host.exists():
