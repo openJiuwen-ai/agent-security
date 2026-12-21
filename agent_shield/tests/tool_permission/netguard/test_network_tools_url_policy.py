@@ -25,8 +25,12 @@ def _configured_component(default: str = "allow") -> NetGuardComponent:
     return comp
 
 
-def test_fetch_tools_are_subset_of_canonical_network_tools() -> None:
-    assert FETCH_TOOLS <= NETWORK_TOOLS
+def test_fetch_tools_are_derived_from_canonical_network_tools() -> None:
+    assert FETCH_TOOLS == NETWORK_TOOLS - {
+        "mcp_free_search",
+        "mcp_paid_search",
+        "network_connect",
+    }
     assert "fetch" in FETCH_TOOLS
 
 

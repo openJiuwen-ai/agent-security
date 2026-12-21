@@ -13,14 +13,16 @@ from types import MappingProxyType
 
 from ..config_access import builtin_section
 from ..models import PathHit, PermissionLevel, PermissionResult
-from ..routing import RouteContext, canonical_tool_name, is_network_tool
+from ..routing import NETWORK_TOOLS, RouteContext, canonical_tool_name, is_network_tool
 from .address_policy import ConnectionPolicy, build_connection_policy, connection_rejection_reason
 from .builtin_rules import package_rules_enabled
 from .net_urls import NetUrlRule, build_net_urls, parse_action
 from .tool_policy import NetworkToolPolicy, build_tool_policy
 from .url_safety import MAX_URL_CHARS, UrlTarget, has_secret_query, parse_url, rule_label
 
-FETCH_TOOLS = frozenset({"fetch", "mcp_fetch_webpage", "fetch_webpage", "web_fetch_webpage"})
+FETCH_TOOLS = NETWORK_TOOLS - frozenset(
+    {"mcp_free_search", "mcp_paid_search", "network_connect"}
+)
 _FETCH_TOOLS = FETCH_TOOLS
 _URL_ARG_KEYS = ("url", "uri", "href", "webpage", "page_url", "target_url")
 _RANK = {
