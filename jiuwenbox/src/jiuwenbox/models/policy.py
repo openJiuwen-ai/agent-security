@@ -7,6 +7,7 @@ import enum
 import ipaddress
 import math
 import os
+import re
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
@@ -631,10 +632,34 @@ class InferencePrivacyProxyPolicy(BaseModel):
         return value.strip()
 
 
+_UPLINK_INTERFACE_RE = re.compile(r"^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,14}$")
+
+
+def normalize_uplink_interface(value: str) -> str:
+    """Validate a Linux uplink interface name.
+
+    Linux interface names are limited to IFNAMSIZ-1 (15) characters and reject
+    ``/``, ``:``, whitespace, and the reserved names ``.`` / ``..``.
+    """
+    text = value.strip()
+    if not text:
+        return ""
+    if not _UPLINK_INTERFACE_RE.fullmatch(text) or text in (".", ".."):
+        raise ValueError(
+            "uplink.interface must be a valid interface name (max 15 characters)"
+        )
+    return text
+
+
 class NetworkUplinkPolicy(BaseModel):
     subnet: str = ""
     nat: bool = True
     interface: str = ""
+
+    @field_validator("interface", mode="after")
+    @classmethod
+    def validate_interface(cls, value: str) -> str:
+        return normalize_uplink_interface(value)
 
     @field_validator("subnet", mode="after")
     @classmethod
