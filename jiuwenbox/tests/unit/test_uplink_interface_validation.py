@@ -14,7 +14,7 @@ def test_valid_uplink_interface_names_are_accepted() -> None:
     assert NetworkUplinkPolicy(interface="").interface == ""
     assert NetworkUplinkPolicy(interface=" eth0 ").interface == "eth0"
     assert NetworkUplinkPolicy(interface="br-abc.100").interface == "br-abc.100"
-    assert NetworkUplinkPolicy(interface="veth_1:2").interface == "veth_1:2"
+    assert NetworkUplinkPolicy(interface="veth1.100").interface == "veth1.100"
 
 
 @pytest.mark.parametrize("value", [
@@ -22,6 +22,10 @@ def test_valid_uplink_interface_names_are_accepted() -> None:
     "-I",
     "eth0 x",
     "eth0/1",
+    "veth_1:2",
+    "eth0:1",
+    ".",
+    "..",
     "a" * 16,
     "eth0\r\n-j",
 ])
