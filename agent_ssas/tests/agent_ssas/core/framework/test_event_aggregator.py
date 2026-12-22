@@ -311,4 +311,8 @@ def test_abnormal_invoke_end_cleans_up_interaction_events() -> None:
 
     assert result[0]["input_content"] == ""
     assert result[0]["output_content"] == "A result"
-    assert [event.event_node.session_id for event in aggregator._stack] == ["session-b"]
+    stack_sessions = [
+        event.event_node.session_id
+        for event in aggregator._stack  # pylint: disable=protected-access
+    ]
+    assert stack_sessions == ["session-b"]
