@@ -7,7 +7,7 @@ import base64
 import logging
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, File, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Query, UploadFile
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field, field_validator
 
@@ -24,11 +24,15 @@ from jiuwenbox.models.sandbox import (
     SandboxRef,
     SandboxSpec,
 )
+from jiuwenbox.server.routes.dependencies import validate_sandbox_id_path
 from jiuwenbox.server.runtime.errors import LimitExceededError
 from jiuwenbox.server.sandbox_manager import SandboxBackgroundExecRequest, SandboxExecRequest, SandboxListRequest
 from jiuwenbox.supervisor.daemon_ipc import MAX_FILE_BYTES, SANDBOX_IP_ENV
 
-router = APIRouter(tags=["sandboxes"])
+router = APIRouter(
+    tags=["sandboxes"],
+    dependencies=[Depends(validate_sandbox_id_path)],
+)
 configure_logging()
 logger = logging.getLogger(__name__)
 
