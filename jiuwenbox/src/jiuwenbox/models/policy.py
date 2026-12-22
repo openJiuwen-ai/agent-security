@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import enum
 import ipaddress
+import math
 import os
 from pathlib import Path, PurePosixPath
 from typing import Literal
@@ -739,6 +740,8 @@ class TimeoutPolicy(BaseModel):
             raise ValueError(
                 f"idle_timeout must be number or string, got {type(value).__name__}"
             )
+        if not math.isfinite(number):
+            raise ValueError("idle_timeout must be a finite number")
         if number <= 0:
             # Treat 0 / negative as "disabled" so users can flip the feature
             # off without removing the whole key from their YAML.
@@ -772,6 +775,8 @@ class TimeoutPolicy(BaseModel):
                 f"idle_check_interval must be number or string, "
                 f"got {type(value).__name__}"
             )
+        if not math.isfinite(number):
+            raise ValueError("idle_check_interval must be a finite number")
         if number <= 0:
             raise ValueError("idle_check_interval must be > 0")
         return number
