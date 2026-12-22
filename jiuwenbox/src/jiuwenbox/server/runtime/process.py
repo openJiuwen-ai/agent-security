@@ -973,6 +973,7 @@ class ProcessRuntime(RuntimeAdapter):
         self._background_processes: dict[str, dict[str, BackgroundJob]] = {}
         self._host_firewall_refcounts: dict[tuple[int, int], int] = {}
         self._sandbox_host_firewall_rules: dict[str, list[tuple[int, int]]] = {}
+        self._host_firewall_lock = threading.Lock()
         self._cgroup_handles: dict[str, cgroup_module.CgroupHandle] = {}
         self._warm_pool: Any | None = None
         self._warm_pool_skip_reason = "pool was not started"
@@ -1637,40 +1638,42 @@ class ProcessRuntime(RuntimeAdapter):
         ]
 
     def _install_host_firewall_rule(self, uid: int, port: int) -> tuple[int, int]:
-        key = (uid, port)
-        current_count = self._host_firewall_refcounts.get(key, 0)
-        if current_count == 0:
-            network_module.run_iptables(
-                self._host_firewall_insert_args(uid, port),
-                ip_version=4,
-            )
-            logger.info(
-                "Blocked sandbox uid %d from connecting to box-server port %d",
-                uid,
-                port,
-            )
-        self._host_firewall_refcounts[key] = current_count + 1
-        return key
-
-    def _remove_host_firewall_rule(self, uid: int, port: int) -> None:
-        key = (uid, port)
-        current_count = self._host_firewall_refcounts.get(key, 0)
-        if current_count <= 1:
-            self._host_firewall_refcounts.pop(key, None)
-            try:
+        with self._host_firewall_lock:
+            key = (uid, port)
+            current_count = self._host_firewall_refcounts.get(key, 0)
+            if current_count == 0:
                 network_module.run_iptables(
-                    self._host_firewall_delete_args(uid, port),
+                    self._host_firewall_insert_args(uid, port),
                     ip_version=4,
                 )
-            except Exception:
-                logger.warning(
-                    "Failed to remove sandbox uid %d box-server port %d block rule",
+                logger.info(
+                    "Blocked sandbox uid %d from connecting to box-server port %d",
                     uid,
                     port,
-                    exc_info=True,
                 )
-            return
-        self._host_firewall_refcounts[key] = current_count - 1
+            self._host_firewall_refcounts[key] = current_count + 1
+            return key
+
+    def _remove_host_firewall_rule(self, uid: int, port: int) -> None:
+        with self._host_firewall_lock:
+            key = (uid, port)
+            current_count = self._host_firewall_refcounts.get(key, 0)
+            if current_count <= 1:
+                self._host_firewall_refcounts.pop(key, None)
+                try:
+                    network_module.run_iptables(
+                        self._host_firewall_delete_args(uid, port),
+                        ip_version=4,
+                    )
+                except Exception:
+                    logger.warning(
+                        "Failed to remove sandbox uid %d box-server port %d block rule",
+                        uid,
+                        port,
+                        exc_info=True,
+                    )
+                return
+            self._host_firewall_refcounts[key] = current_count - 1
 
     def _install_sandbox_host_firewall_rules(
         self,
@@ -2359,6 +2362,7 @@ class ProcessRuntime(RuntimeAdapter):
             self._runtime_policies[sandbox_id] = policy
             self._network_modes[sandbox_id] = policy.network.mode
             self._policy_paths[sandbox_id] = policy_path
+            self._install_sandbox_host_firewall_rules(sandbox_id, policy)
             self._landlock_payloads[sandbox_id] = encode_landlock_payload(policy)
             with perf_trace.span("pool.mount", sandbox_id):
                 self._policy_binds_for_sandbox(sandbox_id, policy)
@@ -2730,7 +2734,11 @@ class ProcessRuntime(RuntimeAdapter):
         with perf_trace.span("create.policy_binds", sandbox_id):
             self._policy_binds_for_sandbox(sandbox_id, policy)
         with perf_trace.span("create.host_firewall", sandbox_id):
-            self._install_sandbox_host_firewall_rules(sandbox_id, policy)
+            await asyncio.to_thread(
+                self._install_sandbox_host_firewall_rules,
+                sandbox_id,
+                policy,
+            )
 
         # Pre-build expensive per-sandbox artifacts so subsequent ``exec``
         # calls only have to allocate a fresh seccomp memfd and assemble the
