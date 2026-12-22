@@ -6,12 +6,11 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-import httpx
 import pytest
 
-from jiuwenbox.server.app import create_app
+from jiuwenbox.models.common import AuditEventType
+from jiuwenbox.server.audit_guard import GuardedAuditLogger
 from jiuwenbox.server.audit_logger import AuditLogger
-from jiuwenbox.server.routes import policy, sandbox
 from jiuwenbox.server.runtime.errors import InvalidSandboxIdError
 from jiuwenbox.server.sandbox_manager import SandboxManager
 
@@ -54,38 +53,40 @@ def test_rejected_upload_records_valid_sandbox_id() -> None:
     assert args[1] == "sb-1"
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("path_method,path", [
-    ("post", "/api/v1/sandboxes/Bad_ID/upload"),
-    ("get", "/api/v1/sandboxes/victim*/logs"),
-    ("get", "/api/v1/policies/Bad_ID"),
-])
-async def test_http_routes_reject_invalid_sandbox_id_before_handler(
-    monkeypatch,
-    tmp_path,
-    path_method,
-    path,
-):
-    app = create_app()
+def test_guarded_audit_logger_rejects_unsafe_id_before_path_construction(tmp_path):
+    logs = tmp_path / "logs"
+    audit = AuditLogger(log_dir=logs, filename_strategy="plain")
+    guarded = GuardedAuditLogger(audit)
+
+    with pytest.raises(InvalidSandboxIdError):
+        guarded.log(AuditEventType.FILE_TRANSFER, "../escape", reason="too_large")
+    with pytest.raises(InvalidSandboxIdError):
+        guarded.read_logs_raw("../escape")
+    with pytest.raises(InvalidSandboxIdError):
+        guarded.delete_logs("../escape")
+
+    assert not (tmp_path / "escape.log").exists()
+    assert not (logs / "escape.log").exists()
+    assert list(logs.glob("*.log")) == []
+
+
+def test_guarded_audit_logger_delegates_valid_sandbox_id(tmp_path):
+    logs = tmp_path / "logs"
+    audit = AuditLogger(log_dir=logs, filename_strategy="plain")
+    guarded = GuardedAuditLogger(audit)
+
+    guarded.log(AuditEventType.FILE_TRANSFER, "sb-1", reason="too_large", ok=False)
+    audit.flush()
+
+    assert (logs / "sb-1.log").exists()
+    assert "sb-1" in guarded.read_logs_raw("sb-1")
+
+
+def test_sandbox_manager_wraps_audit_logger_with_validation(tmp_path):
     audit = AuditLogger(log_dir=tmp_path / "logs", filename_strategy="plain")
-    manager = SimpleNamespace(audit=audit, get_logs=Mock(), get_policy=Mock())
+    manager = SandboxManager(runtime=SimpleNamespace(), audit_logger=audit, state_dir=tmp_path)
 
-    def record_upload_rejected(*args, **kwargs):
-        return SandboxManager.record_upload_rejected(manager, *args, **kwargs)
+    with pytest.raises(InvalidSandboxIdError):
+        manager.audit.log(AuditEventType.FILE_TRANSFER, "victim*")
 
-    manager.record_upload_rejected = record_upload_rejected
-    monkeypatch.setattr(sandbox, "_mgr", lambda: manager)
-    monkeypatch.setattr(policy, "_mgr", lambda: manager)
-
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test",
-    ) as client:
-        request = getattr(client, path_method)
-        kwargs = {"files": {"file": ("payload.bin", b"data")}} if path_method == "post" else {}
-        response = await request(path, **kwargs)
-
-    assert response.status_code == 400
-    manager.get_logs.assert_not_called()
-    manager.get_policy.assert_not_called()
     assert list((tmp_path / "logs").glob("*.log")) == []
-    assert list(tmp_path.rglob("*.audit.log")) == []
