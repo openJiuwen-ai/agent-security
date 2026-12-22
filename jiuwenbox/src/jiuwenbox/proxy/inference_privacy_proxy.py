@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 
 
 PLACEHOLDER = "<placeholder>"
+HEADER_READ_TIMEOUT_SECONDS = 10.0
 
 
 def _prefix_matches_path(prefix: str, path: str) -> bool:
@@ -326,13 +327,29 @@ class InferencePrivacyProxy:
 
         target_writer: asyncio.StreamWriter | None = None
         try:
-            request_data = await client_reader.read(65536)
+            request_data = b""
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + HEADER_READ_TIMEOUT_SECONDS
+            while b"\r\n\r\n" not in request_data and len(request_data) < 65536:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    break
+                try:
+                    chunk = await asyncio.wait_for(
+                        client_reader.read(65536 - len(request_data)),
+                        timeout=remaining,
+                    )
+                except asyncio.TimeoutError:
+                    break
+                if not chunk:
+                    break
+                request_data += chunk
             if not request_data:
                 self._log(f"[{conn_id}] No data received")
                 return
 
-            request_text = request_data.decode(errors="replace")
-            headers_end = request_text.find("\r\n\r\n")
+            header_sep = b"\r\n\r\n"
+            headers_end = request_data.find(header_sep)
             if headers_end == -1:
                 self._log(f"[{conn_id}] Invalid HTTP request: no headers end")
                 error_response = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"
@@ -340,8 +357,8 @@ class InferencePrivacyProxy:
                 await client_writer.drain()
                 return
 
-            headers_raw = request_text[:headers_end]
-            body = request_text[headers_end + 4:]
+            headers_raw = request_data[:headers_end].decode(errors="replace")
+            body_bytes = request_data[headers_end + len(header_sep):]
             header_lines = headers_raw.split("\r\n")
             
             request_line = header_lines[0]
@@ -393,7 +410,7 @@ class InferencePrivacyProxy:
             new_headers_raw = "\r\n".join(new_headers)
             new_headers_bytes = self._inject_api_key(new_headers_raw.encode(), route)
             
-            new_request = new_headers_bytes + "\r\n\r\n".encode() + body.encode(errors="replace")
+            new_request = new_headers_bytes + b"\r\n\r\n" + body_bytes
 
             ssl_ctx = self._get_ssl_context(route) if route.use_tls else None
             
