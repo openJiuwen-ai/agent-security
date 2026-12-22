@@ -96,6 +96,7 @@ from jiuwenbox.models.sandbox import (
     validate_custom_job_id,
     validate_custom_sandbox_id,
 )
+from jiuwenbox.server.audit_guard import GuardedAuditLogger
 from jiuwenbox.server.audit_logger import AuditLogger
 from jiuwenbox.server.policy_engine import PolicyEngine, PolicyValidationError
 from jiuwenbox.server.policy_reader import PolicyReader
@@ -229,7 +230,7 @@ class SandboxManager:
         )
         self.update_store = PolicyUpdateStore(path=update_policy_path)
         self.policy_engine = policy_engine or PolicyEngine()
-        self.audit = audit_logger or AuditLogger()
+        self.audit = GuardedAuditLogger(audit_logger or AuditLogger())
         self.state_dir = state_dir or JIUWENBOX_HOME / "sandboxes"
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.policy_reader = policy_reader or PolicyReader(
@@ -1536,7 +1537,13 @@ class SandboxManager:
         :meth:`upload_file_to_sandbox`, so the transfer never gets its
         success/failure row from the normal path. Recording the rejection
         here keeps the audit log complete for forensic purposes.
+
+        Raises:
+            InvalidSandboxIdError: if ``sandbox_id`` is not a valid custom
+                sandbox ID. HTTP routes also validate ``{sandbox_id}`` path
+                parameters centrally before handlers run.
         """
+        validate_custom_sandbox_id(sandbox_id)
         self.audit.log(
             AuditEventType.FILE_TRANSFER,
             sandbox_id,
