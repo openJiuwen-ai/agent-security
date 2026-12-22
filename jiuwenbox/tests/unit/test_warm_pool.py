@@ -12,6 +12,9 @@ import socket
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from jiuwenbox.models.policy import SecurityPolicy
 from jiuwenbox.server.runtime import process as process_runtime
@@ -215,6 +218,125 @@ def test_create_logs_why_the_warm_pool_was_not_used(caplog, monkeypatch):
         )
     assert adopted is None
     assert "Warm pool not used for sb-empty: no parked sandbox available (depth=4)" in caplog.text
+
+
+def test_adopt_warm_slot_installs_host_firewall_rules(monkeypatch, tmp_path):
+    class _OneSlotPool:
+        depth = 1
+
+        @staticmethod
+        def acquire(request):
+            del request
+            return True, "slot-1"
+
+        @staticmethod
+        def mismatch_reasons(request):
+            del request
+            return []
+
+    runtime = ProcessRuntime()
+    policy = SecurityPolicy.model_validate({
+        "name": "warm-host-firewall",
+        "network": {
+            "mode": "host",
+            "egress": {"allowed_domains": ["example.com"]},
+        },
+    })
+    installed = []
+    events = []
+    runtime.attach_warm_pool(_OneSlotPool())
+    monkeypatch.setattr(runtime, "_rekey_sandbox", lambda old, new: None)
+    monkeypatch.setattr(runtime, "_policy_binds_for_sandbox", lambda *args: None)
+    monkeypatch.setattr(runtime, "_mount_into_slot", lambda *args: None)
+    monkeypatch.setattr(runtime, "_rename_slot_netns", lambda *args: None)
+    monkeypatch.setattr(runtime, "_commit_warm_slot", lambda *args: events.append("commit"))
+    monkeypatch.setattr(
+        runtime,
+        "_install_sandbox_host_firewall_rules",
+        lambda sandbox_id, adopted_policy: (
+            installed.append((sandbox_id, adopted_policy)),
+            events.append("install"),
+        ),
+    )
+    monkeypatch.setattr(runtime, "_processes", {"sb-warm-fw": SimpleNamespace(pid=1234)})
+
+    pid = asyncio.run(
+        runtime.claim_warm_sandbox(
+            "sb-warm-fw",
+            policy,
+            tmp_path / "policy.yaml",
+            {},
+        )
+    )
+
+    assert pid == 1234
+    assert installed == [("sb-warm-fw", policy)]
+    assert events == ["install", "commit"]
+
+
+@pytest.mark.parametrize("failure_target", ["_mount_into_slot", "_commit_warm_slot"])
+def test_adopt_warm_slot_rolls_back_host_firewall_rules_on_failure(
+    monkeypatch,
+    tmp_path,
+    failure_target,
+):
+    class _OneSlotPool:
+        depth = 1
+
+        @staticmethod
+        def acquire(request):
+            del request
+            return True, "slot-1"
+
+        @staticmethod
+        def mismatch_reasons(request):
+            del request
+            return []
+
+    runtime = ProcessRuntime()
+    policy = SecurityPolicy.model_validate({
+        "name": "warm-host-firewall-rollback",
+        "network": {
+            "mode": "host",
+            "egress": {"allowed_domains": ["example.com"]},
+        },
+    })
+    installed = []
+    removed = []
+    runtime.attach_warm_pool(_OneSlotPool())
+    monkeypatch.setattr(runtime, "_rekey_sandbox", lambda old, new: None)
+    monkeypatch.setattr(runtime, "_policy_binds_for_sandbox", lambda *args: None)
+    monkeypatch.setattr(runtime, "_rename_slot_netns", lambda *args: None)
+    monkeypatch.setattr(
+        runtime,
+        "_install_sandbox_host_firewall_rules",
+        lambda sandbox_id, adopted_policy: installed.append((sandbox_id, adopted_policy)),
+    )
+    monkeypatch.setattr(
+        runtime,
+        "_remove_sandbox_host_firewall_rules",
+        lambda sandbox_id: removed.append(sandbox_id),
+    )
+
+    def fail(*args):
+        del args
+        raise RuntimeError(f"{failure_target} failed")
+
+    for name in ("_mount_into_slot", "_commit_warm_slot"):
+        monkeypatch.setattr(runtime, name, fail if name == failure_target else (lambda *args: None))
+
+    adopted = asyncio.run(
+        runtime.claim_warm_sandbox(
+            "sb-warm-fw",
+            policy,
+            tmp_path / "policy.yaml",
+            {},
+        )
+    )
+
+    assert adopted is None
+    assert installed == [("sb-warm-fw", policy)]
+    assert removed == ["sb-warm-fw"]
 
 
 def test_warm_pool_size_defaults_to_eight(monkeypatch):
