@@ -2734,7 +2734,11 @@ class ProcessRuntime(RuntimeAdapter):
         with perf_trace.span("create.policy_binds", sandbox_id):
             self._policy_binds_for_sandbox(sandbox_id, policy)
         with perf_trace.span("create.host_firewall", sandbox_id):
-            self._install_sandbox_host_firewall_rules(sandbox_id, policy)
+            await asyncio.to_thread(
+                self._install_sandbox_host_firewall_rules,
+                sandbox_id,
+                policy,
+            )
 
         # Pre-build expensive per-sandbox artifacts so subsequent ``exec``
         # calls only have to allocate a fresh seccomp memfd and assemble the
