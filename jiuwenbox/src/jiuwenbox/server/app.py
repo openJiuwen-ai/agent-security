@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
@@ -25,6 +25,7 @@ from jiuwenbox.server.auth import BearerTokenAuthMiddleware, consume_service_tok
 from jiuwenbox.server.cors import BrowserOriginMiddleware, get_cors_origins
 from jiuwenbox.server.policy_engine import PolicyValidationError
 from jiuwenbox.server.policy_reader import PolicyReader
+from jiuwenbox.server.routes.dependencies import validate_sandbox_id_path
 from jiuwenbox.server.proxy_manager import ProxyManager
 from jiuwenbox.server.runtime.errors import (
     BackgroundJobNotFoundError,
@@ -715,8 +716,16 @@ def create_app() -> FastAPI:
     from jiuwenbox.server.routes.policy import router as policy_router
     from jiuwenbox.server.routes.proxy import router as proxy_router
 
-    application.include_router(sandbox_router, prefix="/api/v1")
-    application.include_router(policy_router, prefix="/api/v1")
+    application.include_router(
+        sandbox_router,
+        prefix="/api/v1",
+        dependencies=[Depends(validate_sandbox_id_path)],
+    )
+    application.include_router(
+        policy_router,
+        prefix="/api/v1",
+        dependencies=[Depends(validate_sandbox_id_path)],
+    )
     application.include_router(proxy_router, prefix="/api/v1")
 
     @application.get("/health")

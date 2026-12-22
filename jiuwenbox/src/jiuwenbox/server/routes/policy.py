@@ -6,7 +6,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError
 
@@ -14,12 +14,8 @@ from jiuwenbox.logging_config import configure_logging
 from jiuwenbox.models.policy import TimeoutPolicy
 from jiuwenbox.models.sandbox import PolicyMode
 from jiuwenbox.proxy.inference_privacy_proxy_manager import mask_api_key
-from jiuwenbox.server.routes.dependencies import validate_sandbox_id_path
 
-router = APIRouter(
-    tags=["policies"],
-    dependencies=[Depends(validate_sandbox_id_path)],
-)
+router = APIRouter(tags=["policies"])
 
 configure_logging()
 logger = logging.getLogger(__name__)

@@ -8,9 +8,8 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
 
+from jiuwenbox.server.app import create_app
 from jiuwenbox.server.audit_logger import AuditLogger
 from jiuwenbox.server.routes import policy, sandbox
 from jiuwenbox.server.runtime.errors import InvalidSandboxIdError
@@ -67,20 +66,14 @@ async def test_http_routes_reject_invalid_sandbox_id_before_handler(
     path_method,
     path,
 ):
-    app = FastAPI()
-
-    @app.exception_handler(InvalidSandboxIdError)
-    async def invalid_sandbox_id_handler(request: Request, exc: InvalidSandboxIdError):
-        del request
-        return JSONResponse(status_code=400, content={"error": str(exc)})
-
-    app.include_router(sandbox.router, prefix="/api/v1")
-    app.include_router(policy.router, prefix="/api/v1")
+    app = create_app()
     audit = AuditLogger(log_dir=tmp_path / "logs", filename_strategy="plain")
     manager = SimpleNamespace(audit=audit, get_logs=Mock(), get_policy=Mock())
-    manager.record_upload_rejected = lambda *args, **kwargs: SandboxManager.record_upload_rejected(
-        manager, *args, **kwargs,
-    )
+
+    def record_upload_rejected(*args, **kwargs):
+        return SandboxManager.record_upload_rejected(manager, *args, **kwargs)
+
+    manager.record_upload_rejected = record_upload_rejected
     monkeypatch.setattr(sandbox, "_mgr", lambda: manager)
     monkeypatch.setattr(policy, "_mgr", lambda: manager)
 
