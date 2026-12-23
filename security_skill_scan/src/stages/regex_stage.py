@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """Regex-based static analysis stage.
 
 Scans skill file chunks against configurable regular expression rules
@@ -91,7 +93,7 @@ class RegexStage:
         if self._rules_path is None:
             self._rules_path = CONFIG_DIR / "stages" / "regex.yaml"
         try:
-            with open(self._rules_path) as f:
+            with open(self._rules_path, encoding="utf-8") as f:
                 rules_dict = yaml.safe_load(f) or {}
         except FileNotFoundError as e:
             raise FileNotFoundError(

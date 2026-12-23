@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """File chunking logic (§10.2).
 
 Handles splitting oversized files into multiple ``FileChunk`` objects and
@@ -41,7 +43,7 @@ def _add_chunks_for_file(
         ``True`` when the file was read, ``False`` when it could not be read.
     """
     try:
-        source = fpath.read_text(errors="ignore")
+        source = fpath.read_text(encoding="utf-8", errors="ignore")
         rel = str(fpath.relative_to(skill_dir))
     except (OSError, ValueError):
         return False

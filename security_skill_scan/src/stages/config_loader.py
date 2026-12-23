@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """Configuration loader for LLM client.
 
 Loads ``configs/llm/llm_config.yaml`` and expands ``${VAR:-default}`` env-var
@@ -53,7 +55,7 @@ def load_llm_config(config_path: Path | None = None) -> dict[str, Any]:
     if not config_path.exists():
         raise FileNotFoundError(f"LLM config not found: {config_path}")
 
-    with open(config_path) as f:
+    with open(config_path, encoding="utf-8") as f:
         raw = yaml.safe_load(f) or {}
 
     expanded = _expand_env_vars(raw)

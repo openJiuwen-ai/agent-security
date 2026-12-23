@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """Semgrep-based static analysis stage with dual backend support.
 
 Invokes the ``opengrep`` (or ``semgrep``) CLI on reconstructed code files
@@ -41,9 +43,9 @@ def _evidence_max_chars(rules_path: Path) -> int:
     operator can trim report noise without editing the stage.
     """
     try:
-        with open(rules_path) as f:
+        with open(rules_path, encoding="utf-8") as f:
             document = yaml.safe_load(f) or {}
-    except (OSError, yaml.YAMLError):
+    except (OSError, UnicodeError, yaml.YAMLError):
         return _DEFAULT_EVIDENCE_MAX_CHARS
     settings = document.get("settings") if isinstance(document, dict) else None
     evidence = settings.get("evidence") if isinstance(settings, dict) else None
@@ -68,9 +70,9 @@ def _cli_config(rules_path: Path, directory: Path) -> Path:
         The sanitized copy, or *rules_path* when there is nothing to strip.
     """
     try:
-        with open(rules_path) as f:
+        with open(rules_path, encoding="utf-8") as f:
             document = yaml.safe_load(f)
-    except (OSError, yaml.YAMLError):
+    except (OSError, UnicodeError, yaml.YAMLError):
         return rules_path
     if not isinstance(document, dict) or "settings" not in document:
         return rules_path
@@ -80,7 +82,9 @@ def _cli_config(rules_path: Path, directory: Path) -> Path:
         if key != "settings"
     }
     target = directory / "rules.yaml"
-    target.write_text(yaml.safe_dump(stripped, sort_keys=False))
+    target.write_text(
+        yaml.safe_dump(stripped, sort_keys=False), encoding="utf-8"
+    )
     return target
 
 
@@ -417,9 +421,9 @@ class SemgrepStage:
             return []
 
         try:
-            with open(rules_path) as f:
+            with open(rules_path, encoding="utf-8") as f:
                 rules_data = yaml.safe_load(f) or {}
-        except (OSError, yaml.YAMLError) as exc:
+        except (OSError, UnicodeError, yaml.YAMLError) as exc:
             log.warning("ast_grep_rules_parse_error", error=str(exc))
             ctx.warnings.append(f"Failed to load ast-grep rules: {exc}")
             return []
@@ -442,7 +446,9 @@ class SemgrepStage:
             # ── 3. Scan each file against every matching rule ──────────────
             for code_file in code_files:
                 try:
-                    text = code_file.read_text(errors="replace")
+                    text = code_file.read_text(
+                        encoding="utf-8", errors="replace"
+                    )
                 except OSError:
                     continue
 

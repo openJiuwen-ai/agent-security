@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """Global signature map for Strategy A — header injection into chunked LLM processing.
 
 Builds a compact map of top-level skill signatures (imports, functions, classes)
@@ -161,7 +163,7 @@ def build_signature_map(ctx: SkillContext) -> SignatureMap:
 def _extract_python_signatures(fpath: Path, rel_path: str) -> list[Signature]:
     """Top-level import / function / class extraction via ``ast.parse``."""
     try:
-        source = fpath.read_text(errors="ignore")
+        source = fpath.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return []
     try:
@@ -280,7 +282,7 @@ def _extract_non_python_signatures(
 ) -> list[Signature]:
     """Extract signatures for JS / TS / TSX / Bash via tree-sitter or regex."""
     try:
-        source = fpath.read_text(errors="ignore")
+        source = fpath.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return []
 
