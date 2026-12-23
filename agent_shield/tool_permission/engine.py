@@ -72,21 +72,32 @@ def _level_text(result: PermissionResult, *, with_rule: bool = True) -> str:
     return "none"
 
 
-# Match whole field names across camelCase, snake_case and HTTP header spelling.
+# Match whole names so token_count, secret_path and sort_key remain useful in logs.
 _LOG_CREDENTIAL_KEYS = {
+    "accesskey",
     "accesstoken",
     "apikey",
+    "apitoken",
     "authorization",
+    "authtoken",
+    "bearer",
+    "bearertoken",
     "clientsecret",
     "cookie",
     "cookies",
+    "credential",
+    "credentials",
     "idtoken",
+    "jwt",
+    "keysecret",
+    "passwd",
     "password",
     "privatekey",
     "proxyauthorization",
     "refreshtoken",
     "secret",
     "secretkey",
+    "sessiontoken",
     "setcookie",
     "token",
     "xapikey",
@@ -110,7 +121,7 @@ def _redact_args_for_log(value: Any) -> Any:
         redacted = {}
         for key, item in value.items():
             name = str(key)
-            normalized = name.strip().lower().replace("-", "").replace("_", "")
+            normalized = name.strip().lower().replace("-", "").replace("_", "").replace(" ", "")
             redacted[name] = (
                 "***" if normalized in _LOG_CREDENTIAL_KEYS else _redact_args_for_log(item)
             )
