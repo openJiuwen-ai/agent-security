@@ -170,6 +170,8 @@ async def sandbox_run_command(
         "exit_code": result.exit_code,
         "stdout": result.stdout,
         "stderr": result.stderr,
+        "error": result.error,
+        "timed_out": result.timed_out,
         "duration_ms": duration_ms,
         "created_sandbox": created_sandbox,
         "deleted_sandbox": deleted_sandbox,

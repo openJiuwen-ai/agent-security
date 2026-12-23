@@ -773,6 +773,8 @@ class ConchRuntime(RuntimeAdapter):
                     exit_code=124,
                     stdout="",
                     stderr=str(exc) or "command timed out",
+                    error="timeout",
+                    timed_out=True,
                 )
             return ExecResult(
                 exit_code=int(getattr(result, "exit_code", 0) or 0),

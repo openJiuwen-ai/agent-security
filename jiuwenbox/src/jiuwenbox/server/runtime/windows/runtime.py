@@ -38,6 +38,11 @@ from typing import Any
 
 from jiuwenbox.logging_config import configure_logging
 from jiuwenbox.models.sandbox import (
+    EXEC_ERROR_IPC_TIMEOUT,
+    EXEC_ERROR_IPC_TRANSPORT,
+    EXEC_ERROR_IPC_UNAVAILABLE,
+    EXEC_ERROR_OUTPUT_TOO_LARGE,
+    EXEC_ERROR_TIMEOUT,
     BackgroundExecResult,
     BackgroundJobStatus,
     BackgroundJobSummary,
@@ -75,6 +80,7 @@ WIN_RUNNER_READY_TIMEOUT_SECONDS = 30.0
 WIN_RUNNER_READY_PROBE_INTERVAL = 0.1
 
 from jiuwenbox.supervisor.daemon_ipc import (  # noqa: E402
+    FrameTooLargeError,
     MAX_FILE_BYTES,
     MAX_HEADER_BYTES,
     MAX_SEARCH_RESPONSE_BYTES,
@@ -819,6 +825,7 @@ class WindowsRuntime(RuntimeAdapter):
             return ExecResult(
                 exit_code=1,
                 stderr=f"sandbox {sandbox_id!r} runner 不可用; 沙箱未运行或已停止",
+                error=EXEC_ERROR_IPC_UNAVAILABLE,
             )
         async with self._ensure_win_exec_semaphore():
             payload: dict[str, Any] = {
@@ -839,11 +846,16 @@ class WindowsRuntime(RuntimeAdapter):
                 return ExecResult(
                     exit_code=1,
                     stderr=f"sandbox {sandbox_id!r} runner IPC 失败",
+                    error=EXEC_ERROR_IPC_TRANSPORT,
                 )
+            error = response.get("error")
+            stderr = response.get("stderr") or response.get("detail") or ""
             return ExecResult(
                 exit_code=int(response.get("exit_code", 1)),
                 stdout=str(response.get("stdout", "")),
-                stderr=str(response.get("stderr", "")),
+                stderr=str(stderr),
+                error=str(error) if error else None,
+                timed_out=response.get("timed_out") is True or error == EXEC_ERROR_TIMEOUT,
             )
 
     @staticmethod
@@ -914,6 +926,28 @@ class WindowsRuntime(RuntimeAdapter):
                 ),
             )
             return response
+        except TimeoutError as exc:
+            logger.warning(
+                "Windows runner IPC 超时 (sandbox=%s): %s", sandbox_id, exc,
+            )
+            if request_type != REQUEST_TYPE_EXEC:
+                return None
+            return {
+                "ok": False,
+                "error": EXEC_ERROR_IPC_TIMEOUT,
+                "stderr": f"Windows runner IPC timeout: {exc}",
+            }
+        except FrameTooLargeError as exc:
+            logger.warning(
+                "Windows runner response frame 超限 (sandbox=%s): %s", sandbox_id, exc,
+            )
+            if request_type != REQUEST_TYPE_EXEC:
+                return None
+            return {
+                "ok": False,
+                "error": EXEC_ERROR_OUTPUT_TOO_LARGE,
+                "stderr": f"Windows runner response exceeds limit: {exc}",
+            }
         except (OSError, ValueError) as exc:
             logger.warning(
                 "Windows runner IPC 失败 (sandbox=%s): %s", sandbox_id, exc,
@@ -945,6 +979,16 @@ class WindowsRuntime(RuntimeAdapter):
                 ),
             )
             return response, content
+        except TimeoutError as exc:
+            logger.warning(
+                "Windows runner IPC 超时 (sandbox=%s): %s", sandbox_id, exc,
+            )
+            return None, b""
+        except FrameTooLargeError as exc:
+            logger.warning(
+                "Windows runner response frame 超限 (sandbox=%s): %s", sandbox_id, exc,
+            )
+            return None, b""
         except (OSError, ValueError) as exc:
             logger.warning(
                 "Windows runner IPC 失败 (sandbox=%s): %s", sandbox_id, exc,
