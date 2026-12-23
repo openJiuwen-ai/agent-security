@@ -582,7 +582,7 @@ print(resp.json())
 | `workdir` | string | 否 | 沙箱内工作目录 |
 | `env` | object | 否 | 额外环境变量。键 `SANDBOX_IP` 保留，传入返回 `400` |
 | `stdin` | string | 否 | 标准输入文本 |
-| `timeout_seconds` | int | 否 | 预留字段 |
+| `timeout_seconds` | int | 否 | 后台任务超时时间（秒，需 > 0）；到期后服务端向该任务发送 SIGKILL，未设置不限制 |
 
 后台任务不在状态接口捕获 stdout/stderr。Supervisor 创建请求顶层设置 `stdout` / `stderr` 时，对应后台输出追加到宿主日志。文件必须直接位于 `JIUWENBOX_RUNTIME_LOG_DIR` 下，由管理服务持有，且为无硬链接的普通文件。沙箱继承写描述符。未设置的流仍丢弃。`BackgroundExecResult.stdout_redirected` / `stderr_redirected` 为实际生效确认。同步 `exec` 仍返回捕获的输出。
 
@@ -1799,7 +1799,7 @@ curl -s -X POST http://127.0.0.1:8322/neo4j/db/neo4j/tx/commit \
 
 ## 说明
 
-- `sandbox.exec` 和 `sandbox.exec_background` 中的 `workdir`、`env`、`timeout_seconds` 仍然有效。后台任务的 `timeout_seconds` 目前只是预留字段。
+- `sandbox.exec` 和 `sandbox.exec_background` 中的 `workdir`、`env`、`timeout_seconds` 仍然有效；后台任务设置 `timeout_seconds` 时到期自动 SIGKILL。
 - 创建、同步执行、后台执行的 `env` 都不能包含 `SANDBOX_IP`。policy 的 `environment` 同样拒绝这个键。
 - CLI 后台任务命令：`sandbox bg-exec`、`sandbox bg-get`、`sandbox bg-list`、`sandbox bg-kill`（除 `sandbox exec` 外，CLI 默认输出 JSON）
 - 文档示例中的时间、PID、ID 仅为示意。时间字段中，沙箱引用的 `created_at` / `started_at` / `last_active_at` 是无时区偏移的本地时间。
