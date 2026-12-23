@@ -662,7 +662,7 @@ def _read_cgroup_cpu_quota() -> int | None:
     # cgroup v2: ``/sys/fs/cgroup/cpu.max`` -> ``"<quota> <period>"`` or
     # ``"max <period>"`` if uncapped.
     try:
-        with open("/sys/fs/cgroup/cpu.max", "r") as fh:
+        with open("/sys/fs/cgroup/cpu.max", "r", encoding="utf-8") as fh:
             raw = fh.read().strip()
     except OSError:
         raw = ""
@@ -681,9 +681,13 @@ def _read_cgroup_cpu_quota() -> int | None:
             return None
     # cgroup v1 fallback.
     try:
-        with open("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "r") as fh:
+        with open(
+            "/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "r", encoding="utf-8"
+        ) as fh:
             quota = int(fh.read().strip())
-        with open("/sys/fs/cgroup/cpu/cpu.cfs_period_us", "r") as fh:
+        with open(
+            "/sys/fs/cgroup/cpu/cpu.cfs_period_us", "r", encoding="utf-8"
+        ) as fh:
             period = int(fh.read().strip())
     except (OSError, ValueError):
         return None
@@ -1020,7 +1024,7 @@ class ProcessRuntime(RuntimeAdapter):
 
     @staticmethod
     def _load_policy(policy_path: Path) -> SecurityPolicy:
-        with open(policy_path) as f:
+        with open(policy_path, encoding="utf-8") as f:
             data = yaml.safe_load(f)
         return SecurityPolicy.model_validate(data)
 

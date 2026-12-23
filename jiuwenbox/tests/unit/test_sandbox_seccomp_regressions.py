@@ -69,7 +69,7 @@ def test_native_syscall_resolves_without_host_headers(monkeypatch, machine, nr):
 def test_partial_header_extends_the_native_table_without_overriding_known_numbers(monkeypatch):
     monkeypatch.setattr(seccomp, '_machine', lambda: 'x86_64')
     monkeypatch.setattr(seccomp.Path, 'exists', lambda _self: True)
-    monkeypatch.setattr(seccomp.Path, 'read_text', lambda _self:
+    monkeypatch.setattr(seccomp.Path, 'read_text', lambda _self, **_kwargs:
                         '#define __NR_future_call 900\n#define __NR_openat 56\n#define __NR_syscalls 901')
     seccomp._get_syscall_numbers.cache_clear()
     try:
