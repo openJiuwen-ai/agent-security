@@ -103,6 +103,10 @@ SEARCH_TIMEOUT_SECONDS = 30.0
 ACCEPT_BACKLOG = 128
 
 
+class FrameTooLargeError(ValueError):
+    """An IPC frame length prefix exceeds the configured receive limit."""
+
+
 def recv_exact(sock: socket.socket, n: int) -> bytes:
     """Read exactly ``n`` bytes from ``sock`` or raise ``ConnectionError``."""
     if n == 0:
@@ -132,7 +136,7 @@ def recv_frame(sock: socket.socket, max_size: int) -> bytes:
     header = recv_exact(sock, 4)
     (size,) = struct.unpack(">I", header)
     if size > max_size:
-        raise ValueError(
+        raise FrameTooLargeError(
             f"incoming frame size {size} exceeds limit {max_size}",
         )
     return recv_exact(sock, size)

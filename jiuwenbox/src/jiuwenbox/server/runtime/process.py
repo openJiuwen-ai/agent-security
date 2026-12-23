@@ -22,6 +22,7 @@ import re
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -42,6 +43,13 @@ from jiuwenbox.supervisor.id_map import install_identity_id_map
 from jiuwenbox.supervisor.posix_id import resolve_posix_id
 from jiuwenbox.models.policy import CgroupPolicy, NetworkMode, NetworkPolicy, SecurityPolicy
 from jiuwenbox.models.sandbox import (
+    EXEC_ERROR_BAD_REQUEST,
+    EXEC_ERROR_IPC_TIMEOUT,
+    EXEC_ERROR_IPC_TRANSPORT,
+    EXEC_ERROR_IPC_UNAVAILABLE,
+    EXEC_ERROR_OOM_KILLED,
+    EXEC_ERROR_OUTPUT_TOO_LARGE,
+    EXEC_ERROR_TIMEOUT,
     BackgroundExecResult,
     BackgroundJobStatus,
     BackgroundJobSummary,
@@ -63,6 +71,7 @@ from jiuwenbox.supervisor import network as network_module
 from jiuwenbox.supervisor.bwrap import BwrapConfig
 from jiuwenbox.supervisor.visible_proc import ensure_visible_proc
 from jiuwenbox.supervisor.daemon_ipc import (
+    FrameTooLargeError,
     LISTENER_FD_ENV,
     MAX_FILE_BYTES,
     MAX_HEADER_BYTES,
@@ -86,6 +95,7 @@ from jiuwenbox.supervisor.daemon_ipc import (
     SEARCH_TIMEOUT_SECONDS,
     apply_sandbox_ip_env,
     encode_request,
+    recv_exact,
     recv_frame,
     send_frame,
 )
@@ -96,6 +106,8 @@ from jiuwenbox.supervisor.filesystem import materialize_directories, materialize
 
 configure_logging()
 logger = logging.getLogger(__name__)
+
+
 SERVER_PROTECT_PORTS_ENV = "JIUWENBOX_SERVER_PROTECT_PORTS"
 # Host-level firewall protection: for ``network.mode: host`` sandboxes we
 # attempt to install an iptables OUTPUT block by-sandbox-uid against the
@@ -3315,7 +3327,13 @@ class ProcessRuntime(RuntimeAdapter):
 
     @staticmethod
     def _read_response_blob(sock: socket.socket) -> dict[str, Any]:
-        blob = recv_frame(sock, DAEMON_MAX_RESPONSE_BYTES)
+        header = recv_exact(sock, 4)
+        (size,) = struct.unpack(">I", header)
+        if size > DAEMON_MAX_RESPONSE_BYTES:
+            raise FrameTooLargeError(
+                f"incoming frame size {size} exceeds limit {DAEMON_MAX_RESPONSE_BYTES}",
+            )
+        blob = recv_exact(sock, size)
         return json.loads(blob.decode("utf-8"))
 
     def _fastpath_admit(self, sandbox_id: str) -> bool:
@@ -3401,6 +3419,7 @@ class ProcessRuntime(RuntimeAdapter):
                     f"daemon request header too large "
                     f"({len(header_blob)} > {MAX_HEADER_BYTES})"
                 ),
+                error=EXEC_ERROR_BAD_REQUEST,
             )
 
         sock = self._connect_daemon_socket(call.socket_path)
@@ -3418,17 +3437,30 @@ class ProcessRuntime(RuntimeAdapter):
                 sock.shutdown(socket.SHUT_WR)
             except OSError:
                 pass
-            response = self._read_response_blob(sock)
+            try:
+                response = self._read_response_blob(sock)
+            except FrameTooLargeError as exc:
+                return ExecResult(
+                    exit_code=1,
+                    stdout="",
+                    stderr=f"daemon response exceeds limit: {exc}",
+                    error=EXEC_ERROR_OUTPUT_TOO_LARGE,
+                )
         finally:
             try:
                 sock.close()
             except OSError:
                 pass
 
+        error = response.get("error")
+        if error is not None and not isinstance(error, str):
+            error = str(error)
         return ExecResult(
             exit_code=int(response.get("exit_code", 1)),
             stdout=str(response.get("stdout", "")),
             stderr=str(response.get("stderr", "")),
+            error=error or None,
+            timed_out=error == EXEC_ERROR_TIMEOUT or response.get("timed_out") is True,
         )
 
     def _exec_background_via_daemon_blocking(
@@ -3550,6 +3582,7 @@ class ProcessRuntime(RuntimeAdapter):
                     f"sandbox {sandbox_id!r} daemon IPC channel unavailable; "
                     "the daemon is not running or its control socket is gone"
                 ),
+                error=EXEC_ERROR_IPC_UNAVAILABLE,
             )
 
         loop = asyncio.get_running_loop()
@@ -3568,6 +3601,18 @@ class ProcessRuntime(RuntimeAdapter):
                     timeout=request.timeout,
                 ),
             )
+        except FrameTooLargeError as exc:
+            logger.warning(
+                "Daemon exec response too large for sandbox %s: %s",
+                sandbox_id,
+                exc,
+            )
+            return ExecResult(
+                exit_code=1,
+                stdout="",
+                stderr=f"daemon response exceeds limit: {exc}",
+                error=EXEC_ERROR_OUTPUT_TOO_LARGE,
+            )
         except (ConnectionError, ValueError) as exc:
             # ``ValueError`` already covers ``json.JSONDecodeError`` (G.ERR.09).
             self._daemon_socket_ready[sandbox_id] = False
@@ -3585,6 +3630,7 @@ class ProcessRuntime(RuntimeAdapter):
                     exit_code=137,
                     stdout="",
                     stderr="Killed\n",
+                    error=EXEC_ERROR_OOM_KILLED,
                 )
             logger.warning(
                 "Daemon IPC transport failure for sandbox %s: %s",
@@ -3595,6 +3641,7 @@ class ProcessRuntime(RuntimeAdapter):
                 exit_code=1,
                 stdout="",
                 stderr=f"daemon IPC transport failure: {exc}",
+                error=EXEC_ERROR_IPC_TRANSPORT,
             )
         except socket.timeout as exc:
             self._daemon_socket_ready[sandbox_id] = False
@@ -3607,6 +3654,7 @@ class ProcessRuntime(RuntimeAdapter):
                 exit_code=124,
                 stdout="",
                 stderr=f"daemon IPC timeout: {exc}",
+                error=EXEC_ERROR_IPC_TIMEOUT,
             )
         except OSError as exc:
             if exc.errno in FATAL_DAEMON_ERRNOS:
@@ -3623,6 +3671,7 @@ class ProcessRuntime(RuntimeAdapter):
                     exit_code=1,
                     stdout="",
                     stderr=f"daemon IPC unavailable: {exc}",
+                    error=EXEC_ERROR_IPC_UNAVAILABLE,
                 )
             if exc.errno in RECOVERABLE_DAEMON_ERRNOS:
                 # This is just transient host-side pressure (EMFILE,
@@ -3638,6 +3687,7 @@ class ProcessRuntime(RuntimeAdapter):
                     exit_code=1,
                     stdout="",
                     stderr=f"daemon IPC transient failure: {exc}",
+                    error=EXEC_ERROR_IPC_TRANSPORT,
                 )
             raise
 
@@ -3649,6 +3699,14 @@ class ProcessRuntime(RuntimeAdapter):
                 f"sandbox {sandbox_id!r} daemon IPC channel unavailable; "
                 "the daemon is not running or its control socket is gone"
             ),
+        )
+
+    @staticmethod
+    def _file_op_output_too_large(exc: BaseException) -> RuntimeFileOpResult:
+        return RuntimeFileOpResult(
+            ok=False,
+            error=EXEC_ERROR_OUTPUT_TOO_LARGE,
+            detail=str(exc),
         )
 
     def _file_op_transport_failure(
@@ -3889,6 +3947,8 @@ class ProcessRuntime(RuntimeAdapter):
                 mkdir_parents,
                 mode,
             )
+        except FrameTooLargeError as exc:
+            return self._file_op_output_too_large(exc)
         except (ConnectionError, ValueError) as exc:
             # ``ValueError`` already covers ``json.JSONDecodeError`` (G.ERR.09).
             return self._file_op_transport_failure(sandbox_id, exc)
@@ -3919,6 +3979,8 @@ class ProcessRuntime(RuntimeAdapter):
                 socket_path,
                 sandbox_path,
             )
+        except FrameTooLargeError as exc:
+            return self._file_op_output_too_large(exc)
         except (ConnectionError, ValueError) as exc:
             # ``ValueError`` already covers ``json.JSONDecodeError`` (G.ERR.09).
             return self._file_op_transport_failure(sandbox_id, exc)
@@ -4026,6 +4088,8 @@ class ProcessRuntime(RuntimeAdapter):
                     include_dirs=include_dirs,
                 ),
             )
+        except FrameTooLargeError as exc:
+            return self._file_op_output_too_large(exc)
         except (ConnectionError, ValueError) as exc:
             # ``ValueError`` already covers ``json.JSONDecodeError`` (G.ERR.09).
             return self._file_op_transport_failure(sandbox_id, exc)

@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from jiuwenbox.api.limits import clamp_exec_timeout
+from jiuwenbox.models.sandbox import EXEC_ERROR_IPC_TIMEOUT, EXEC_ERROR_IPC_UNAVAILABLE
 
 # Cap stdout/stderr at this many chars per audit event. Large model
 # completions can dump megabytes, which is fine to keep in the runtime
@@ -53,16 +54,17 @@ def _truncate_for_audit(text: str | None, *, limit: int = _AUDIT_OUTPUT_LIMIT) -
     return text[-limit:] + f"\n[truncated, total {len(text)} chars]"
 
 
+_DAEMON_IPC_EXEC_RETRY_ERRORS = frozenset({
+    EXEC_ERROR_IPC_UNAVAILABLE,
+    EXEC_ERROR_IPC_TIMEOUT,
+})
+
+
 def _is_daemon_ipc_exec_failure(result: ExecResult) -> bool:
-    stderr = result.stderr or ""
-    if result.exit_code == 124 and "daemon IPC timeout" in stderr:
-        return True
-    # Only retry pre-execution daemon unavailability; mid-exec transport
-    # failures may already have run non-idempotent commands or hit OOM.
-    return (
-        "daemon IPC channel unavailable" in stderr
-        or "daemon IPC unavailable" in stderr
-    )
+    # Only retry pre-execution daemon unavailability / read timeout; mid-exec
+    # transport failures may already have run non-idempotent commands or hit
+    # OOM. The structured ``error`` field avoids matching user-visible stderr.
+    return result.error in _DAEMON_IPC_EXEC_RETRY_ERRORS
 
 
 def _is_daemon_ipc_file_op_failure(result: RuntimeFileOpResult) -> bool:
@@ -1264,8 +1266,10 @@ class SandboxManager:
             sandbox_id,
             command=request.command,
             workdir=request.workdir,
-            ok=result.exit_code == 0,
+            ok=result.exit_code == 0 and result.error is None,
             exit_code=result.exit_code,
+            error=result.error,
+            timed_out=result.timed_out,
             stdout=_truncate_for_audit(result.stdout),
             stderr=_truncate_for_audit(result.stderr),
             duration_ms=int((time.monotonic() - start) * 1000),

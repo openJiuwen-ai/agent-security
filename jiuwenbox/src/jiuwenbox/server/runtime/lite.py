@@ -42,6 +42,9 @@ from jiuwenbox.enclio import (
 )
 from jiuwenbox.models.policy import SecurityPolicy
 from jiuwenbox.models.sandbox import (
+    EXEC_ERROR_OUTPUT_TOO_LARGE,
+    EXEC_ERROR_SPAWN_FAILED,
+    EXEC_ERROR_TIMEOUT,
     BackgroundExecResult,
     BackgroundJobStatus,
     BackgroundJobSummary,
@@ -408,6 +411,8 @@ class LiteRuntime(RuntimeAdapter):
             )
         except SandboxStateError as exc:
             return RuntimeFileOpResult(ok=False, error="sandbox_state", detail=str(exc))
+        if r.error == EXEC_ERROR_OUTPUT_TOO_LARGE:
+            return _map_file_error(r)
         if r.exit_code != 0:
             return _map_file_error(r)
         if r.stdout and len(r.stdout) > MAX_READ_BYTES * 2:
@@ -661,9 +666,29 @@ def to_exec_result(r: RunResult) -> ExecResult:
             stderr=r.stderr.decode("utf-8", "replace"),
         )
     if status == "timed_out":
-        raise TimeoutError(f"run {r.run_id} timed out")
+        return ExecResult(
+            exit_code=124,
+            stdout=r.stdout.decode("utf-8", "replace"),
+            stderr=r.stderr.decode("utf-8", "replace"),
+            error=EXEC_ERROR_TIMEOUT,
+            timed_out=True,
+        )
     if status == "cancelled":
         raise SandboxStateError(f"run {r.run_id} cancelled")
+    if (
+        status == "resource_limit"
+        and r.limit_reason == "output"
+        and r.cleanup_complete
+    ):
+        exit_code = r.exit_code
+        if exit_code is None:
+            exit_code = -(r.term_signal) if r.term_signal is not None else 1
+        return ExecResult(
+            exit_code=exit_code,
+            stdout=r.stdout.decode("utf-8", "replace"),
+            stderr=r.stderr.decode("utf-8", "replace"),
+            error=EXEC_ERROR_OUTPUT_TOO_LARGE,
+        )
     if status == "resource_limit":
         raise SandboxStateError(f"run {r.run_id} hit {r.limit_reason or 'resource limit'}")
     if status == "cleanup_error":
@@ -682,6 +707,7 @@ def to_exec_result(r: RunResult) -> ExecResult:
             exit_code=127,
             stdout=r.stdout.decode("utf-8", "replace"),
             stderr=r.stderr.decode("utf-8", "replace") or f"failed to start command: {r.error_code}",
+            error=EXEC_ERROR_SPAWN_FAILED,
         )
     # setup_error / invalid_policy / invalid_request
     raise SandboxStateError(
@@ -722,12 +748,20 @@ def _check_path(sandbox_path: str, policy: SandboxPolicy | None) -> None:
 
 
 def _map_write_error(r: ExecResult) -> RuntimeFileOpResult:
+    if r.error == EXEC_ERROR_OUTPUT_TOO_LARGE:
+        return _map_file_error(r)
     if r.exit_code == 0:
         return RuntimeFileOpResult(ok=True)
     return _map_file_error(r)
 
 
 def _map_file_error(r: ExecResult) -> RuntimeFileOpResult:
+    if r.error == EXEC_ERROR_OUTPUT_TOO_LARGE:
+        return RuntimeFileOpResult(
+            ok=False,
+            error="too_large",
+            detail=r.stderr or "sandbox helper output exceeded engine output cap",
+        )
     code = r.exit_code
     if code == _EXIT_NOT_FOUND:
         return RuntimeFileOpResult(ok=False, error="not_found", errno=2, detail=r.stderr)
@@ -743,7 +777,7 @@ def _map_file_error(r: ExecResult) -> RuntimeFileOpResult:
 
 
 def _map_list_result(r: ExecResult) -> RuntimeFileOpResult:
-    if r.exit_code != 0:
+    if r.error == EXEC_ERROR_OUTPUT_TOO_LARGE or r.exit_code != 0:
         return _map_file_error(r)
     try:
         items = json.loads(r.stdout)
