@@ -52,6 +52,9 @@ _TEST_EGRESS_ALLOWED_IP = os.getenv("JIUWENBOX_TEST_EGRESS_ALLOWED_IP", ipv4(198
 _TEST_EGRESS_BLOCKED_IP = os.getenv("JIUWENBOX_TEST_EGRESS_BLOCKED_IP", ipv4(198, 51, 100, 11, prefix=32))
 _TEST_EGRESS_ALLOWED_IP_2 = os.getenv("JIUWENBOX_TEST_EGRESS_ALLOWED_IP_2", ipv4(203, 0, 113, 10, prefix=32))
 _TEST_METADATA_BLOCKED_IP = os.getenv("JIUWENBOX_TEST_METADATA_BLOCKED_IP", ipv4(169, 254, 169, 254, prefix=32))
+_TEST_LINK_LOCAL_BLOCKED_IP = ipv4(169, 254, 0, 0, prefix=16)
+_TEST_METADATA_BLOCKED_IPV6 = "fd00:ec2::254/128"
+_TEST_LINK_LOCAL_BLOCKED_IPV6 = "fe80::/10"
 _TEST_INGRESS_ALLOWED_IP = os.getenv("JIUWENBOX_TEST_INGRESS_ALLOWED_IP", ipv4(10, 0, 0, 0, prefix=8))
 _TEST_INGRESS_BLOCKED_IP = os.getenv("JIUWENBOX_TEST_INGRESS_BLOCKED_IP", ipv4(10, 0, 5, 0, prefix=24))
 
@@ -950,7 +953,12 @@ class TestPolicyAPI:
         assert data["network"]["mode"] == "isolated"
         assert data["network"]["egress"]["allowed_domains"] == ["baidu.com"]
         assert data["network"]["egress"]["allowed_ips"] == [_TEST_ALLOWED_LOOPBACK_IP, _TEST_LOOPBACK_IPV6]
-        assert data["network"]["egress"]["blocked_ips"] == [_TEST_METADATA_BLOCKED_IP]
+        assert data["network"]["egress"]["blocked_ips"] == [
+            _TEST_LINK_LOCAL_BLOCKED_IP,
+            _TEST_METADATA_BLOCKED_IP,
+            _TEST_METADATA_BLOCKED_IPV6,
+            _TEST_LINK_LOCAL_BLOCKED_IPV6,
+        ]
         assert data["network"]["egress"]["blocked_ports"] == [22]
         assert data["network"]["egress"]["default"] == "allow"
         assert data["network"]["egress"]["blocked_domains"] == ["ip.me"]
@@ -1035,7 +1043,12 @@ class TestPolicyAPI:
             _TEST_LOOPBACK_IPV6,
             _TEST_EGRESS_ALLOWED_IP_2,
         ]
-        assert data["network"]["egress"]["blocked_ips"] == [_TEST_METADATA_BLOCKED_IP]
+        assert data["network"]["egress"]["blocked_ips"] == [
+            _TEST_LINK_LOCAL_BLOCKED_IP,
+            _TEST_METADATA_BLOCKED_IP,
+            _TEST_METADATA_BLOCKED_IPV6,
+            _TEST_LINK_LOCAL_BLOCKED_IPV6,
+        ]
         assert data["network"]["egress"]["blocked_ports"] == [22]
         assert data["network"]["ingress"]["allowed_domains"] == ["localhost"]
         assert data["network"]["ingress"]["allowed_ips"] == [
