@@ -14,7 +14,6 @@ from dataclasses import asdict, replace
 from pathlib import Path
 
 from jiuwenbox.models.policy import CgroupPolicy, SyscallPolicy
-from jiuwenbox.supervisor.environment import build_process_env
 from jiuwenbox.supervisor.seccomp import build_seccomp_filter
 
 from ._linux import BOOTSTRAP_ENV, kill_pidfd, pack, receive_fd, socket_pair
@@ -269,9 +268,10 @@ class LiteSandboxEngine:
             except (OSError, ValueError):
                 return RunResult(run_id, "setup_error", error_stage="seccomp", error_code="compile_failed")
             environment = dict(plan.environment)
-            service_env = build_process_env(environment)
-            if "HOME" in service_env:
-                environment["HOME"] = service_env["HOME"]
+            if "HOME" not in environment:
+                host_home = os.environ.get("HOME")
+                if host_home is not None:
+                    environment["HOME"] = host_home
             payload = {
                 "id": run_id,
                 "deployment": {**self._deployment, "runtime": [asdict(row) for row in self._deployment["runtime"]]},
