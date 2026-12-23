@@ -49,7 +49,8 @@ def _prefix_matches_path(prefix: str, path: str) -> bool:
 class ProxyRoute:
     path_prefix: str
     target_endpoint: str
-    api_key: str = ""
+    api_key: str = field(default="", repr=False)
+    api_key_file: str = ""
     skip_cert_verify: bool = False
     basic_username: str = ""
     basic_password: str = field(default="", repr=False)
