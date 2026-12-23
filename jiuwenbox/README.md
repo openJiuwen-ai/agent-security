@@ -218,8 +218,20 @@ Build it from the `jiuwenbox` directory:
 
 ```bash
 cd jiuwenswarm/jiuwenbox
-docker build -t jiuwenbox:lite .
+docker build -f docker/Dockerfile -t jiuwenbox:lite .
 ```
+
+Optional reproducible build arguments (defaults keep the upstream build behavior):
+
+```bash
+docker build -f docker/Dockerfile -t jiuwenbox:lite \
+  --build-arg BASE_IMAGE="openeuler/openeuler:24.03@sha256:<digest>" \
+  --build-arg PIP_INDEX_URL=https://pypi.example.com/simple \
+  --build-arg YUM_BASEURL=http://mirror.example.com .
+```
+
+The image installs Python dependencies from `uv.lock` via `uv export --frozen --extra docker`
+instead of the unpinned `docker/requirements.txt` list.
 
 This adapter requires the enclio engine from !11101. Until !11101 is merged
 into `develop`, build the image from a working tree that also contains enclio

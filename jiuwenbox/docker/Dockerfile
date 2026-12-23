@@ -1,8 +1,21 @@
-FROM openeuler/openeuler:24.03
+ARG BASE_IMAGE=openeuler/openeuler:24.03
+FROM ${BASE_IMAGE} AS base
+
+# Optional build-time mirrors/overrides for reproducible enterprise builds:
+#   BASE_IMAGE=openeuler/openeuler:24.03@sha256:<digest>
+#   PIP_INDEX_URL=https://pypi.example.com/simple
+#   YUM_BASEURL=http://mirror.example.com   (replaces the repo host, keeps paths)
+ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+ARG YUM_BASEURL=""
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1
+
+RUN if [ -n "${YUM_BASEURL}" ]; then \
+        sed -i -e '/^mirrorlist=/d' -e '/^metalink=/d' /etc/yum.repos.d/openEuler.repo && \
+        sed -i -E "s#https?://[^/]+/#${YUM_BASEURL%/}/#g" /etc/yum.repos.d/openEuler.repo; \
+    fi
 
 RUN echo "sslverify=false" >> /etc/yum.conf
 RUN echo "insecure" >> ~/.curlrc
@@ -39,15 +52,34 @@ ENV PATH="${JAVA_HOME}/bin:${PATH}"
 
 WORKDIR /app
 
-COPY pyproject.toml README.md ./
-COPY docker/requirements.txt ./docker/requirements.txt
+
+FROM base AS builder
+ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+
+COPY pyproject.toml uv.lock README.md ./
 COPY src ./src
+
+RUN pip install --break-system-packages \
+        --index-url "${PIP_INDEX_URL}" \
+        build==1.6.1 setuptools==84.2.1 wheel==0.48.0 uv==0.14.0 \
+    && uv export --frozen --no-dev --no-emit-project --extra docker \
+        --output-file /tmp/requirements.lock \
+    && python3 -m build --wheel --no-isolation
+
+FROM base AS final
+ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+
+COPY --from=builder /tmp/requirements.lock /tmp/requirements.lock
+COPY --from=builder /app/dist /tmp/dist
 COPY src/jiuwenbox/configs /app/configs
 
-RUN pip install --break-system-packages --upgrade -i https://pypi.tuna.tsinghua.edu.cn/simple build setuptools wheel \
-    && pip install --break-system-packages -i https://pypi.tuna.tsinghua.edu.cn/simple -r ./docker/requirements.txt \
-    && python3 -m build --wheel --no-isolation \
-    && pip install --break-system-packages -i https://pypi.tuna.tsinghua.edu.cn/simple dist/jiuwenbox-*.whl
+RUN pip install --break-system-packages --require-hashes \
+        --index-url "${PIP_INDEX_URL}" \
+        -r /tmp/requirements.lock \
+    && pip install --break-system-packages \
+        --index-url "${PIP_INDEX_URL}" \
+        /tmp/dist/jiuwenbox-*.whl \
+    && rm -rf /tmp/requirements.lock /tmp/dist
 
 RUN ln -s /usr/bin/python3 /usr/bin/python
 
