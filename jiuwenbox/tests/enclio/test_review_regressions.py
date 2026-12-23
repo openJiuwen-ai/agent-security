@@ -35,9 +35,8 @@ async def test_bulk_reserved_target_is_invalid_policy(engine, tmp_path, target):
     filesystem = FilesystemPolicy(bind_root_entries=[{
         "host_root": str(tmp_path), "sandbox_path": target, "mode": "rw",
     }])
-    # The shared validator intentionally retains native runtime behavior;
-    # only the Lite entry point adds the bulk-mount boundary.
-    PolicyEngine.validate_filesystem_policy(filesystem)
+    with pytest.raises(PolicyValidationError):
+        PolicyEngine.validate_filesystem_policy(filesystem)
     with pytest.raises(ValueError):
         compile_plan(SandboxPolicy(filesystem_policy=filesystem), getattr(engine, "_deployment"))
     result = await engine.run(SandboxPolicy(filesystem_policy=filesystem), CommandRequest(("/bin/true",)))
