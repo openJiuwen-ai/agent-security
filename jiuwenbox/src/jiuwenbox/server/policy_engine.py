@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import os
+import posixpath
 from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 
@@ -46,12 +47,30 @@ class PolicyEngine:
         self.policies_dir.mkdir(parents=True, exist_ok=True)
 
     @staticmethod
-    def _is_sandbox_internal_path(path: str, workspace_root: str) -> bool:
-        return Path(os.path.normpath(path)).is_relative_to(workspace_root)
+    def _normalize_host_path(path: str) -> str:
+        normalized = os.path.normpath(path)
+        if normalized.startswith("//"):
+            normalized = "/" + normalized.lstrip("/")
+        return normalized
 
     @staticmethod
-    def _is_jiuwenbox_path(path: str) -> bool:
-        return Path(os.path.normpath(path)).is_relative_to(JIUWENBOX_HOME)
+    def _normalize_sandbox_path(path: str) -> str:
+        normalized = posixpath.normpath(path)
+        if normalized.startswith("//"):
+            normalized = "/" + normalized.lstrip("/")
+        return normalized
+
+    @classmethod
+    def _is_sandbox_internal_path(cls, path: str, workspace_root: str) -> bool:
+        return Path(cls._normalize_host_path(path)).is_relative_to(
+            cls._normalize_host_path(str(workspace_root))
+        )
+
+    @classmethod
+    def _is_jiuwenbox_path(cls, path: str) -> bool:
+        return Path(cls._normalize_host_path(path)).is_relative_to(
+            cls._normalize_host_path(str(JIUWENBOX_HOME))
+        )
 
     @classmethod
     def _is_reserved_workspace_path(cls, path: str, workspace_root: str) -> bool:
@@ -73,7 +92,7 @@ class PolicyEngine:
         """
         if not path:
             return False
-        normalized = PurePosixPath(path)
+        normalized = PurePosixPath(cls._normalize_sandbox_path(path))
         for reserved in cls._RESERVED_SANDBOX_PATHS:
             reserved_path = PurePosixPath(reserved)
             if normalized == reserved_path or normalized.is_relative_to(reserved_path):
@@ -181,6 +200,30 @@ class PolicyEngine:
                 raise PolicyValidationError(
                     f"Filesystem file path '{path}' conflicts with a declared directory path"
                 )
+
+        for root_entry in filesystem.bind_root_entries:
+            if (
+                not cls._is_absolute_sandbox_path(root_entry.host_root)
+                or not cls._is_absolute_sandbox_path(root_entry.sandbox_path)
+            ):
+                raise PolicyValidationError(
+                    "Filesystem bind_root_entries paths must be absolute paths"
+                )
+            if (
+                cls._is_reserved_workspace_path(root_entry.host_root, workspace_root)
+                or cls._is_reserved_workspace_path(
+                    root_entry.sandbox_path,
+                    workspace_root,
+                )
+            ):
+                reserved_path = (
+                    root_entry.host_root
+                    if cls._is_reserved_workspace_path(root_entry.host_root, workspace_root)
+                    else root_entry.sandbox_path
+                )
+                raise cls._reserved_workspace_error(reserved_path)
+            if cls._is_reserved_sandbox_path(root_entry.sandbox_path):
+                raise cls._reserved_sandbox_error(root_entry.sandbox_path)
 
         for mount in filesystem.bind_mounts:
             if (
