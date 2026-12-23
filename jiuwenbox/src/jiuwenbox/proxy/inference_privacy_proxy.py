@@ -120,7 +120,7 @@ class InferencePrivacyProxyConfig:
     listen_port: int = 0
     listen_host: str = "127.0.0.1"
     routes: list[ProxyRoute] = field(default_factory=list)
-    auth_token: str = ""
+    auth_token: str = field(default="", repr=False)
 
 
 class InferencePrivacyProxy:
@@ -429,6 +429,8 @@ class InferencePrivacyProxy:
             new_request_line = f"{method} {new_path} {version}"
             
             new_headers = []
+            consumed_bearer_proxy_token = False
+            has_upstream_api_auth = False
             for i, line in enumerate(header_lines):
                 if i == 0:
                     new_headers.append(new_request_line)
@@ -443,8 +445,14 @@ class InferencePrivacyProxy:
                     if proxy_token and header_name == "authorization":
                         scheme, _, token = value.strip().partition(" ")
                         if scheme.lower() == "bearer" and hmac.compare_digest(token.strip().encode(), proxy_token):
+                            consumed_bearer_proxy_token = True
                             continue
+                    if header_name in ("authorization", "x-api-key"):
+                        has_upstream_api_auth = True
                     new_headers.append(line)
+
+            if consumed_bearer_proxy_token and route.api_key and not route.basic_username and not has_upstream_api_auth:
+                new_headers.append(f"Authorization: Bearer {route.api_key}")
             
             new_headers_raw = "\r\n".join(new_headers)
             new_headers_bytes = self._inject_api_key(new_headers_raw.encode(), route)

@@ -117,3 +117,82 @@ async def test_connection_consumes_proxy_token_without_forwarding_it(monkeypatch
     assert "ejemplo-ñ".encode() not in forwarded
     if upstream_auth:
         assert upstream_auth.encode() in forwarded
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auth_header", [
+    "Authorization: Bearer ejemplo-ñ",
+    "authorization: bearer ejemplo-ñ",
+])
+async def test_bearer_only_proxy_auth_injects_route_api_key_without_leaking_proxy_token(monkeypatch, auth_header):
+    route = ProxyRoute(
+        path_prefix="/llm",
+        target_endpoint="http://127.0.0.1:9",
+        api_key="upstream-secret-key",
+    )
+    proxy = InferencePrivacyProxy(InferencePrivacyProxyConfig(
+        auth_token="ejemplo-ñ", routes=[route],
+    ))
+    proxy.enable_route(route.path_prefix)
+    request = "\r\n".join(["GET /llm HTTP/1.1", "Host: test", auth_header, "", ""]).encode("utf-8")
+    client_reader = MagicMock(read=AsyncMock(side_effect=[request, b""]))
+    client_writer = MagicMock(drain=AsyncMock(), wait_closed=AsyncMock())
+    upstream_reader = MagicMock(read=AsyncMock(return_value=b""))
+    upstream_writer = MagicMock(drain=AsyncMock())
+    connect = AsyncMock(return_value=(upstream_reader, upstream_writer))
+    monkeypatch.setattr("asyncio.open_connection", connect)
+
+    server_socket = MagicMock()
+    server_socket.getsockname.return_value = ("localhost", 8080)
+    server = MagicMock(sockets=[server_socket], wait_closed=AsyncMock())
+    start_server = AsyncMock(return_value=server)
+    monkeypatch.setattr("asyncio.start_server", start_server)
+
+    await proxy.start()
+    try:
+        handler = start_server.await_args.args[0]
+        await handler(client_reader, client_writer)
+    finally:
+        await proxy.stop()
+
+    connect.assert_awaited_once()
+    forwarded = upstream_writer.write.call_args.args[0]
+    assert "ejemplo-ñ".encode() not in forwarded
+    assert b"Authorization: Bearer upstream-secret-key" in forwarded
+    assert forwarded.lower().count(b"authorization:") == 1
+
+
+@pytest.mark.asyncio
+async def test_invalid_proxy_auth_returns_401_without_connecting_upstream(monkeypatch):
+    route = ProxyRoute(
+        path_prefix="/llm",
+        target_endpoint="http://127.0.0.1:9",
+        api_key="upstream-secret-key",
+    )
+    proxy = InferencePrivacyProxy(InferencePrivacyProxyConfig(
+        auth_token="ejemplo-ñ", routes=[route],
+    ))
+    proxy.enable_route(route.path_prefix)
+    request = b"GET /llm HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer wrong\r\n\r\n"
+    client_reader = MagicMock(read=AsyncMock(side_effect=[request, b""]))
+    client_writer = MagicMock(drain=AsyncMock(), wait_closed=AsyncMock())
+    connect = AsyncMock()
+    monkeypatch.setattr("asyncio.open_connection", connect)
+
+    server_socket = MagicMock()
+    server_socket.getsockname.return_value = ("localhost", 8080)
+    server = MagicMock(sockets=[server_socket], wait_closed=AsyncMock())
+    start_server = AsyncMock(return_value=server)
+    monkeypatch.setattr("asyncio.start_server", start_server)
+
+    await proxy.start()
+    try:
+        handler = start_server.await_args.args[0]
+        await handler(client_reader, client_writer)
+    finally:
+        await proxy.stop()
+
+    connect.assert_not_awaited()
+    response = client_writer.write.call_args.args[0]
+    assert response.startswith(b"HTTP/1.1 401 Unauthorized\r\n")
+    assert "ejemplo-ñ" not in repr(proxy.config)
