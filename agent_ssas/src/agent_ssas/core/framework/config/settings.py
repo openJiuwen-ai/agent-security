@@ -78,6 +78,8 @@ class AgentSSASConfig:
 
     # auth 模式超时(秒):auth 订阅者超过此时间未返回时,按模块默认策略处理
     auth_timeout: float = 2.0
+    # notify 后台分析的每模块待处理上限(排队 + 执行中),达到后跳过新分析并记录 warning
+    notify_max_pending: int = 256
 
     # AgentSSASSecurityRail 决策策略模式名
     # observe_only: 仅观察,全部放行(默认,避免二次阻断)
@@ -172,6 +174,7 @@ class AgentSSASConfig:
             "enable_exception_hooks",
             "risk_report_threshold",
             "auth_timeout",
+            "notify_max_pending",
             "decision_policy",
             "modules",
         }
@@ -239,6 +242,7 @@ class AgentSSASConfig:
             "SSAS_ALERT_TTL_DAYS": "alert_ttl_days",
             "SSAS_REPORT_FILE_TTL_DAYS": "report_file_ttl_days",
             "SSAS_CLEANUP_INTERVAL_HOURS": "cleanup_interval_hours",
+            "SSAS_NOTIFY_MAX_PENDING": "notify_max_pending",
         }
         for env_key, field_name in int_fields.items():
             val = os.environ.get(env_key)
@@ -282,6 +286,21 @@ class AgentSSASConfig:
             val = os.environ.get(env_key)
             if val is not None:
                 setattr(self, field_name, val)
+
+        self._normalize_notify_max_pending()
+
+    def _normalize_notify_max_pending(self) -> None:
+        """notify_max_pending 小于 1 时按 1 处理(fail-open,与其他配置项一致)。
+
+        上限为 0 或负数会让所有 notify 分析被跳过,属于明显误配;
+        记录 warning 并回退为 1,保证至少允许一个任务在途。
+        """
+        if not isinstance(self.notify_max_pending, int) or self.notify_max_pending < 1:
+            logger.warning(
+                "notify_max_pending=%r 无效,已按 1 处理(必须为不小于 1 的整数)",
+                self.notify_max_pending,
+            )
+            self.notify_max_pending = 1
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> AgentSSASConfig:

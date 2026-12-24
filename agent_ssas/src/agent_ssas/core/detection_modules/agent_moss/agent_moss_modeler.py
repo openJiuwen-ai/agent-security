@@ -33,7 +33,7 @@ class AgentMossModeler:
         """
         self._config = config or {}
 
-    async def build_model(self, event_desc: dict[str, Any]) -> dict[str, Any]:
+    def build_model(self, event_desc: dict[str, Any]) -> dict[str, Any]:
         """构建 Agent 行为模型。
 
         执行确定性的事件类型、内容和关联 ID 映射。适配过程不根据

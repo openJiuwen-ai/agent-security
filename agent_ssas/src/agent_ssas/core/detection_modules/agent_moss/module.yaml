@@ -9,6 +9,8 @@ subscribed_events:
   - "tool_input"
   - "tool_output"
   - "invoke_end"
+# notify 后台分析的执行位置:event_loop(默认,在事件循环线程) / worker_thread(模块独占工作线程)
+notify_execution: worker_thread
 analytic_type_id: 2
 # 仍分析所有订阅事件,但只将 has_risk=true 的报告写入 AgentSSAS
 # 模块结果库和 OCSF 威胁日志。

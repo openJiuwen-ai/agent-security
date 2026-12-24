@@ -60,7 +60,7 @@ class AgentMossAnalyzer:
         self._report_cache: dict[str, dict[str, Any]] = {}
         self._lock = threading.RLock()
 
-    async def analyze(self, model_data: Any) -> dict[str, Any]:
+    def analyze(self, model_data: Any) -> dict[str, Any]:
         """Analyze one adapted event and return an AgentSSAS threat report."""
         if not isinstance(model_data, dict):
             logger.warning(

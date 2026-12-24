@@ -351,11 +351,14 @@ class DetectionModuleManager:
 
         Returns:
             解析后的配置字典,包含 name、display_name、enabled、event_version、
-            subscribed_events、report_only_risks、modeler、analyzer 字段。
+            subscribed_events、report_only_risks、modeler、analyzer、
+            notify_execution(默认 event_loop)字段。notify_execution 仅影响
+            notify 路径后台分析的执行位置,auth 模式的分析始终在工作线程执行。
 
         Raises:
             ValueError: YAML 根节点不是 dict、缺少 name 字段、
-                缺少 data_modeling 或 threat_analysis 插件时。
+                缺少 data_modeling 或 threat_analysis 插件、
+                notify_execution 取值无效时。
             yaml.YAMLError: YAML 解析失败时。
         """
         with open(module_yaml, "r", encoding="utf-8") as f:
@@ -398,6 +401,14 @@ class DetectionModuleManager:
                 f"module.yaml 缺少 threat_analysis 插件: {module_yaml}"
             )
 
+        # notify_execution 仅影响 notify 路径的分析执行位置,auth 模式始终在工作线程执行
+        notify_execution = data.get("notify_execution", "event_loop")
+        if notify_execution not in ("event_loop", "worker_thread"):
+            raise ValueError(
+                f"module.yaml 的 notify_execution 取值无效: {notify_execution!r}"
+                f"(支持 event_loop / worker_thread): {module_yaml}"
+            )
+
         return {
             "name": name,
             "display_name": data.get("display_name", name),
@@ -407,6 +418,7 @@ class DetectionModuleManager:
             "auth_timeout_policy": data.get("auth_timeout_policy", "allow"),
             "analytic_type_id": data.get("analytic_type_id", 0),
             "report_only_risks": data.get("report_only_risks", False),
+            "notify_execution": notify_execution,
             "modeler": modeler_config,
             "analyzer": analyzer_config,
         }
