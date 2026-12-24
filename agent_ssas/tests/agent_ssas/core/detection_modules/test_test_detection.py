@@ -28,7 +28,7 @@ class TestTestDetection:
         """验证 BlankDataModeler 直接透传事件描述 json。"""
         modeler = BlankDataModeler()
         event_desc = {"event_type": "tool_input", "content": "test"}
-        model = await modeler.build_model(event_desc)
+        model = modeler.build_model(event_desc)
         assert model == event_desc
 
     @staticmethod
@@ -38,7 +38,7 @@ class TestTestDetection:
         """验证 BlankDataModeler 收到非 dict 时抛出 TypeError。"""
         modeler = BlankDataModeler()
         with pytest.raises(TypeError):
-            await modeler.build_model("not a dict")  # type: ignore[arg-type]
+            modeler.build_model("not a dict")  # type: ignore[arg-type]
 
     @staticmethod
     @pytest.mark.unit
@@ -46,7 +46,7 @@ class TestTestDetection:
     async def test_blank_analyzer_returns_safe() -> None:
         """验证 BlankThreatAnalyzer 返回无风险报告。"""
         analyzer = BlankThreatAnalyzer()
-        report = await analyzer.analyze({})
+        report = analyzer.analyze({})
         assert report["has_risk"] is False
         assert report["risk_level"] == "safe"
         assert report["risk_type"] == ""
@@ -65,7 +65,7 @@ class TestTestDetection:
         """验证 BlankThreatAnalyzer 对任意输入都返回无风险。"""
         analyzer = BlankThreatAnalyzer()
         # 传入任意类型,都应返回无风险
-        report = await analyzer.analyze({"any": "data"})
+        report = analyzer.analyze({"any": "data"})
         assert report["has_risk"] is False
 
     @staticmethod

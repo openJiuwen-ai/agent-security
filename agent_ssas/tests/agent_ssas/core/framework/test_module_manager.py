@@ -16,6 +16,30 @@ from agent_ssas.core.framework.config.settings import AgentSSASConfig
 from agent_ssas.core.framework.module_manager import DetectionModuleManager
 
 
+def _write_module_yaml(tmp_path: Path, extra: str = "") -> Path:
+    """写入最小合法 module.yaml(含 name 与 plugins 列表),返回文件路径。
+
+    Args:
+        tmp_path: pytest 临时目录。
+        extra: 插入在 plugins 段之前的附加顶层字段 YAML 片段。
+
+    Returns:
+        module.yaml 文件路径。
+    """
+    module_yaml = tmp_path / "module.yaml"
+    module_yaml.write_text(
+        "name: test_module\n"
+        f"{extra}"
+        "plugins:\n"
+        "  - type: data_modeling\n"
+        "    name: BlankDataModeler\n"
+        "  - type: threat_analysis\n"
+        "    name: BlankThreatAnalyzer\n",
+        encoding="utf-8",
+    )
+    return module_yaml
+
+
 class TestDetectionModuleManager:
     """检测模块管理器。"""
 
@@ -160,3 +184,32 @@ class TestDetectionModuleManager:
         assert storage is not None
         assert storage.process_store is not None
         assert storage.result_store is not None
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    def test_parse_module_yaml_notify_execution_default(tmp_path: Path) -> None:
+        """验证 module.yaml 未配置 notify_execution 时默认为 event_loop。"""
+        module_yaml = _write_module_yaml(tmp_path)
+        config = DetectionModuleManager._parse_module_yaml(module_yaml)  # pylint: disable=protected-access
+        assert config["notify_execution"] == "event_loop"
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    def test_parse_module_yaml_notify_execution_worker_thread(
+        tmp_path: Path,
+    ) -> None:
+        """验证 module.yaml 配置 notify_execution: worker_thread 时正常解析。"""
+        module_yaml = _write_module_yaml(tmp_path, "notify_execution: worker_thread\n")
+        config = DetectionModuleManager._parse_module_yaml(module_yaml)  # pylint: disable=protected-access
+        assert config["notify_execution"] == "worker_thread"
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    def test_parse_module_yaml_notify_execution_invalid(tmp_path: Path) -> None:
+        """验证 notify_execution 取值非法时抛出 ValueError。"""
+        module_yaml = _write_module_yaml(tmp_path, "notify_execution: threads\n")
+        with pytest.raises(ValueError, match="notify_execution"):
+            DetectionModuleManager._parse_module_yaml(module_yaml)  # pylint: disable=protected-access

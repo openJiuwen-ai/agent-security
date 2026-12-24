@@ -3,12 +3,19 @@
 """流水线模块单元测试。
 
 验证 _aggregate_reports 聚合策略、空报告列表返回无风险、
-多报告聚合取最高风险等级、run 方法端到端(用 mock module_manager)。
+多报告聚合取最高风险等级、run 方法端到端(用 mock module_manager)、
+检测分析下放工作线程(notify_execution=worker_thread / auth 始终下放)
+与 auth 超时控制。
 """
 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import logging
+import threading
+import time
+from collections.abc import Callable
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -19,14 +26,16 @@ from agent_ssas.core.framework.core_types.assessment import RiskAssessment, Risk
 from agent_ssas.core.framework.core_types.event import EventNode, Trace, UnifiedEvent
 
 
-def _make_unified_event(event_type: str = "tool_input") -> UnifiedEvent:
-    """构造测试用 UnifiedEvent。"""
+def _make_unified_event(
+    event_type: str = "tool_input", session_id: str = "s1", event_id: str = "e1"
+) -> UnifiedEvent:
+    """构造测试用 UnifiedEvent,可指定事件类型、会话 ID 与事件 ID。"""
     node = EventNode(
         node_id="n1",
         node_type="tool_call",
         parent_node_id="",
         next_node_id="",
-        session_id="s1",
+        session_id=session_id,
         interaction_seq=0,
         agent_id="a1",
         event_type=event_type,
@@ -34,7 +43,31 @@ def _make_unified_event(event_type: str = "tool_input") -> UnifiedEvent:
         timestamp=1715000000.0,
     )
     trace = Trace(trace_id="t1")
-    return UnifiedEvent(event_node=node, trace=trace, event_id="e1")
+    return UnifiedEvent(event_node=node, trace=trace, event_id=event_id)
+
+
+def _make_safe_report() -> dict:
+    """构造无风险报告(worker_thread 用例中 analyze 插件的返回值)。"""
+    return {"has_risk": False, "risk_level": "safe", "risk_type": "none", "module_name": "m"}
+
+
+async def _record_loop_gaps(stop: asyncio.Event, gaps: list[float]) -> None:
+    """循环 sleep 10ms 并记录间隔,用于检测事件循环是否被阻塞。"""
+    last = time.perf_counter()
+    while not stop.is_set():
+        await asyncio.sleep(0.01)
+        now = time.perf_counter()
+        gaps.append(now - last)
+        last = now
+
+
+async def _wait_threading_event(event: threading.Event, timeout: float = 5.0) -> None:
+    """非阻塞轮询等待 threading.Event 置位(即工作线程已进入分析)。"""
+    deadline = time.perf_counter() + timeout
+    while not event.is_set():
+        if time.perf_counter() > deadline:
+            pytest.fail("等待工作线程开始分析超时")
+        await asyncio.sleep(0.01)
 
 
 class TestAggregateReports:
@@ -197,10 +230,10 @@ class TestPipelineRun:
         )
         # mock DetectionModule:modeler 和 analyzer
         mock_module = MagicMock()
-        mock_module.modeler.build_model = AsyncMock(
+        mock_module.modeler.build_model = MagicMock(
             return_value={"event_type": "tool_input"}
         )
-        mock_module.analyzer.analyze = AsyncMock(
+        mock_module.analyzer.analyze = MagicMock(
             return_value={
                 "has_risk": False,
                 "risk_level": "safe",
@@ -232,10 +265,10 @@ class TestPipelineRun:
             return_value=[("test_module", "notify")]
         )
         mock_module = MagicMock()
-        mock_module.modeler.build_model = AsyncMock(
+        mock_module.modeler.build_model = MagicMock(
             return_value={"event_type": "tool_input"}
         )
-        mock_module.analyzer.analyze = AsyncMock(
+        mock_module.analyzer.analyze = MagicMock(
             return_value={
                 "has_risk": False,
                 "risk_level": "safe",
@@ -263,7 +296,7 @@ class TestPipelineRun:
             return_value=[("bad_module", "auth")]
         )
         mock_module = MagicMock()
-        mock_module.modeler.build_model = AsyncMock(
+        mock_module.modeler.build_model = MagicMock(
             side_effect=RuntimeError("modeler failed")
         )
         mock_mm.get_module = MagicMock(return_value=mock_module)
@@ -287,8 +320,8 @@ class TestPipelineRun:
             return_value=[("bad_module", "auth")]
         )
         mock_module = MagicMock()
-        mock_module.modeler.build_model = AsyncMock(return_value={})
-        mock_module.analyzer.analyze = AsyncMock(
+        mock_module.modeler.build_model = MagicMock(return_value={})
+        mock_module.analyzer.analyze = MagicMock(
             side_effect=RuntimeError("analyzer failed")
         )
         mock_mm.get_module = MagicMock(return_value=mock_module)
@@ -317,10 +350,10 @@ class TestPipelineRun:
             "analytic_type_id": 2,
             "report_only_risks": True,
         }
-        mock_module.modeler.build_model = AsyncMock(
+        mock_module.modeler.build_model = MagicMock(
             return_value={"event_type": "tool_input"}
         )
-        mock_module.analyzer.analyze = AsyncMock(
+        mock_module.analyzer.analyze = MagicMock(
             return_value={
                 "has_risk": has_risk,
                 "risk_level": "high" if has_risk else "safe",
@@ -345,8 +378,296 @@ class TestPipelineRun:
         assert pipeline._presentation.render.await_count == expected_emit_count  # pylint: disable=protected-access
 
 
+class TestModuleWorkerOffload:
+    """检测分析下放工作线程:notify_execution=worker_thread 与 auth 始终下放。"""
+
+    @staticmethod
+    def _make_mock_mm(analyze: Callable[[dict], dict]) -> tuple[MagicMock, MagicMock]:
+        """构造 notify 订阅、worker_thread 模式的 mock module_manager 及其模块。
+
+        build_model 回显 event_id 到 model_data,便于 analyze 按事件记录执行顺序。
+        """
+        module = MagicMock()
+        module.name = "m"
+        module.config = {"notify_execution": "worker_thread"}
+        module.modeler.build_model = MagicMock(side_effect=lambda desc: {"event_id": desc["event_id"]})
+        module.analyzer.analyze = analyze
+        mock_mm = MagicMock()
+        mock_mm.get_subscribers_with_mode = MagicMock(return_value=[("m", "notify")])
+        mock_mm.get_module = MagicMock(return_value=module)
+        mock_mm.get_storage = MagicMock(return_value=None)
+        return mock_mm, module
+
+    @staticmethod
+    def _make_blocking_analyze(
+        order: list[str], started: threading.Event, gate: threading.Event
+    ) -> Callable[[dict], dict]:
+        """构造阻塞在 gate 上的 analyze:进入时记录事件 id 并置位 started,放行后返回安全报告。"""
+
+        def _analyze(model_data: dict) -> dict:
+            order.append(model_data["event_id"])
+            started.set()
+            gate.wait(timeout=5.0)
+            return _make_safe_report()
+
+        return _analyze
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    async def test_worker_thread_keeps_event_loop_responsive(
+        ssas_config: AgentSSASConfig,
+    ) -> None:
+        """验证 worker_thread 模式下 notify 分析不阻塞事件循环,且在工作线程执行。"""
+        threads: list[str] = []
+
+        def _busy_analyze(_model_data: dict) -> dict:
+            threads.append(threading.current_thread().name)
+            end = time.perf_counter() + 0.5
+            while time.perf_counter() < end:
+                pass
+            return _make_safe_report()
+
+        mock_mm, _module = TestModuleWorkerOffload._make_mock_mm(_busy_analyze)
+        pipeline = ThreatAnalysisPipeline(ssas_config, mock_mm)
+        gaps: list[float] = []
+        stop = asyncio.Event()
+        ticker = asyncio.create_task(_record_loop_gaps(stop, gaps))
+        try:
+            await pipeline.run(_make_unified_event())
+            await pipeline.wait_background_tasks()
+        finally:
+            stop.set()
+            await ticker
+            await pipeline.close()
+
+        assert gaps, "ticker 未采集到任何事件循环间隔"
+        assert max(gaps) < 0.2, f"事件循环最大间隔 {max(gaps):.3f}s"
+        assert len(threads) == 1
+        assert threads[0].startswith("ssas-analysis-")
+        assert threads[0] != "MainThread"
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    async def test_same_session_order_preserved(ssas_config: AgentSSASConfig) -> None:
+        """验证同一会话内先提交的 notify 分析先于后提交的 auth 分析执行,auth 不超时。"""
+        order: list[str] = []
+        started = threading.Event()
+        gate = threading.Event()
+        mock_mm, _module = TestModuleWorkerOffload._make_mock_mm(
+            TestModuleWorkerOffload._make_blocking_analyze(order, started, gate)
+        )
+        # 第一次上报为 notify 订阅,第二次为 auth 订阅
+        mock_mm.get_subscribers_with_mode = MagicMock(
+            side_effect=[[("m", "notify")], [("m", "auth")]]
+        )
+        pipeline = ThreatAnalysisPipeline(ssas_config, mock_mm)
+        try:
+            await pipeline.run(_make_unified_event(session_id="s1", event_id="e-notify"))
+            await _wait_threading_event(started)  # notify 分析已在工作线程执行
+            auth_task = asyncio.create_task(
+                pipeline.run(_make_unified_event(session_id="s1", event_id="e-auth"))
+            )
+            await asyncio.sleep(0.05)  # auth 任务已提交到工作线程队列
+            gate.set()
+            assessment = await auth_task
+            await pipeline.wait_background_tasks()
+        finally:
+            gate.set()
+            await pipeline.close()
+
+        assert order == ["e-notify", "e-auth"]
+        # auth 等到的是正常分析结果而非超时默认报告
+        assert assessment.risk_type == "none"
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    async def test_cross_session_auth_preferred_over_other_session_notify(
+        ssas_config: AgentSSASConfig,
+    ) -> None:
+        """验证跨会话时 auth 分析优先于其他会话排队的 notify 分析,且 auth 不超时。"""
+        order: list[str] = []
+        started = threading.Event()
+        gate = threading.Event()
+        mock_mm, _module = TestModuleWorkerOffload._make_mock_mm(
+            TestModuleWorkerOffload._make_blocking_analyze(order, started, gate)
+        )
+        # 会话 t 两次 notify 上报在前,会话 s 的 auth 上报在后
+        mock_mm.get_subscribers_with_mode = MagicMock(
+            side_effect=[[("m", "notify")], [("m", "notify")], [("m", "auth")]]
+        )
+        pipeline = ThreatAnalysisPipeline(ssas_config, mock_mm)
+        try:
+            await pipeline.run(_make_unified_event(session_id="t", event_id="t1"))
+            await _wait_threading_event(started)  # t1 的 notify 分析正在执行
+            await pipeline.run(_make_unified_event(session_id="t", event_id="t2"))
+            auth_task = asyncio.create_task(
+                pipeline.run(_make_unified_event(session_id="s", event_id="s"))
+            )
+            await asyncio.sleep(0.05)  # t2 与 s 的 auth 均已提交到工作线程队列
+            gate.set()
+            assessment = await auth_task
+            await pipeline.wait_background_tasks()
+        finally:
+            gate.set()
+            await pipeline.close()
+
+        assert order == ["t1", "s", "t2"]
+        # auth 等到的是正常分析结果而非超时默认报告
+        assert assessment.risk_type == "none"
+        assert assessment.has_risk is False
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    async def test_notify_max_pending_skips(
+        ssas_config: AgentSSASConfig,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """验证 notify 待处理数达到 notify_max_pending 时跳过分析并记录 warning。"""
+        order: list[str] = []
+        started = threading.Event()
+        gate = threading.Event()
+        mock_mm, _module = TestModuleWorkerOffload._make_mock_mm(
+            TestModuleWorkerOffload._make_blocking_analyze(order, started, gate)
+        )
+        config = dataclasses.replace(ssas_config, notify_max_pending=1)
+        pipeline = ThreatAnalysisPipeline(config, mock_mm)
+        caplog.set_level(
+            logging.WARNING, logger="agent_ssas.core.framework.analysis_pipeline.pipeline"
+        )
+        try:
+            for event_id in ("e1", "e2", "e3"):
+                await pipeline.run(_make_unified_event(event_id=event_id))
+            await _wait_threading_event(started)
+            await asyncio.sleep(0.05)  # 让后两个后台任务执行限流判断
+            assert "已达上限" in caplog.text
+            assert order == ["e1"]
+            gate.set()
+            await pipeline.wait_background_tasks()
+            assert pipeline._notify_pending.get("m", 0) == 0  # pylint: disable=protected-access
+        finally:
+            gate.set()
+            await pipeline.close()
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    async def test_event_loop_module_unchanged(ssas_config: AgentSSASConfig) -> None:
+        """验证未声明 worker_thread 的模块仍在事件循环线程分析,且不创建工作线程。"""
+        threads: list[str] = []
+
+        def _analyze(_model_data: dict) -> dict:
+            threads.append(threading.current_thread().name)
+            return _make_safe_report()
+
+        mock_mm, module = TestModuleWorkerOffload._make_mock_mm(_analyze)
+        module.config = {}
+        pipeline = ThreatAnalysisPipeline(ssas_config, mock_mm)
+        try:
+            await pipeline.run(_make_unified_event())
+            await pipeline.wait_background_tasks()
+            assert threads == ["MainThread"]
+            assert pipeline._workers == {}  # pylint: disable=protected-access
+        finally:
+            await pipeline.close()
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    async def test_auth_timeout_enforced_on_worker_thread(
+        ssas_config: AgentSSASConfig,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """验证 auth 分析在工作线程执行时 auth_timeout 仍生效,且事件循环不被阻塞。"""
+        threads: list[str] = []
+
+        def _slow_analyze(_model_data: dict) -> dict:
+            threads.append(threading.current_thread().name)
+            time.sleep(1.0)  # 远超 auth_timeout
+            return _make_safe_report()
+
+        mock_mm, module = TestModuleWorkerOffload._make_mock_mm(_slow_analyze)
+        module.config = {}  # 未声明 worker_thread,auth 仍应下放工作线程
+        mock_mm.get_subscribers_with_mode = MagicMock(return_value=[("m", "auth")])
+        # 模块结果存储:超时后被丢弃的分析结果不得写入
+        mock_storage = MagicMock()
+        mock_storage.result_store.record_event = AsyncMock()
+        mock_mm.get_storage = MagicMock(return_value=mock_storage)
+        config = dataclasses.replace(ssas_config, auth_timeout=0.2)
+        pipeline = ThreatAnalysisPipeline(config, mock_mm)
+        caplog.set_level(logging.WARNING)
+        gaps: list[float] = []
+        stop = asyncio.Event()
+        ticker = asyncio.create_task(_record_loop_gaps(stop, gaps))
+        try:
+            start = time.perf_counter()
+            assessment = await pipeline.run(_make_unified_event())
+            elapsed = time.perf_counter() - start
+        finally:
+            stop.set()
+            await ticker
+
+        assert elapsed < 0.8, f"auth 超时返回耗时 {elapsed:.3f}s"
+        assert assessment.risk_type == "auth_timeout_allow"
+        assert gaps, "ticker 未采集到任何事件循环间隔"
+        assert max(gaps) < 0.2, f"事件循环最大间隔 {max(gaps):.3f}s"
+        assert len(threads) == 1
+        assert threads[0].startswith("ssas-analysis-")
+        assert threads[0] != "MainThread"
+
+        try:
+            # 等待工作线程跑完被放弃的分析:Future 不携带异常,不应出现告警
+            await asyncio.sleep(1.2)
+            assert "exception was never retrieved" not in caplog.text
+            # 超时后返回的是默认报告,被放弃的分析结果不应写入模块结果存储
+            assert mock_storage.result_store.record_event.await_count == 0
+        finally:
+            await pipeline.close()
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    async def test_close_is_safe(ssas_config: AgentSSASConfig) -> None:
+        """验证 close 幂等:排队任务被取消、执行中任务跑完,关闭后仍可安全 run 并再次 close。"""
+        order: list[str] = []
+        started = threading.Event()
+        gate = threading.Event()
+        mock_mm, _module = TestModuleWorkerOffload._make_mock_mm(
+            TestModuleWorkerOffload._make_blocking_analyze(order, started, gate)
+        )
+        pipeline = ThreatAnalysisPipeline(ssas_config, mock_mm)
+        try:
+            await pipeline.run(_make_unified_event(event_id="running"))
+            await _wait_threading_event(started)
+            await pipeline.run(_make_unified_event(event_id="queued"))
+            await asyncio.sleep(0.05)  # 第二个任务已提交到工作线程队列
+
+            await pipeline.close()  # 排队任务被取消,正在执行的任务允许跑完
+            await pipeline.close()  # 幂等
+            gate.set()
+            await pipeline.wait_background_tasks()
+
+            # 关闭后再次 run 不抛异常(懒创建新的工作线程)
+            result = await pipeline.run(_make_unified_event(event_id="after"))
+            await pipeline.wait_background_tasks()
+            await pipeline.close()
+        finally:
+            gate.set()
+            await pipeline.close()
+
+        assert result.has_risk is False
+        assert order == ["running", "after"]
+
+
 class TestPipelineAuthTimeout:
-    """auth 模式超时控制测试。"""
+    """auth 模式超时控制测试。
+
+    auth 分析始终在模块工作线程执行,因此直接用同步阻塞的慢 analyze 插件
+    模拟超时:事件循环不被阻塞,asyncio.wait_for 的超时定时器能够按时触发。
+    """
 
     @staticmethod
     def _make_pipeline_with_timeout(
@@ -357,12 +678,34 @@ class TestPipelineAuthTimeout:
         return ThreatAnalysisPipeline(ssas_config, mock_mm)
 
     @staticmethod
+    def _make_slow_analyze(release: threading.Event) -> MagicMock:
+        """构造同步阻塞的慢 analyze 插件:直到 release 置位(5s 兜底)才返回。"""
+
+        def _slow_analyze(_model_data: dict) -> dict:
+            release.wait(timeout=5.0)  # 同步阻塞,远超 auth timeout
+            return {}
+
+        return MagicMock(side_effect=_slow_analyze)
+
+    @staticmethod
+    async def _release_and_close(
+        pipeline: ThreatAnalysisPipeline, release: threading.Event
+    ) -> None:
+        """放行慢 analyze 并关闭工作线程,避免守护线程跨用例残留。"""
+        release.set()
+        workers = list(pipeline._workers.values())  # pylint: disable=protected-access
+        await pipeline.close()
+        for worker in workers:
+            worker._thread.join(timeout=5.0)  # pylint: disable=protected-access
+
+    @staticmethod
     @pytest.mark.unit
     @pytest.mark.level1
     async def test_auth_timeout_returns_allow_policy(
         ssas_config: AgentSSASConfig,
     ) -> None:
         """验证 auth 超时后按默认 allow 策略返回无风险报告。"""
+        release = threading.Event()
         mock_mm = MagicMock()
         mock_mm.get_subscribers_with_mode = MagicMock(
             return_value=[("slow_module", "auth")]
@@ -370,19 +713,19 @@ class TestPipelineAuthTimeout:
         mock_module = MagicMock()
         mock_module.config = {"auth_timeout_policy": "allow", "analytic_type_id": 1}
 
-        async def _slow_build_model(event_desc):
-            await asyncio.sleep(10)  # 远超 timeout
-
-        mock_module.modeler.build_model = _slow_build_model
-        mock_module.analyzer.analyze = AsyncMock(return_value={})
+        mock_module.modeler.build_model = MagicMock(return_value={})
+        # 慢的同步 analyze 插件在工作线程阻塞,远超 auth timeout
+        mock_module.analyzer.analyze = TestPipelineAuthTimeout._make_slow_analyze(release)
         mock_mm.get_module = MagicMock(return_value=mock_module)
         mock_mm.get_storage = MagicMock(return_value=None)
 
         pipeline = TestPipelineAuthTimeout._make_pipeline_with_timeout(
             ssas_config, mock_mm, auth_timeout=0.01
         )
-        unified = _make_unified_event()
-        result = await pipeline.run(unified)
+        try:
+            result = await pipeline.run(_make_unified_event())
+        finally:
+            await TestPipelineAuthTimeout._release_and_close(pipeline, release)
         # 超时后按 allow 策略返回无风险
         assert isinstance(result, RiskAssessment)
         assert result.has_risk is False
@@ -395,6 +738,7 @@ class TestPipelineAuthTimeout:
         ssas_config: AgentSSASConfig,
     ) -> None:
         """验证 auth 超时后按 reject 策略返回高风险报告。"""
+        release = threading.Event()
         mock_mm = MagicMock()
         mock_mm.get_subscribers_with_mode = MagicMock(
             return_value=[("slow_module", "auth")]
@@ -405,19 +749,19 @@ class TestPipelineAuthTimeout:
             "analytic_type_id": 1,
         }
 
-        async def _slow_build_model(event_desc):
-            await asyncio.sleep(10)
-
-        mock_module.modeler.build_model = _slow_build_model
-        mock_module.analyzer.analyze = AsyncMock(return_value={})
+        mock_module.modeler.build_model = MagicMock(return_value={})
+        # 慢的同步 analyze 插件在工作线程阻塞,远超 auth timeout
+        mock_module.analyzer.analyze = TestPipelineAuthTimeout._make_slow_analyze(release)
         mock_mm.get_module = MagicMock(return_value=mock_module)
         mock_mm.get_storage = MagicMock(return_value=None)
 
         pipeline = TestPipelineAuthTimeout._make_pipeline_with_timeout(
             ssas_config, mock_mm, auth_timeout=0.01
         )
-        unified = _make_unified_event()
-        result = await pipeline.run(unified)
+        try:
+            result = await pipeline.run(_make_unified_event())
+        finally:
+            await TestPipelineAuthTimeout._release_and_close(pipeline, release)
         # 超时后按 reject 策略返回高风险
         assert result.has_risk is True
         assert result.risk_level == RiskLevel.HIGH
@@ -435,10 +779,10 @@ class TestPipelineAuthTimeout:
         )
         mock_module = MagicMock()
         mock_module.config = {"auth_timeout_policy": "allow", "analytic_type_id": 1}
-        mock_module.modeler.build_model = AsyncMock(
+        mock_module.modeler.build_model = MagicMock(
             return_value={"event_type": "tool_input"}
         )
-        mock_module.analyzer.analyze = AsyncMock(
+        mock_module.analyzer.analyze = MagicMock(
             return_value={
                 "has_risk": True,
                 "risk_level": "critical",
@@ -469,8 +813,7 @@ class TestPipelineAuthTimeout:
         ssas_config: AgentSSASConfig,
     ) -> None:
         """验证配置 auth_timeout=1.0 时实际等待约 1 秒后超时。"""
-        import time
-
+        release = threading.Event()
         mock_mm = MagicMock()
         mock_mm.get_subscribers_with_mode = MagicMock(
             return_value=[("slow_module", "auth")]
@@ -478,20 +821,20 @@ class TestPipelineAuthTimeout:
         mock_module = MagicMock()
         mock_module.config = {"auth_timeout_policy": "allow", "analytic_type_id": 1}
 
-        async def _slow_build_model(event_desc):
-            await asyncio.sleep(10)  # 远超 timeout
-
-        mock_module.modeler.build_model = _slow_build_model
-        mock_module.analyzer.analyze = AsyncMock(return_value={})
+        mock_module.modeler.build_model = MagicMock(return_value={})
+        # 慢的同步 analyze 插件在工作线程阻塞,远超 auth timeout
+        mock_module.analyzer.analyze = TestPipelineAuthTimeout._make_slow_analyze(release)
         mock_mm.get_module = MagicMock(return_value=mock_module)
         mock_mm.get_storage = MagicMock(return_value=None)
 
         pipeline = TestPipelineAuthTimeout._make_pipeline_with_timeout(
             ssas_config, mock_mm, auth_timeout=1.0
         )
-        unified = _make_unified_event()
         start = time.monotonic()
-        result = await pipeline.run(unified)
+        try:
+            result = await pipeline.run(_make_unified_event())
+        finally:
+            await TestPipelineAuthTimeout._release_and_close(pipeline, release)
         elapsed = time.monotonic() - start
         # 实际等待约 1 秒(允许一定误差)
         assert elapsed >= 0.9, f"期望等待至少0.9s,实际 {elapsed:.3f}s"
@@ -507,8 +850,7 @@ class TestPipelineAuthTimeout:
         ssas_config: AgentSSASConfig,
     ) -> None:
         """验证配置 auth_timeout=0.3 时实际等待约 0.3 秒后超时。"""
-        import time
-
+        release = threading.Event()
         mock_mm = MagicMock()
         mock_mm.get_subscribers_with_mode = MagicMock(
             return_value=[("slow_module", "auth")]
@@ -516,20 +858,20 @@ class TestPipelineAuthTimeout:
         mock_module = MagicMock()
         mock_module.config = {"auth_timeout_policy": "allow", "analytic_type_id": 1}
 
-        async def _slow_build_model(event_desc):
-            await asyncio.sleep(10)
-
-        mock_module.modeler.build_model = _slow_build_model
-        mock_module.analyzer.analyze = AsyncMock(return_value={})
+        mock_module.modeler.build_model = MagicMock(return_value={})
+        # 慢的同步 analyze 插件在工作线程阻塞,远超 auth timeout
+        mock_module.analyzer.analyze = TestPipelineAuthTimeout._make_slow_analyze(release)
         mock_mm.get_module = MagicMock(return_value=mock_module)
         mock_mm.get_storage = MagicMock(return_value=None)
 
         pipeline = TestPipelineAuthTimeout._make_pipeline_with_timeout(
             ssas_config, mock_mm, auth_timeout=0.3
         )
-        unified = _make_unified_event()
         start = time.monotonic()
-        result = await pipeline.run(unified)
+        try:
+            result = await pipeline.run(_make_unified_event())
+        finally:
+            await TestPipelineAuthTimeout._release_and_close(pipeline, release)
         elapsed = time.monotonic() - start
         # 实际等待约 0.3 秒
         assert elapsed >= 0.25, f"期望等待至少0.25s,实际 {elapsed:.3f}s"
@@ -548,10 +890,10 @@ class TestPipelineAlertPersistence:
         mock_mm = MagicMock()
         mock_module = MagicMock()
         mock_module.config = {"auth_timeout_policy": "allow", "analytic_type_id": 1}
-        mock_module.modeler.build_model = AsyncMock(
+        mock_module.modeler.build_model = MagicMock(
             return_value={"event_type": "tool_input"}
         )
-        mock_module.analyzer.analyze = AsyncMock(return_value=risk_report)
+        mock_module.analyzer.analyze = MagicMock(return_value=risk_report)
         mock_mm.get_module = MagicMock(return_value=mock_module)
         mock_mm.get_storage = MagicMock(return_value=None)
         return mock_mm
@@ -713,8 +1055,8 @@ class TestPipelineAlertPersistence:
                 "auth_timeout_policy": "allow",
                 "analytic_type_id": 1,
             }
-            mock_module.modeler.build_model = AsyncMock(return_value={})
-            mock_module.analyzer.analyze = AsyncMock(return_value=report)
+            mock_module.modeler.build_model = MagicMock(return_value={})
+            mock_module.analyzer.analyze = MagicMock(return_value=report)
             modules[name] = mock_module
         mock_mm.get_module = MagicMock(side_effect=lambda n: modules.get(n))
         mock_mm.get_storage = MagicMock(return_value=None)
@@ -741,10 +1083,10 @@ class TestReportTimestampInjection:
         mock_mm = MagicMock()
         mock_module = MagicMock()
         mock_module.config = {"auth_timeout_policy": "allow", "analytic_type_id": 1}
-        mock_module.modeler.build_model = AsyncMock(
+        mock_module.modeler.build_model = MagicMock(
             return_value={"event_type": "tool_input"}
         )
-        mock_module.analyzer.analyze = AsyncMock(return_value=report)
+        mock_module.analyzer.analyze = MagicMock(return_value=report)
         mock_mm.get_module = MagicMock(return_value=mock_module)
         mock_mm.get_storage = MagicMock(return_value=None)
         return mock_mm

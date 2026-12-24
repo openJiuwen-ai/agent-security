@@ -79,7 +79,7 @@ class TestSecurityRailDetection:
         """验证 SecurityRailAnalyzer 处理安全检测事件(策略 deny 场景),输出风险报告。"""
         analyzer = SecurityRailAnalyzer()
         event_desc = TestSecurityRailDetection._make_security_event_desc()
-        report = await analyzer.analyze(event_desc)
+        report = analyzer.analyze(event_desc)
         assert report["has_risk"] is True
         assert report["risk_level"] == "medium"
         assert report["risk_type"] == "tool_permission_denied"
@@ -112,7 +112,7 @@ class TestSecurityRailDetection:
             risk_level="low",
             deny_reason="user_reject",
         )
-        report = await analyzer.analyze(event_desc)
+        report = analyzer.analyze(event_desc)
         assert report["has_risk"] is True
         assert report["risk_level"] == "low"
         assert report["risk_score"] == 25.0  # low -> 25
@@ -133,7 +133,7 @@ class TestSecurityRailDetection:
             risk_level="medium",
             deny_reason="unknown",
         )
-        report = await analyzer.analyze(event_desc)
+        report = analyzer.analyze(event_desc)
         assert report["has_risk"] is True
         assert report["risk_level"] == "medium"
         assert report["risk_score"] == 50.0  # medium -> 50
@@ -149,7 +149,7 @@ class TestSecurityRailDetection:
         """验证 SecurityRailAnalyzer 跳过非安全检测事件(lifecycle)。"""
         analyzer = SecurityRailAnalyzer()
         event_desc = TestSecurityRailDetection._make_lifecycle_event_desc()
-        report = await analyzer.analyze(event_desc)
+        report = analyzer.analyze(event_desc)
         assert report["has_risk"] is False
         assert report["risk_level"] == "safe"
         # 跳过报告保持 recommended_actions 为空列表
@@ -161,7 +161,7 @@ class TestSecurityRailDetection:
     async def test_analyzer_handles_non_dict_input() -> None:
         """验证传入非 dict 时返回无风险报告。"""
         analyzer = SecurityRailAnalyzer()
-        report = await analyzer.analyze("not a dict")  # type: ignore[arg-type]
+        report = analyzer.analyze("not a dict")  # type: ignore[arg-type]
         assert report["has_risk"] is False
 
     @staticmethod
@@ -173,7 +173,7 @@ class TestSecurityRailDetection:
         event_desc = TestSecurityRailDetection._make_security_event_desc(
             evidence={"detail": "tool not allowed"}
         )
-        report = await analyzer.analyze(event_desc)
+        report = analyzer.analyze(event_desc)
         # evidence 为自定义字段,包含 risk_source 和 decision(见 9.4.2 节)
         # decision 优先从 risk_assessment 中获取
         assert report["evidence"]["risk_source"] == "PermissionInterruptRail"
