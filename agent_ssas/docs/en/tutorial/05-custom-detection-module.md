@@ -108,13 +108,15 @@ Plugins are plain Python classes that implement a specific protocol; there is no
 
 - Class attribute `name`: the plugin class name, matching the `name` in module.yaml
 - Class attribute `model_type`: the identifier of the modeled data type
-- Method `async def build_model(self, event_desc: dict) -> Any`: takes the event description json as input and returns the modeled data
+- Method `def build_model(self, event_desc: dict) -> Any`: takes the event description json as input and returns the modeled data (a synchronous function)
 
 **Threat analysis plugin interface**:
 
 - Class attribute `name`: the plugin class name
 - Class attribute `expected_model_type`: the expected modeled data type
-- Method `async def analyze(self, model_data: Any) -> dict`: takes the modeled data as input and returns a threat analysis report
+- Method `def analyze(self, model_data: Any) -> dict`: takes the modeled data as input and returns a threat analysis report (a synchronous function)
+
+Both methods are plain synchronous functions (not `async def`). Where they run is decided by the pipeline: by default they are called directly on the event loop thread; when the module declares `notify_execution: worker_thread` or subscribes in auth mode, they are called on the module-dedicated worker thread. Therefore plugins must not create or await asyncio objects; use blocking calls when I/O is needed.
 
 The `event_desc` received by `build_model` is the json of the engine's unified event after serialization; the main structure:
 
@@ -154,7 +156,7 @@ class MyDataModeler:
     name: str = "MyDataModeler"
     model_type: str = "my_model"
 
-    async def build_model(self, event_desc: dict[str, Any]) -> dict[str, Any]:
+    def build_model(self, event_desc: dict[str, Any]) -> dict[str, Any]:
         event_node = event_desc.get("event_node", {})
         return {
             "event_type": event_node.get("event_type", ""),
@@ -178,7 +180,7 @@ class MyAnalyzer:
     name: str = "MyAnalyzer"
     expected_model_type: str = "my_model"
 
-    async def analyze(self, model_data: Any) -> dict[str, Any]:
+    def analyze(self, model_data: Any) -> dict[str, Any]:
         if not isinstance(model_data, dict):
             return self._empty_report()
 

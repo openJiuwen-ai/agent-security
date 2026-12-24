@@ -45,7 +45,8 @@ AgentSSAS 的配置由 `AgentSSASConfig`（定义于 `src/agent_ssas/core/framew
 | `rail_priority` | int | `80` | `SSAS_RAIL_PRIORITY` | Rail 执行优先级（预留字段，当前版本未生效） |
 | `enable_exception_hooks` | bool | `true` | `SSAS_ENABLE_EXCEPTION_HOOKS` | 异常钩子开关（预留字段，当前版本未生效） |
 | `risk_report_threshold` | str | `low` | `SSAS_RISK_REPORT_THRESHOLD` | 风险上报门限（预留字段，当前版本未生效，不影响上报内容） |
-| `auth_timeout` | float | `2.0` | `SSAS_AUTH_TIMEOUT` | auth 模式订阅者超时秒数 |
+| `auth_timeout` | float | `2.0` | `SSAS_AUTH_TIMEOUT` | auth 模式订阅者超时秒数（auth 分析在模块工作线程执行，等待期间事件循环可调度，超时真实生效） |
+| `notify_max_pending` | int | `256` | `SSAS_NOTIFY_MAX_PENDING` | 每个模块 notify 后台分析的待处理上限（排队 + 执行中），达到后跳过新分析并记录 warning；auth 任务不设上限 |
 | `decision_policy` | str | `observe_only` | `SSAS_DECISION_POLICY` | 决策策略模式名 |
 | `modules` | dict | `{}` | — | 各检测模块专属配置 |
 
@@ -53,7 +54,8 @@ AgentSSAS 的配置由 `AgentSSASConfig`（定义于 `src/agent_ssas/core/framew
 
 - `mode` 对应 `AgentSSASMode` 枚举：`inprocess`（进程内库模式，零网络延迟）与 `http`（独立 HTTP 服务模式，支持多 Agent 共享）。
 - `risk_report_threshold` 取值为五级风险等级之一（`safe` / `low` / `medium` / `high` / `critical`）；该字段目前仅被 settings 读取并保存，**不会过滤实际上报的风险**，属于预留字段。
-- `auth_timeout`：auth 模式订阅者超过此时间未返回时，按模块默认策略处理。
+- `auth_timeout`：auth 模式订阅者超过此时间未返回时，按模块默认策略处理。auth 分析一律在该模块独占的工作线程执行，等待期间事件循环保持可调度，因此该超时对所有 auth 模块真实生效（等待上界为"当前正在执行的一个分析 + 自身分析"）；超时后工作线程继续跑完但结果丢弃。`active_protection` 部署若分析耗时超过 `auth_timeout`，会更多走超时放行路径，需据此调整该值。
+- `notify_max_pending`：按模块统计排队 + 执行中的 notify 后台分析任务数，达到上限时该模块新的 notify 分析被跳过并记录 warning（原始事件仍已落库）。只对 `notify_execution: worker_thread` 的模块有实际约束意义。
 - `modules` 无对应环境变量，只能通过 config.yaml 配置。
 - `storage_backend`、`rail_priority`、`enable_exception_hooks`、`risk_report_threshold` 为预留字段，当前版本未生效。其中 `storage_backend` 当前仅支持 `sqlite`，传入其他值时 `from_dict` 记 warning（不抛错），实际后端固定为 SQLiteStore。
 
@@ -100,6 +102,8 @@ ssas:
 
   # auth 模式订阅者超时秒数
   auth_timeout: 2.0
+  # notify 后台分析的每模块待处理上限(排队 + 执行中),达到后跳过新分析并记录 warning
+  notify_max_pending: 256
 
   # HTTP 模式专用(mode=http 时生效)
   http_endpoint: "http://localhost:8443"
@@ -183,6 +187,7 @@ SSAS_RAIL_PRIORITY=80
 SSAS_ENABLE_EXCEPTION_HOOKS=true
 SSAS_RISK_REPORT_THRESHOLD=low
 SSAS_AUTH_TIMEOUT=2.0
+SSAS_NOTIFY_MAX_PENDING=256
 SSAS_DECISION_POLICY=observe_only
 ```
 
