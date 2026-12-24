@@ -18,6 +18,7 @@ def _event(
     input_content: str = "",
     output_content: str = "",
     action_name: str = "",
+    trace_id: str | None = None,
 ) -> UnifiedEvent:
     node = EventNode(
         node_id=(
@@ -38,7 +39,7 @@ def _event(
     )
     return UnifiedEvent(
         event_node=node,
-        trace=Trace(trace_id=f"trace-{session_id}"),
+        trace=Trace(trace_id=trace_id or f"trace-{session_id}"),
         event_id=(
             f"event-{session_id}-{event_type}-{interaction_seq}-"
             f"{llm_call_seq}-{tool_call_seq}"
@@ -316,3 +317,138 @@ def test_abnormal_invoke_end_cleans_up_interaction_events() -> None:
         for event in aggregator._stack  # pylint: disable=protected-access
     ]
     assert stack_sessions == ["session-b"]
+
+
+def test_sequence_reset_with_new_trace_and_invoke_start_does_not_reuse_input() -> None:
+    """序号池淘汰后 interaction/llm_call 序号从 0 重置，旧输入不得复用。"""
+    aggregator = EventAggregator()
+    _process(
+        aggregator,
+        _event("session-b", "invoke_start", input_content="B query"),
+    )
+    _process(
+        aggregator,
+        _event(
+            "session-a", "invoke_start", input_content="A0 query",
+            trace_id="trace-a0",
+        ),
+    )
+    _process(
+        aggregator,
+        _event(
+            "session-a", "llm_input", llm_call_seq=0,
+            input_content="A0 stale prompt", trace_id="trace-a0",
+        ),
+    )
+
+    _process(
+        aggregator,
+        _event(
+            "session-a", "invoke_start", interaction_seq=0,
+            input_content="A1 query", trace_id="trace-a1",
+        ),
+    )
+    assert not any(
+        event.event_node.session_id == "session-a"
+        and event.trace.trace_id == "trace-a0"
+        for event in aggregator._stack  # pylint: disable=protected-access
+    )
+    result = _process(
+        aggregator,
+        _event(
+            "session-a", "llm_output", interaction_seq=0, llm_call_seq=0,
+            output_content="A1 output", trace_id="trace-a1",
+        ),
+    )
+    assert len(result) == 1
+    assert result[0]["input_content"] == ""
+    assert result[0]["output_content"] == "A1 output"
+    assert any(
+        event.event_node.session_id == "session-b"
+        for event in aggregator._stack  # pylint: disable=protected-access
+    )
+
+
+def test_new_trace_without_invoke_start_does_not_reuse_stale_input() -> None:
+    """新 trace 直接到达 llm_output 时也不能跨旧 trace 回溯旧 llm_input。"""
+    aggregator = EventAggregator()
+    _process(
+        aggregator,
+        _event(
+            "session-a", "invoke_start", input_content="A0 query",
+            trace_id="trace-a0",
+        ),
+    )
+    _process(
+        aggregator,
+        _event(
+            "session-a", "llm_input", llm_call_seq=0,
+            input_content="A0 stale prompt", trace_id="trace-a0",
+        ),
+    )
+    result = _process(
+        aggregator,
+        _event(
+            "session-a", "llm_output", interaction_seq=0, llm_call_seq=0,
+            output_content="A1 output", trace_id="trace-a1",
+        ),
+    )
+    assert len(result) == 1
+    assert result[0]["input_content"] == ""
+    assert result[0]["output_content"] == "A1 output"
+
+
+def test_interrupted_sessions_are_bounded_and_active_session_still_works() -> None:
+    """大量中断会话被有界淘汰后，活跃会话仍能正确聚合并保持内存有界。"""
+    aggregator = EventAggregator()
+    for i in range(120):
+        session_id = f"abandoned-{i:03d}"
+        _process(
+            aggregator,
+            _event(
+                session_id, "invoke_start", input_content="stale query",
+                trace_id=f"trace-{session_id}",
+            ),
+        )
+        _process(
+            aggregator,
+            _event(
+                session_id, "llm_input", llm_call_seq=0,
+                input_content="stale prompt", trace_id=f"trace-{session_id}",
+            ),
+        )
+
+    active_session = "active-session"
+    _process(
+        aggregator,
+        _event(
+            active_session, "invoke_start", input_content="active query",
+            trace_id="trace-active",
+        ),
+    )
+    _process(
+        aggregator,
+        _event(
+            active_session, "llm_input", llm_call_seq=0,
+            input_content="active prompt", trace_id="trace-active",
+        ),
+    )
+
+    active_sessions = set()
+    for event in aggregator._stack:  # pylint: disable=protected-access
+        active_sessions.add(event.event_node.session_id)
+    assert len(active_sessions) <= 100
+    assert len(aggregator._active_session_traces) <= 100  # pylint: disable=protected-access
+    assert "abandoned-000" not in active_sessions
+    assert active_session in active_sessions
+
+    result = _process(
+        aggregator,
+        _event(
+            active_session, "llm_output", llm_call_seq=0,
+            output_content="active output", trace_id="trace-active",
+        ),
+    )
+    assert len(result) == 1
+    assert result[0]["input_content"] == "active prompt"
+    assert result[0]["output_content"] == "active output"
