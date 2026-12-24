@@ -14,18 +14,36 @@ import unicodedata
 
 _INVISIBLE_RANGES = (
     (0x00AD, 0x00AD),  # soft hyphen
+    (0x034F, 0x034F),  # combining grapheme joiner
     (0x061C, 0x061C),  # arabic letter mark
+    (0x115F, 0x1160),  # hangul fillers
+    (0x17B4, 0x17B5),  # khmer vowel inherent
+    (0x180B, 0x180E),  # mongolian variation selectors / vowel separator
     (0x200B, 0x200F),  # zero-width / LRM / RLM
     (0x202A, 0x202E),  # bidi overrides
-    (0x2060, 0x2064),  # word joiner 等
+    (0x2060, 0x2065),  # word joiner 等
     (0x2066, 0x206F),  # bidi isolates
+    (0x3164, 0x3164),  # hangul filler
+    (0xFE00, 0xFE0F),  # variation selectors
     (0xFEFF, 0xFEFF),  # BOM / zero-width no-break space
+    (0xFFA0, 0xFFA0),  # halfwidth hangul filler
+    (0xFFF9, 0xFFFB),  # interlinear annotation
+    (0xE0001, 0xE0001),  # language tag
+    (0xE0020, 0xE007F),  # tag characters
+    (0xE0100, 0xE01EF),  # variation selectors supplement
 )
 
 
-def _is_invisible(ch: str) -> bool:
-    code = ord(ch)
-    return any(low <= code <= high for low, high in _INVISIBLE_RANGES)
+def _build_invisible_set() -> frozenset[int]:
+    """展开区间表为码点集合，避免逐字符线性区间扫描。"""
+
+    codes: set[int] = set()
+    for low, high in _INVISIBLE_RANGES:
+        codes.update(range(low, high + 1))
+    return frozenset(codes)
+
+
+_INVISIBLE_CODES = _build_invisible_set()
 
 
 def strip_invisible(text: str) -> str:
@@ -33,7 +51,7 @@ def strip_invisible(text: str) -> str:
 
     if not text:
         return text
-    return "".join(ch for ch in text if not _is_invisible(ch))
+    return "".join(ch for ch in text if ord(ch) not in _INVISIBLE_CODES)
 
 
 def nfkc_normalize(text: str) -> str:

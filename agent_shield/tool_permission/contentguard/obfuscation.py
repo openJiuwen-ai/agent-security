@@ -65,7 +65,7 @@ _RULE_SPECS: tuple[tuple[str, str], ...] = (
      "short variable assembly pipe"),
     # 进程替换 / heredoc 执行。
     (r"[<>]\(\s*(?:curl|wget|fetch)\b", "process substitution fetch"),
-    (r"(?:bash|sh|zsh)\s*<<(?:\s*['\"]?\w+['\"]?)?\s*$", "heredoc shell execution"),
+    (r"(?:bash|sh|zsh)\s*<<-?\s*['\"]?\w+['\"]?", "heredoc shell execution"),
     # 命令替换携带危险命令。
     (rf"\$\(\s*{_DANGEROUS_PAYLOAD}", "command substitution with dangerous payload"),
     (rf"`\s*{_DANGEROUS_PAYLOAD}", "backtick substitution with dangerous payload"),
@@ -159,7 +159,10 @@ class CommandViewsComponent:
         # 混淆检测针对整个视图，与 Injection 组件同口径。
         if route.kind is CandidateKind.SUBCOMMAND:
             return None
+        # ``command`` 优先、``cmd`` 兜底（与引擎/兄弟组件同约定）。
         raw = tool_args.get("command")
+        if not isinstance(raw, str):
+            raw = tool_args.get("cmd")
         command = raw if isinstance(raw, str) else ""
         hit = scan_obfuscation(command)
         if hit is None:
