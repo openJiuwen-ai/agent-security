@@ -50,8 +50,8 @@ class TestTestDetection:
         assert report["has_risk"] is False
         assert report["risk_level"] == "safe"
         assert report["risk_type"] == ""
-        assert report["risk_score"] == 0.0
-        assert report["confidence"] == 1.0
+        assert report["risk_score"] == pytest.approx(0.0)
+        assert report["confidence"] == pytest.approx(1.0)
         assert report["detected_threats"] == []
         assert report["module_name"] == ""  # 框架预置插件返回空,由流水线注入检测模块名
         assert report["analytic_name"] == "Pass Through Scan"

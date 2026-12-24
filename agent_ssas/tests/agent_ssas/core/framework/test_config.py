@@ -53,7 +53,6 @@ class TestAgentSSASConfig:
         storage_backend 为预留字段(v0.1 仅支持 sqlite,无其他后端实现),
         fail-open 风格:配置错误不阻断启动,行为透明(值保留原样)。
         """
-        import logging
 
         with caplog.at_level(logging.WARNING, logger="agent_ssas.core.framework.config.settings"):
             c = AgentSSASConfig.from_dict({"storage_backend": "postgres"})

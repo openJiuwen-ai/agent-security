@@ -1140,7 +1140,6 @@ class TestReportTimestampInjection:
         修复前报告 timestamp 落库 0.0,每次清理全删(90 天保留实为 0 天);
         修复后 90 天清理行仍在,极小 TTL 清理后被删。
         """
-        import time
 
         report = {
             "has_risk": True,

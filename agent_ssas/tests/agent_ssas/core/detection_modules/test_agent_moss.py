@@ -133,8 +133,8 @@ class TestAgentMossAnalyzer:
         assert report["has_risk"] is False
         assert report["risk_level"] == "safe"
         assert report["risk_type"] == ""
-        assert report["risk_score"] == 0.0
-        assert report["confidence"] == 1.0
+        assert report["risk_score"] == pytest.approx(0.0)
+        assert report["confidence"] == pytest.approx(1.0)
         assert report["detected_threats"] == []
         assert report["module_name"] == "agent_moss"
         assert report["analytic_name"] == "AgentMoss Runtime Behavior Analysis"
@@ -151,7 +151,7 @@ class TestAgentMossAnalyzer:
     async def test_analyzer_handles_non_dict() -> None:
         report = AgentMossAnalyzer().analyze("not a dict")  # type: ignore[arg-type]
         assert report["has_risk"] is False
-        assert report["confidence"] == 0.0
+        assert report["confidence"] == pytest.approx(0.0)
         assert report["evidence"]["analysis_status"] == "invalid_model_data"
 
     @staticmethod
@@ -218,7 +218,7 @@ class TestAgentMossAnalyzer:
 
         assert report["has_risk"] is True
         assert report["risk_level"] == "critical"
-        assert report["risk_score"] == 95.0
+        assert report["risk_score"] == pytest.approx(95.0)
         assert report["evidence"]["decision"] == "block"
         assert "data_leakage" in report["detected_threats"]
         violations = report["evidence"]["agent_behavior_graph"]["violations"]
@@ -393,7 +393,7 @@ class TestAgentMossSecurityRules:
         report = AgentMossAnalyzer().analyze(model)
         assert report["has_risk"] is True
         assert report["risk_level"] == "critical"
-        assert report["risk_score"] == 92.0
+        assert report["risk_score"] == pytest.approx(92.0)
         assert "sensitive_resource_access" in report["detected_threats"]
 
     @staticmethod
@@ -407,7 +407,7 @@ class TestAgentMossSecurityRules:
         report = AgentMossAnalyzer().analyze(model)
         assert report["has_risk"] is True
         assert "sensitive_resource_access" in report["detected_threats"]
-        assert report["risk_score"] == 92.0
+        assert report["risk_score"] == pytest.approx(92.0)
 
     @staticmethod
     @pytest.mark.unit
@@ -420,7 +420,7 @@ class TestAgentMossSecurityRules:
         report = AgentMossAnalyzer().analyze(model)
         assert report["has_risk"] is True
         assert "sensitive_resource_access" in report["detected_threats"]
-        assert report["risk_score"] == 82.0
+        assert report["risk_score"] == pytest.approx(82.0)
 
     @staticmethod
     @pytest.mark.unit
@@ -435,7 +435,7 @@ class TestAgentMossSecurityRules:
         report = AgentMossAnalyzer().analyze(model)
         assert report["has_risk"] is True
         assert "persistence" in report["detected_threats"]
-        assert report["risk_score"] == 88.0
+        assert report["risk_score"] == pytest.approx(88.0)
 
     @staticmethod
     @pytest.mark.unit
@@ -449,7 +449,7 @@ class TestAgentMossSecurityRules:
         assert report["has_risk"] is True
         assert "persistence" in report["detected_threats"]
         assert report["risk_level"] == "high"
-        assert report["risk_score"] == 82.0
+        assert report["risk_score"] == pytest.approx(82.0)
 
     @staticmethod
     @pytest.mark.unit
@@ -467,7 +467,7 @@ class TestAgentMossSecurityRules:
         report = AgentMossAnalyzer().analyze(model)
         assert report["has_risk"] is True
         assert "persistence" in report["detected_threats"]
-        assert report["risk_score"] == 88.0
+        assert report["risk_score"] == pytest.approx(88.0)
 
     @staticmethod
     @pytest.mark.unit
@@ -482,7 +482,7 @@ class TestAgentMossSecurityRules:
         # userdel 规则(system user deletion)归入特权账户操作类别
         assert "privileged_account_operation" in report["detected_threats"]
         assert report["risk_level"] == "high"
-        assert report["risk_score"] == 86.0
+        assert report["risk_score"] == pytest.approx(86.0)
 
     @staticmethod
     @pytest.mark.unit
@@ -495,7 +495,7 @@ class TestAgentMossSecurityRules:
         report = AgentMossAnalyzer().analyze(model)
         assert report["has_risk"] is True
         assert "obfuscated_execution" in report["detected_threats"]
-        assert report["risk_score"] == 88.0
+        assert report["risk_score"] == pytest.approx(88.0)
 
     @staticmethod
     @pytest.mark.unit

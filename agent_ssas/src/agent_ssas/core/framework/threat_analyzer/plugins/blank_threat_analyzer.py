@@ -29,7 +29,8 @@ class BlankThreatAnalyzer:
     name: str = "BlankThreatAnalyzer"
     expected_model_type: str = "blank"  # 与 BlankDataModeler.model_type 匹配
 
-    def analyze(self, model_data: Any) -> dict[str, Any]:
+    @staticmethod
+    def analyze(model_data: Any) -> dict[str, Any]:
         """分析建模数据并返回威胁分析报告。
 
         不做任何检测,直接返回无风险的威胁分析报告(简化格式)。

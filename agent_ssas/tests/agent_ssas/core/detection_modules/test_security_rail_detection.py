@@ -83,9 +83,9 @@ class TestSecurityRailDetection:
         assert report["has_risk"] is True
         assert report["risk_level"] == "medium"
         assert report["risk_type"] == "tool_permission_denied"
-        assert report["risk_score"] == 50.0  # medium -> 50
+        assert report["risk_score"] == pytest.approx(50.0)  # medium -> 50
         # 拒绝场景分类确定性: policy_deny 前缀精确匹配,置信度 0.9(OCSF High/90)
-        assert report["confidence"] == 0.9
+        assert report["confidence"] == pytest.approx(0.9)
         assert report["detected_threats"] == ["tool_permission_denied"]
         assert report["module_name"] == "security_rail_detection"
         assert report["analytic_name"] == "Tool Permission Denied"
@@ -115,9 +115,9 @@ class TestSecurityRailDetection:
         report = analyzer.analyze(event_desc)
         assert report["has_risk"] is True
         assert report["risk_level"] == "low"
-        assert report["risk_score"] == 25.0  # low -> 25
+        assert report["risk_score"] == pytest.approx(25.0)  # low -> 25
         # 拒绝场景分类确定性: user_reject 由排除法推断,置信度 0.75(OCSF Medium/75)
-        assert report["confidence"] == 0.75
+        assert report["confidence"] == pytest.approx(0.75)
         assert report["analytic_name"] == "Tool Permission Rejected"
         assert report["description"] == "User rejected the tool call to bash"
         # 用户主动拒绝:仅记录,不告警
@@ -136,9 +136,9 @@ class TestSecurityRailDetection:
         report = analyzer.analyze(event_desc)
         assert report["has_risk"] is True
         assert report["risk_level"] == "medium"
-        assert report["risk_score"] == 50.0  # medium -> 50
+        assert report["risk_score"] == pytest.approx(50.0)  # medium -> 50
         # 拒绝场景分类确定性: unknown 决策缺失保守回退,置信度 0.6(OCSF Low/60)
-        assert report["confidence"] == 0.6
+        assert report["confidence"] == pytest.approx(0.6)
         assert report["analytic_name"] == "Tool Permission Denied"
         assert report["description"] == "PermissionInterruptRail denied the tool call to bash"
 
