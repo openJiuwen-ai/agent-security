@@ -303,3 +303,38 @@ finally:
         broker.stop()
     assert calls == [str(source)]
     assert source.read_bytes() == b"original"
+
+
+def test_runner_retries_soft_delete_results_after_read_error(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from jiuwenbox.supervisor import win_exec as runner
+
+    results = tmp_path / "results.jsonl"
+    trace = tmp_path / "trace.log"
+    monkeypatch.setenv(win_softdelete.ENV_RESULTS, str(results))
+    monkeypatch.setenv("JIUWENBOX_SOFT_DELETE_TRACE", str(trace))
+    monkeypatch.setattr(win_softdelete, "_RESULT_OFFSETS", {})
+    monkeypatch.setattr(runner, "_soft_trace_offset", 0)
+    monkeypatch.setattr(runner, "_log_subscribers", [object()])
+    push = Mock()
+    monkeypatch.setattr(runner, "_push_log", push)
+
+    results.write_text('{"pid": 1}\n', encoding="utf-8")
+    runner._drain_soft_trace()
+    assert push.call_args.kwargs["soft_delete_result"] == {"pid": 1}
+    push.reset_mock()
+
+    with results.open("a", encoding="utf-8") as stream:
+        stream.write('{"pid": 2}\n')
+    trace.write_text("still running\n", encoding="utf-8")
+    with monkeypatch.context() as patch:
+        patch.setattr(win_softdelete, "open", Mock(side_effect=PermissionError), raising=False)
+        runner._drain_soft_trace()
+    push.assert_called_once_with("INFO", "softdelete-trace: still running")
+
+    push.reset_mock()
+    runner._drain_soft_trace()
+    runner._drain_soft_trace()
+    push.assert_called_once()
+    assert push.call_args.kwargs["soft_delete_result"] == {"pid": 2}
