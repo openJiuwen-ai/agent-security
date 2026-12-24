@@ -32,53 +32,62 @@ _MAX_COMMAND_LEN = 10 * 1024
 _DANGEROUS_PAYLOAD = r"(?:rm|del|rd|mkfs|dd|shred|format|chmod|chown|curl|wget|eval|exec|nc|ncat)\b"
 
 # 约 20 条混淆模式：(pattern, label)。
-_OBFUSCATION_RULES: tuple[tuple[re.Pattern[str], str], ...] = tuple(
-    (re.compile(pattern, re.IGNORECASE | re.DOTALL), label)
-    for pattern, label in (
-        # 编码载荷直接执行。
-        (r"\bbase64\s+(?:-d|--decode)\b", "base64 decode pipe execution"),
-        (r"\bbase64\s+-D\b", "base64 decode (macOS) execution"),
-        (r"\b(?:openssl\s+(?:enc|aes-256-cbc)\b[^;&|]*-d\b|openssl\s+base64\b[^;&|]*-d\b)",
-         "openssl decode execution"),
-        (r"\bcertutil\s+-decode\b", "certutil decode execution"),
+_RULE_SPECS: tuple[tuple[str, str], ...] = (
+    # 编码载荷直接执行。
+    (r"\bbase64\s+(?:-d|--decode)\b", "base64 decode pipe execution"),
+    (r"\bbase64\s+-D\b", "base64 decode (macOS) execution"),
+    (r"\b(?:openssl\s+(?:enc|aes-256-cbc)\b[^;&|]*-d\b|openssl\s+base64\b[^;&|]*-d\b)",
+     "openssl decode execution"),
+    (r"\bcertutil\s+-decode\b", "certutil decode execution"),
+    (
         (
-            (
-                r"(?:^|[\s;&|])(?:powershell|pwsh)(?:\.exe)?\b[^\n]*"
-                r"\s-(?:e|enc|encodencommand|encodedcommand|encodedcommand)\b"
-            ),
-            "powershell encoded command",
+            r"(?:^|[\s;&|])(?:powershell|pwsh)(?:\.exe)?\b[^\n]*"
+            r"\s-(?:e|enc|encodencommand|encodedcommand|encodedcommand)\b"
         ),
-        (r"\[convert\]::frombase64string\s*\(", "powershell base64 convert"),
-        (r"\bxxd\s+(?:-r|-revert)\b", "xxd revert execution"),
-        (r"\bnode(?:\.exe)?\b[^\n]*(?:-e|--eval)\b[^;&|]*\b(?:Buffer|atob|frombase64)\b",
-         "node encoded buffer eval"),
-        (r"\bpython3?\b[^\n]*-[ce]\b[^\n]*\b(?:b64decode|fromhex|decode|exec)\b",
-         "python decode/exec inline"),
-        (r"\bperl\b[^\n]*-[e]\b[^;&|]*\b(?:decode|pack|eval)\b", "perl pack/eval inline"),
-        # printf/echo 转义后管道执行（hex / octal / \\xNN）。
-        (r"\bprintf\s+['\"][^'\"]*(?:\\x[0-9a-fA-F]{2}|\\[0-7]{3})[^'\"]*['\"]\s*\|",
-         "printf escape pipe"),
-        (r"\becho\s+(?:-e\s+)?['\"][^'\"]*(?:\\x[0-9a-fA-F]{2}|\\[0-7]{3})[^'\"]*['\"]\s*\|",
-         "echo escape pipe"),
-        # $'…\\NNN' ANSI-C 转义（八进制/hex）。
-        (r"\$'[^']*(?:\\[0-7]{1,3}|\\x[0-9a-fA-F]{1,2})[^']*'", "ANSI-C octal/hex escape"),
-        # 变量拼接展开（短变量名 + 拼接）。
-        (r"=.{1,2};.*\$[a-zA-Z]\b.*\$[a-zA-Z]\b[^;&|]*\|\s*(?:bash|sh|zsh)\b",
-         "short variable assembly pipe"),
-        # 进程替换 / heredoc 执行。
-        (r"[<>]\(\s*(?:curl|wget|fetch)\b", "process substitution fetch"),
-        (r"(?:bash|sh|zsh)\s*<<(?:\s*['\"]?\w+['\"]?)?\s*$", "heredoc shell execution"),
-        # 命令替换携带危险命令。
-        (rf"\$\(\s*{_DANGEROUS_PAYLOAD}", "command substitution with dangerous payload"),
-        (rf"`\s*{_DANGEROUS_PAYLOAD}", "backtick substitution with dangerous payload"),
-        # curl|sh 类下载执行不单列规则：管道收命令的结构判定归既有
-        # interpreter_sink 结构守卫（guard_actions 可收敛），真实 URL 的
-        # 安危归 netguard URL 规则，本层不叠加第二票。
-        # iex / invoke-expression 混淆（命令位锚定：参数位关键词如
-        # ``grep iex .`` / ``git commit -m "…iex…"`` 只是普通字符串，不拦）。
-        (r"(?:^|[;\n|&])\s*(?:iex|invoke-expression)\b", "powershell iex"),
-    )
+        "powershell encoded command",
+    ),
+    (r"\[convert\]::frombase64string\s*\(", "powershell base64 convert"),
+    (r"\bxxd\s+(?:-r|-revert)\b", "xxd revert execution"),
+    (r"\bnode(?:\.exe)?\b[^\n]*(?:-e|--eval)\b[^;&|]*\b(?:Buffer|atob|frombase64)\b",
+     "node encoded buffer eval"),
+    (r"\bpython3?\b[^\n]*-[ce]\b[^\n]*\b(?:b64decode|fromhex|decode|exec)\b",
+     "python decode/exec inline"),
+    (r"\bperl\b[^\n]*-[e]\b[^;&|]*\b(?:decode|pack|eval)\b", "perl pack/eval inline"),
+    # printf/echo 转义后管道执行（hex / octal / \\xNN）。
+    (r"\bprintf\s+['\"][^'\"]*(?:\\x[0-9a-fA-F]{2}|\\[0-7]{3})[^'\"]*['\"]\s*\|",
+     "printf escape pipe"),
+    (r"\becho\s+(?:-e\s+)?['\"][^'\"]*(?:\\x[0-9a-fA-F]{2}|\\[0-7]{3})[^'\"]*['\"]\s*\|",
+     "echo escape pipe"),
+    # $'…\\NNN' ANSI-C 转义（八进制/hex）。
+    (r"\$'[^']*(?:\\[0-7]{1,3}|\\x[0-9a-fA-F]{1,2})[^']*'", "ANSI-C octal/hex escape"),
+    # 变量拼接展开（短变量名 + 拼接）。
+    (r"=.{1,2};.*\$[a-zA-Z]\b.*\$[a-zA-Z]\b[^;&|]*\|\s*(?:bash|sh|zsh)\b",
+     "short variable assembly pipe"),
+    # 进程替换 / heredoc 执行。
+    (r"[<>]\(\s*(?:curl|wget|fetch)\b", "process substitution fetch"),
+    (r"(?:bash|sh|zsh)\s*<<(?:\s*['\"]?\w+['\"]?)?\s*$", "heredoc shell execution"),
+    # 命令替换携带危险命令。
+    (rf"\$\(\s*{_DANGEROUS_PAYLOAD}", "command substitution with dangerous payload"),
+    (rf"`\s*{_DANGEROUS_PAYLOAD}", "backtick substitution with dangerous payload"),
+    # curl|sh 类下载执行不单列规则：管道收命令的结构判定归既有
+    # interpreter_sink 结构守卫（guard_actions 可收敛），真实 URL 的
+    # 安危归 netguard URL 规则，本层不叠加第二票。
+    # iex / invoke-expression 混淆（命令位锚定：参数位关键词如
+    # ``grep iex .`` / ``git commit -m "…iex…"`` 只是普通字符串，不拦）。
+    (r"(?:^|[;\n|&])\s*(?:iex|invoke-expression)\b", "powershell iex"),
 )
+
+
+def _compile_rules() -> tuple[tuple[re.Pattern[str], str], ...]:
+    """编译混淆规则表（约 20 条 (pattern, label)）。"""
+
+    rules: list[tuple[re.Pattern[str], str]] = []
+    for pattern, label in _RULE_SPECS:
+        rules.append((re.compile(pattern, re.IGNORECASE | re.DOTALL), label))
+    return tuple(rules)
+
+
+_OBFUSCATION_RULES = _compile_rules()
 
 
 def scan_obfuscation(command: str) -> str | None:
