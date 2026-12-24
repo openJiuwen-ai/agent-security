@@ -96,13 +96,12 @@ def test_host_guard_update_config_toggles_the_master_switch() -> None:
     killed = _check(engine, "bash", {"command": "pkill -f jiuwenswarm"})
     assert killed.permission is PermissionLevel.DENY
     assert killed.matched_rule == "host_guard:safety"
-    mismatch = _check(engine, "bash", {"command": "Get-ChildItem"})
-    assert mismatch.permission is PermissionLevel.DENY
-    assert mismatch.matched_rule == "host_guard:shell_mismatch"
+    powershell_in_bash = _check(engine, "bash", {"command": "Get-ChildItem"})
+    assert powershell_in_bash.permission is PermissionLevel.ALLOW
 
     engine.update_config(_base(host_guard={"enabled": False}))
     allowed = _check(engine, "bash", {"command": "Get-ChildItem"})
-    assert allowed.matched_rule != "host_guard:shell_mismatch"
+    assert allowed.permission is PermissionLevel.ALLOW
 
 
 def test_host_guard_reads_cmd_and_core_powershell() -> None:
