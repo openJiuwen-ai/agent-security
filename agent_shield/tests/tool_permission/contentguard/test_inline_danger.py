@@ -1,0 +1,165 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""contentguard/inline_danger 组件测试（issue #90）。
+
+三形态 × Python/Node/Shell 各至少 1 条命中用例；良性内联不命中；
+无配置时组件弃权（既有用户升级后判定结果不变）；Windows cmd 入口
+收到 python -c "import os" 同样能判（方言不改变文本语义）。
+"""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+from agent_shield.tool_permission import PermissionLevel
+from agent_shield.tool_permission.contentguard.inline_danger import (
+    InlineDangerComponent,
+    scan_inline_danger,
+)
+from agent_shield.tool_permission.engine import PermissionEngine
+
+# tools 全放行 + 关 allowlist + 关包内置规则：隔离出组件本体的判定
+# （对齐 test_injection_cross_dialect.py 的隔离手法）。
+_TOOL_ALLOW = {
+    "tools": {"bash": "allow", "mcp_exec_command": "allow", "powershell": "allow"},
+    "shell_allowlist": None,
+    "package_builtin_rules": False,
+}
+
+_GUARD_ON = {
+    **_TOOL_ALLOW,
+    "content_guard": {"enabled": True},
+}
+
+
+def _check(command: str, *, tool: str = "bash", config: dict | None = None, **extra: str) -> object:
+    engine = PermissionEngine(config or _GUARD_ON)
+    return asyncio.run(engine.check_permission(tool, {"command": command, **extra}))
+
+
+# ---------- 纯函数层：三形态提取 ----------
+
+@pytest.mark.parametrize(
+    ("command", "dangerous"),
+    [
+        # 形态一：带引号（Python/Node/Shell）。
+        ('python -c "import os; os.system(\'id\')"', True),
+        ('python3 -c "import subprocess; subprocess.run([\'id\'])"', True),
+        ("python -c 'shutil.rmtree(\"/tmp/x\")'", True),
+        ('node -e "require(\'child_process\').exec(\'id\')"', True),
+        ('bash -c "eval $(echo id)"', True),
+        # 版本化解释器与次要选项（评审补充的漏检路径）。
+        ('python3.12 -c "import os; os.system(\'id\')"', True),
+        ('python -u -c "import os; os.system(\'id\')"', True),
+        ('node --eval "require(\'child_process\').exec(\'id\')"', True),
+        ('/usr/bin/bash -c "eval $(echo id)"', True),
+        # 形态二：无引号。
+        ("python -c __import__('os').system('id')", True),
+        ("python -c print('hi')", False),
+        # 形态三：heredoc。
+        ("bash <<'EOF'\nimport os\nos.system('id')\nEOF", True),
+        ("python <<'PYEOF'\nexec('1')\nPYEOF", True),
+        ("python3 - <<'EOF'\nimport os\nos.system('id')\nEOF", True),
+        # 良性内联不命中。
+        ('python -c "print(\'hi\')"', False),
+        ("python -c 'print(1+1)'", False),
+        ("ls -la", False),
+        ("echo hello", False),
+        ("git status --short", False),
+        ("node -e \"console.log('hi')\"", False),
+        # 良性代码体含绝对路径 / 空格后斜杠不误报（评审补充）。
+        ('bash -c "cat /etc/hosts"', False),
+        ('sh -c "ls -l /"', False),
+        ('node -e "require(\'path\').join(\'/etc\', \'hosts\')"', False),
+        # 文件名尾缀不是解释器（词边界）。
+        ('python -c "print(\'deploy.py -c done\')"', False),
+    ],
+)
+def test_scan_inline_danger(command: str, dangerous: bool) -> None:
+    hit = scan_inline_danger(command)
+    assert (hit is not None) is dangerous, command
+
+
+def test_overlong_command_hits() -> None:
+    assert scan_inline_danger("python -c \"" + "a" * (10 * 1024 + 1) + "\"") is not None
+
+
+def test_multiline_quoted_body() -> None:
+    """带引号形态支持多行代码体（DOTALL）。"""
+
+    command = 'python -c "import os\nos.system(\'id\')"'
+    assert scan_inline_danger(command) is not None
+
+
+# ---------- 组件层：engine 接入 ----------
+
+def test_component_enabled_hits_inline_danger() -> None:
+    result = _check('python -c "import os; os.system(\'id\')"')
+    assert result.permission is PermissionLevel.ASK
+    assert result.matched_rule == "content_guard:inline_danger"
+
+
+def test_component_reads_cmd_alias() -> None:
+    """``cmd`` 键兜底（与引擎/兄弟组件同约定）。"""
+
+    engine = PermissionEngine(_GUARD_ON)
+    result = asyncio.run(
+        engine.check_permission("bash", {"cmd": 'python -c "import os; os.system(\'id\')"'})
+    )
+    assert result.permission is PermissionLevel.ASK
+    assert result.matched_rule == "content_guard:inline_danger"
+
+
+def test_component_disabled_by_default() -> None:
+    """无配置时组件弃权：既有用户升级后判定结果不变。"""
+
+    result = _check('python -c "import os; os.system(\'id\')"', config=_TOOL_ALLOW)
+    assert result.permission is PermissionLevel.ALLOW
+    assert result.matched_rule != "content_guard:inline_danger"
+
+
+def test_component_deny_mode() -> None:
+    config = {**_TOOL_ALLOW, "content_guard": {"enabled": True, "mode": "deny"}}
+    result = _check('python -c "import os"', config=config)
+    assert result.permission is PermissionLevel.DENY
+    assert result.matched_rule == "content_guard:inline_danger"
+
+
+def test_component_invalid_config_rejected() -> None:
+    with pytest.raises(TypeError):
+        PermissionEngine({**_TOOL_ALLOW, "content_guard": {"enabled": "yes"}})
+    with pytest.raises(ValueError):
+        PermissionEngine({**_TOOL_ALLOW, "content_guard": {"enabled": True, "mode": "block"}})
+    # fail-closed：非映射段与未知键均拒绝（与 host_guard/net_guard 一致）。
+    with pytest.raises(ValueError, match="content_guard must be a mapping"):
+        PermissionEngine({**_TOOL_ALLOW, "content_guard": "on"})
+    with pytest.raises(ValueError, match="content_guard only accepts"):
+        PermissionEngine({**_TOOL_ALLOW, "content_guard": {"enabled": True, "modes": "deny"}})
+
+
+def test_component_benign_inline_allows() -> None:
+    result = _check('python -c "print(\'hi\')"')
+    assert result.permission is PermissionLevel.ALLOW
+
+
+def test_cmd_dialect_judges_same_text() -> None:
+    """Windows cmd 入口收到 python -c "import os" 同样能判（方言不改变文本语义）。"""
+
+    result = _check(
+        'python -c "import os; os.system(\'id\')"',
+        tool="mcp_exec_command",
+        shell_type="cmd",
+    )
+    # 组件层已判定；最终合并结果不应因方言放行危险内联。
+    assert result.permission is PermissionLevel.ASK
+
+
+def test_component_active_reflects_switch() -> None:
+    component = InlineDangerComponent()
+    assert component.active() is False
+    component.configure({})
+    assert component.active() is False
+    component.configure({"content_guard": {"enabled": True}})
+    assert component.active() is True
