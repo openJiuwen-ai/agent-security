@@ -309,6 +309,7 @@ def test_runner_retries_soft_delete_results_after_read_error(tmp_path, monkeypat
     from unittest.mock import Mock
 
     from jiuwenbox.supervisor import win_exec as runner
+    from jiuwenbox.supervisor.win_exec import _drain_soft_trace
 
     results = tmp_path / "results.jsonl"
     trace = tmp_path / "trace.log"
@@ -321,7 +322,7 @@ def test_runner_retries_soft_delete_results_after_read_error(tmp_path, monkeypat
     monkeypatch.setattr(runner, "_push_log", push)
 
     results.write_text('{"pid": 1}\n', encoding="utf-8")
-    runner._drain_soft_trace()
+    _drain_soft_trace()
     assert push.call_args.kwargs["soft_delete_result"] == {"pid": 1}
     push.reset_mock()
 
@@ -330,11 +331,11 @@ def test_runner_retries_soft_delete_results_after_read_error(tmp_path, monkeypat
     trace.write_text("still running\n", encoding="utf-8")
     with monkeypatch.context() as patch:
         patch.setattr(win_softdelete, "open", Mock(side_effect=PermissionError), raising=False)
-        runner._drain_soft_trace()
+        _drain_soft_trace()
     push.assert_called_once_with("INFO", "softdelete-trace: still running")
 
     push.reset_mock()
-    runner._drain_soft_trace()
-    runner._drain_soft_trace()
+    _drain_soft_trace()
+    _drain_soft_trace()
     push.assert_called_once()
     assert push.call_args.kwargs["soft_delete_result"] == {"pid": 2}
