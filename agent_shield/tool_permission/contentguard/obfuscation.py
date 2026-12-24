@@ -41,8 +41,13 @@ _OBFUSCATION_RULES: tuple[tuple[re.Pattern[str], str], ...] = tuple(
         (r"\b(?:openssl\s+(?:enc|aes-256-cbc)\b[^;&|]*-d\b|openssl\s+base64\b[^;&|]*-d\b)",
          "openssl decode execution"),
         (r"\bcertutil\s+-decode\b", "certutil decode execution"),
-        (r"(?:^|[\s;&|])(?:powershell|pwsh)(?:\.exe)?\b[^\n]*\s-(?:e|enc|encodencommand|encodedcommand|encodedcommand)\b",
-         "powershell encoded command"),
+        (
+            (
+                r"(?:^|[\s;&|])(?:powershell|pwsh)(?:\.exe)?\b[^\n]*"
+                r"\s-(?:e|enc|encodencommand|encodedcommand|encodedcommand)\b"
+            ),
+            "powershell encoded command",
+        ),
         (r"\[convert\]::frombase64string\s*\(", "powershell base64 convert"),
         (r"\bxxd\s+(?:-r|-revert)\b", "xxd revert execution"),
         (r"\bnode(?:\.exe)?\b[^\n]*(?:-e|--eval)\b[^;&|]*\b(?:Buffer|atob|frombase64)\b",
@@ -51,7 +56,8 @@ _OBFUSCATION_RULES: tuple[tuple[re.Pattern[str], str], ...] = tuple(
          "python decode/exec inline"),
         (r"\bperl\b[^\n]*-[e]\b[^;&|]*\b(?:decode|pack|eval)\b", "perl pack/eval inline"),
         # printf/echo 转义后管道执行（hex / octal / \\xNN）。
-        (r"\bprintf\s+['\"][^'\"]*(?:\\x[0-9a-fA-F]{2}|\\[0-7]{3})[^'\"]*['\"]\s*\|", "printf escape pipe"),
+        (r"\bprintf\s+['\"][^'\"]*(?:\\x[0-9a-fA-F]{2}|\\[0-7]{3})[^'\"]*['\"]\s*\|",
+         "printf escape pipe"),
         (r"\becho\s+(?:-e\s+)?['\"][^'\"]*(?:\\x[0-9a-fA-F]{2}|\\[0-7]{3})[^'\"]*['\"]\s*\|",
          "echo escape pipe"),
         # $'…\\NNN' ANSI-C 转义（八进制/hex）。
@@ -105,9 +111,12 @@ class CommandViewsComponent:
         self._mode: str = "ask"
 
     def active(self) -> bool:
+        """True when command_views left the view layer enabled."""
+
         return self._enabled
 
     def configure(self, config: Mapping[str, object]) -> None:
+        """Read ``command_views``; absent section keeps the default-on view."""
         if not isinstance(config, Mapping):
             raise TypeError("Engine configuration must be a mapping")
         section = config.get("command_views")
@@ -131,6 +140,8 @@ class CommandViewsComponent:
         *,
         route: RouteContext | None = None,
     ) -> PermissionResult | None:
+        """Evaluate one candidate with the obfuscation scan result."""
+
         del tool_name
         if not self._enabled:
             return None
