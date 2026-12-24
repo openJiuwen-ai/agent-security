@@ -72,7 +72,36 @@ def _level_text(result: PermissionResult, *, with_rule: bool = True) -> str:
     return "none"
 
 
-# Length-based log redaction: long values are often tokens; not a complete desensitizer.
+# Match whole names so token_count, secret_path and sort_key remain useful in logs.
+_LOG_CREDENTIAL_KEYS = {
+    "accesskey",
+    "accesstoken",
+    "apikey",
+    "apitoken",
+    "authorization",
+    "authtoken",
+    "bearer",
+    "bearertoken",
+    "clientsecret",
+    "cookie",
+    "cookies",
+    "credential",
+    "credentials",
+    "idtoken",
+    "jwt",
+    "keysecret",
+    "passwd",
+    "password",
+    "privatekey",
+    "proxyauthorization",
+    "refreshtoken",
+    "secret",
+    "secretkey",
+    "sessiontoken",
+    "setcookie",
+    "token",
+    "xapikey",
+}
 _LOG_ARG_PLAIN_MAX = 32
 _LOG_ARG_KEEP = 4
 
@@ -84,12 +113,19 @@ def _mask_long_str(value: str) -> str:
 
 
 def _redact_args_for_log(value: Any) -> Any:
-    """Mask string values longer than ``_LOG_ARG_PLAIN_MAX`` for decision logs."""
+    """Hide credential values and shorten other long strings for decision logs."""
 
     if isinstance(value, str):
         return _mask_long_str(value)
     if isinstance(value, Mapping):
-        return {str(key): _redact_args_for_log(item) for key, item in value.items()}
+        redacted = {}
+        for key, item in value.items():
+            name = str(key)
+            normalized = name.strip().lower().replace("-", "").replace("_", "").replace(" ", "")
+            redacted[name] = (
+                "***" if normalized in _LOG_CREDENTIAL_KEYS else _redact_args_for_log(item)
+            )
+        return redacted
     if isinstance(value, (list, tuple)):
         return [_redact_args_for_log(item) for item in value]
     return value
@@ -707,7 +743,6 @@ class PermissionEngine:
             f"{name}={'none' if result is None else _level_text(result)}"
             for name, result in subscribed
         )
-        # Strings longer than _LOG_ARG_PLAIN_MAX are masked (length heuristic only).
         args_for_log = _redact_args_for_log(dict(tool_args) if tool_args is not None else {})
         logger.info(
             "permission.engine.decision key=%s tool_name=%s tool_args=%r kind=%s shell=%s "
