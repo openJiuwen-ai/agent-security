@@ -32,7 +32,7 @@ JiuwenSwarm 运行时事件，而是消费 AgentSSAS 已经预处理的统一事
 - 本模块不直接阻断或暂停 JiuwenSwarm 工具调用。
 
 "后台异步"只描述 `report_event` 不等待结果，并不表示分析占用宿主事件循环。
-模块在 `module.yaml` 中声明 `notify_execution: worker_thread`，因此 AgentMoss 的
+模块在 `module.yaml` 中声明 `detection_execution: worker_thread`，因此 AgentMoss 的
 建模与分析在该模块独占的工作线程（线程名 `ssas-analysis-agent_moss`）上执行，
 不占用宿主事件循环；同一会话内按顺序分析。该路径受 `notify_max_pending`
 背压约束：该模块排队 + 执行中的 notify 任务达到上限（默认 256）时，新的
@@ -618,7 +618,7 @@ AgentMoss 会话历史和报告缓存是进程内有界状态，不持久化，�
 | `event_version` | `1.0` | AgentSSAS 事件格式版本 |
 | `analytic_type_id` | `2` | OCSF 分析类型映射为 Behavior |
 | `report_only_risks` | `true` | 安全结果不写入模块结果库和 OCSF 日志 |
-| `notify_execution` | `worker_thread` | notify 建模与分析在模块独占工作线程执行（默认 `event_loop` 为事件循环线程）；同一会话内顺序分析，受 `notify_max_pending` 背压约束 |
+| `detection_execution` | `worker_thread` | 建模与分析（对本模块 notify 与 auth 订阅统一生效）在模块独占工作线程执行（默认 `event_loop` 为事件循环线程）；同一会话内顺序分析，notify 任务受 `notify_max_pending` 背压约束 |
 | `subscribed_events` | 6 类生命周期事件 | 均为默认 notify 订阅 |
 
 ### 15.2 分析器配置

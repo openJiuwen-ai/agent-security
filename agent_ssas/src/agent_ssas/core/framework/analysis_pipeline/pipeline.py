@@ -10,14 +10,16 @@ ThreatAnalysisPipeline 从检测模块管理器查询订阅列表,
 订阅模式(notify / auth):
 - notify 模式:异步检测,report_event 不等待结果,直接返回无风险 RiskAssessment。
   有风险的报告由后台任务写入主库 alerts 表(告警落库不受同步返回影响)。
-  建模+分析的执行位置由 module.yaml 的 notify_execution 决定:
+  建模+分析的执行位置由 module.yaml 的 detection_execution 决定:
   event_loop(默认)在事件循环线程上直接执行;worker_thread 则提交到
   该模块独占的工作线程执行,并受 notify_max_pending 上限约束。
 - auth 模式:同步检测,report_event 必须等待该模块的检测结果完成后才能返回。
-  建模+分析始终在该模块独占的工作线程上执行(与 notify_execution 无关),
-  因此 AgentSSASConfig.auth_timeout(默认 2 秒)始终生效:等待上界为
-  当前正在执行的一个分析 + 自身分析;超时则按该模块的
-  auth_timeout_policy(默认 allow)生成默认报告,不阻断业务。
+  建模+分析始终在该模块独占的工作线程上执行,因此 AgentSSASConfig.auth_timeout
+  (默认 2 秒)始终生效:等待上界为当前正在执行的一个分析 + 自身分析;
+  超时则按该模块的 auth_timeout_policy(默认 allow)生成默认报告,不阻断业务。
+  含 auth 订阅的模块必须声明 detection_execution: worker_thread(否则加载时
+  抛 ValueError),使其 notify 与 auth 两条路径同在该模块工作线程执行,
+  插件实例不会被事件循环线程与工作线程并发调用。
 - 如果有任一订阅者是 auth 模式,report_event 同步等待所有 auth 模式检测完成
   (或超时后按默认策略返回)。
 
@@ -68,7 +70,7 @@ class ThreatAnalysisPipeline:
     订阅模式区分:
     - notify 模式的订阅者:后台异步执行(不等待结果),不影响 report_event 返回。
       后台任务完成后,有风险的报告统一写入主库 alerts 表。
-      分析在事件循环线程还是模块工作线程执行,由模块的 notify_execution 决定。
+      建模+分析在事件循环线程还是模块工作线程执行,由模块的 detection_execution 决定。
     - auth 模式的订阅者:同步等待结果,report_event 必须等待其完成后才返回。
       分析始终在模块工作线程执行,auth_timeout 超时始终生效,
       超时后按模块的 auth_timeout_policy 生成默认报告。
@@ -124,22 +126,25 @@ class ThreatAnalysisPipeline:
         return worker
 
     @staticmethod
-    def _notify_uses_worker_thread(module: Any) -> bool:
-        """判断检测模块的 notify 分析是否在工作线程执行。
+    def _module_uses_worker_thread(module: Any) -> bool:
+        """判断检测模块的建模 + 分析是否在该模块独占的工作线程执行。
 
-        依据 module.yaml 解析结果 module.config["notify_execution"],
+        依据 module.yaml 解析结果 module.config["detection_execution"],
         仅取值为 "worker_thread" 时返回 True(默认 event_loop 返回 False)。
+        该配置决定模块 notify 订阅的执行位置;auth 订阅不依赖该配置,
+        始终在工作线程执行(模块管理器保证含 auth 订阅的模块必须声明 worker_thread,
+        使 notify 与 auth 两条路径运行在同一工作线程,插件实例不会被并发调用)。
 
         Args:
             module: 检测模块实例。
 
         Returns:
-            notify 分析是否提交到模块工作线程。
+            建模 + 分析是否提交到模块工作线程。
         """
         config = getattr(module, "config", None)
         return (
             isinstance(config, dict)
-            and config.get("notify_execution") == "worker_thread"
+            and config.get("detection_execution") == "worker_thread"
         )
 
     @staticmethod
@@ -291,7 +296,7 @@ class ThreatAnalysisPipeline:
         分离 auth 和 notify 订阅者:
         - notify 订阅者:后台异步执行(不等待结果),后台任务完成后
           有风险的报告统一写入主库 alerts 表。分析在事件循环线程还是
-          模块工作线程执行由模块的 notify_execution 决定,工作线程模式下
+          模块工作线程执行由模块的 detection_execution 决定,工作线程模式下
           待处理数达到 notify_max_pending 的模块本次跳过分析。
         - auth 订阅者:同步等待结果,聚合为 RiskAssessment 返回,
           有风险的报告同样写入主库 alerts 表。分析始终在模块工作线程执行,
@@ -350,7 +355,7 @@ class ThreatAnalysisPipeline:
     ) -> None:
         """执行一组 notify 订阅模块的流水线,完成后统一告警落库。
 
-        notify 分析的执行位置由各模块的 notify_execution 决定:
+        notify 建模+分析的执行位置由各模块的 detection_execution 决定:
         worker_thread 时提交到模块工作线程(按 notify_max_pending 限流),
         否则在事件循环线程上直接执行。
 
@@ -570,7 +575,7 @@ class ThreatAnalysisPipeline:
 
         建模 + 分析(纯 CPU 计算)的执行位置由 execution 决定:
         - "loop":在事件循环线程上直接同步调用(默认,兼容直接调用方);
-        - "notify":notify 模式。模块 notify_execution 为 worker_thread 时
+        - "notify":notify 模式。模块 detection_execution 为 worker_thread 时
           提交到该模块独占的工作线程(按会话路由键 FIFO、跨会话 auth 优先),
           该模块 notify 待处理数(排队 + 执行中)达到 notify_max_pending 时
           跳过本次分析;否则与 "loop" 相同;
@@ -600,7 +605,7 @@ class ThreatAnalysisPipeline:
             outcome = await self._analyze_on_worker(
                 module_name, module, event_desc, PRIORITY_AUTH
             )
-        elif execution == EXECUTION_NOTIFY and self._notify_uses_worker_thread(module):
+        elif execution == EXECUTION_NOTIFY and self._module_uses_worker_thread(module):
             pending = self._notify_pending.get(module_name, 0)
             max_pending = self._config.notify_max_pending
             if pending >= max_pending:

@@ -188,28 +188,56 @@ class TestDetectionModuleManager:
     @staticmethod
     @pytest.mark.unit
     @pytest.mark.level1
-    def test_parse_module_yaml_notify_execution_default(tmp_path: Path) -> None:
-        """验证 module.yaml 未配置 notify_execution 时默认为 event_loop。"""
+    def test_parse_module_yaml_detection_execution_default(tmp_path: Path) -> None:
+        """验证 module.yaml 未配置 detection_execution 时默认为 event_loop。"""
         module_yaml = _write_module_yaml(tmp_path)
         config = DetectionModuleManager._parse_module_yaml(module_yaml)  # pylint: disable=protected-access
-        assert config["notify_execution"] == "event_loop"
+        assert config["detection_execution"] == "event_loop"
 
     @staticmethod
     @pytest.mark.unit
     @pytest.mark.level1
-    def test_parse_module_yaml_notify_execution_worker_thread(
+    def test_parse_module_yaml_detection_execution_worker_thread(
         tmp_path: Path,
     ) -> None:
-        """验证 module.yaml 配置 notify_execution: worker_thread 时正常解析。"""
-        module_yaml = _write_module_yaml(tmp_path, "notify_execution: worker_thread\n")
+        """验证 module.yaml 配置 detection_execution: worker_thread 时正常解析。"""
+        module_yaml = _write_module_yaml(tmp_path, "detection_execution: worker_thread\n")
         config = DetectionModuleManager._parse_module_yaml(module_yaml)  # pylint: disable=protected-access
-        assert config["notify_execution"] == "worker_thread"
+        assert config["detection_execution"] == "worker_thread"
 
     @staticmethod
     @pytest.mark.unit
     @pytest.mark.level1
-    def test_parse_module_yaml_notify_execution_invalid(tmp_path: Path) -> None:
-        """验证 notify_execution 取值非法时抛出 ValueError。"""
-        module_yaml = _write_module_yaml(tmp_path, "notify_execution: threads\n")
-        with pytest.raises(ValueError, match="notify_execution"):
+    def test_parse_module_yaml_detection_execution_invalid(tmp_path: Path) -> None:
+        """验证 detection_execution 取值非法时抛出 ValueError。"""
+        module_yaml = _write_module_yaml(tmp_path, "detection_execution: threads\n")
+        with pytest.raises(ValueError, match="detection_execution"):
             DetectionModuleManager._parse_module_yaml(module_yaml)  # pylint: disable=protected-access
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    @pytest.mark.parametrize("event_spec", ["tool_input:auth", "one_toolcall_event:auth"])
+    def test_parse_module_yaml_rejects_auth_subscription_on_event_loop(
+        tmp_path: Path, event_spec: str
+    ) -> None:
+        """验证含 auth 订阅的模块未声明 worker_thread 时加载抛出 ValueError。"""
+        module_yaml = _write_module_yaml(
+            tmp_path, f'subscribed_events:\n  - "{event_spec}"\n'
+        )
+        with pytest.raises(ValueError, match="detection_execution: worker_thread"):
+            DetectionModuleManager._parse_module_yaml(module_yaml)  # pylint: disable=protected-access
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    def test_parse_module_yaml_accepts_auth_subscription_with_worker_thread(
+        tmp_path: Path,
+    ) -> None:
+        """验证含 auth 订阅的模块声明 detection_execution: worker_thread 时正常加载。"""
+        module_yaml = _write_module_yaml(
+            tmp_path,
+            'subscribed_events:\n  - "tool_input:auth"\ndetection_execution: worker_thread\n',
+        )
+        config = DetectionModuleManager._parse_module_yaml(module_yaml)  # pylint: disable=protected-access
+        assert config["detection_execution"] == "worker_thread"

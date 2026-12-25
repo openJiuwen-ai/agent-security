@@ -31,7 +31,7 @@ subscribed_events:                   # Optional; default ["*"]
   - "permission_interrupt_tool:auth" #   the :auth suffix declares auth mode
 analytic_type_id: 1                  # Optional; analytic type ID (OCSF mapping: 1=Rule, 2=Behavior); default 0
 auth_timeout_policy: allow           # Optional; default policy when an auth subscriber times out; default "allow"
-notify_execution: event_loop         # Optional; where notify modeling and analysis run: event_loop (default, event loop thread) / worker_thread (module-dedicated worker thread)
+detection_execution: event_loop         # Optional; where this module's modeling and analysis (notify/auth subscriptions) run: event_loop (default, event loop thread) / worker_thread (module-dedicated worker thread); required for modules with auth subscriptions
 report_only_risks: false             # Optional; persist and render only reports with has_risk=true
 
 plugins:                             # Required; must contain both plugin types below
@@ -56,7 +56,7 @@ Field descriptions:
 | `subscribed_events` | no | List of subscribed events; default `["*"]` |
 | `analytic_type_id` | no | Analytic type ID, used for the `analytic.type` mapping in OCSF reports: 1=Rule, 2=Behavior; default 0 |
 | `auth_timeout_policy` | no | Default policy when an auth-mode subscriber times out: `allow` (default; treat the timeout as no risk and allow) or `reject` (treat the timeout as high risk and recommend block), consistent with the pipeline's timeout report |
-| `notify_execution` | no | Where notify-mode modeling and analysis run: `event_loop` (default; executed directly on the event loop thread) or `worker_thread` (submitted to the module-dedicated worker thread `ssas-analysis-<module_name>`, so the event loop is not occupied; events of the same session are analyzed in order and the `notify_max_pending` backpressure applies). Affects the notify path only; auth mode always runs on the module worker thread |
+| `detection_execution` | no | Where this module's modeling and analysis (`build_model` + `analyze`, applied uniformly to notify and auth subscriptions) run: `event_loop` (default; executed directly on the event loop thread) or `worker_thread` (submitted to the module-dedicated worker thread `ssas-analysis-<module_name>`, so the event loop is not occupied; events of the same session are analyzed in order and the `notify_max_pending` backpressure applies to notify tasks). Auth analysis always runs on the module worker thread, so **a module with auth subscriptions must declare `worker_thread`**; otherwise module loading raises `ValueError` (auth analysis is pinned to the worker thread; leaving the notify path on the event loop would let two threads call the same plugin instance concurrently) |
 | `report_only_risks` | no | When `true`, all events are still analyzed, but only reports with `has_risk=true` are written to the module result store and rendered as OCSF logs; default `false` |
 | `plugins` | yes | Plugin list; must contain one `data_modeling` and one `threat_analysis` plugin |
 
@@ -71,8 +71,8 @@ Each entry in `subscribed_events` is an event spec string with the syntax `event
 
 | Notation | Mode | Description |
 |----------|------|-------------|
-| `"tool_input"` | notify (default) | Asynchronous background detection; `report_event` does not wait for the result and does not block the runtime. Where modeling and analysis run is decided by `notify_execution` (see the field reference); with `worker_thread` the event loop is not occupied |
-| `"tool_input:auth"` | auth | Synchronous detection; `report_event` must wait for the result and participates in runtime decisions. Analysis always runs on the module-dedicated worker thread, `auth_timeout` (default 2 s) takes real effect, and a timeout is handled per `auth_timeout_policy` |
+| `"tool_input"` | notify (default) | Asynchronous background detection; `report_event` does not wait for the result and does not block the runtime. Where modeling and analysis run is decided by `detection_execution` (see the field reference); with `worker_thread` the event loop is not occupied |
+| `"tool_input:auth"` | auth | Synchronous detection; `report_event` must wait for the result and participates in runtime decisions. Analysis always runs on the module-dedicated worker thread, `auth_timeout` (default 2 s) takes real effect, and a timeout is handled per `auth_timeout_policy`; the module must declare `detection_execution: worker_thread`, otherwise loading raises `ValueError` |
 | `"*"` | always notify | Wildcard subscription to all events (auth mode cannot be declared with `:auth`) |
 
 Aggregate event subscriptions are also supported; the manager expands them into their base events:
@@ -106,7 +106,7 @@ subscribed_events:
   - "tool_output"
   - "invoke_end"
 # Where notify background analysis runs: event_loop (default, event loop thread) / worker_thread (module-dedicated worker thread)
-notify_execution: worker_thread
+detection_execution: worker_thread
 analytic_type_id: 2
 # All subscribed events are still analyzed, but only reports with has_risk=true
 # are written to the AgentSSAS module result store and the OCSF threat log.
@@ -162,7 +162,7 @@ Behavior notes:
   - `agent_behavior_graph_trusted_egress_patterns` / `agent_behavior_graph_egress_tool_patterns`: whitelists of trusted egress patterns and egress tool patterns.
   - `max_history_events`: bounded history cap maintained per session.
   - `max_history_keys`: cap on the number of history keys (session/request/uncorrelated); once exceeded, the oldest key group is evicted FIFO (together with `max_history_events` this keeps history memory bounded).
-- The module runs in notify mode: every event is still analyzed and added to session history. Because `report_only_risks: true`, only risk results, recommended actions, and sanitized ABG evidence are written to `modules/agent_moss/result.db` and the threat logs; no-risk results are not reported. Decisions are reported as recommendations (`advisory_notify`) and do not directly block JiuwenSwarm. The module declares `notify_execution: worker_thread`, so modeling and analysis run on the module-dedicated worker thread `ssas-analysis-agent_moss` and do not occupy the host event loop; events of the same session are analyzed in order while different sessions do not block each other; when the module's queued plus in-flight notify tasks reach `notify_max_pending` (default 256), new analyses are skipped with a warning (the raw event has already been persisted).
+- The module runs in notify mode: every event is still analyzed and added to session history. Because `report_only_risks: true`, only risk results, recommended actions, and sanitized ABG evidence are written to `modules/agent_moss/result.db` and the threat logs; no-risk results are not reported. Decisions are reported as recommendations (`advisory_notify`) and do not directly block JiuwenSwarm. The module declares `detection_execution: worker_thread`, so modeling and analysis run on the module-dedicated worker thread `ssas-analysis-agent_moss` and do not occupy the host event loop; events of the same session are analyzed in order while different sessions do not block each other; when the module's queued plus in-flight notify tasks reach `notify_max_pending` (default 256), new analyses are skipped with a warning (the raw event has already been persisted).
 - `analytic_type_id: 2` maps to `analytic.type = "Behavior"` in OCSF reports.
 
 ### security_rail_detection
@@ -207,7 +207,7 @@ event_version: "1.0"
 subscribed_events:
   - "tool_output"                  # notify mode (default): asynchronous background detection, does not participate in decision blocking
 # The analyzer blocks while waiting for the agent_shield SDK coroutine, so it runs on the module-dedicated worker thread to avoid occupying the event loop
-notify_execution: worker_thread
+detection_execution: worker_thread
 analytic_type_id: 1
 
 plugins:

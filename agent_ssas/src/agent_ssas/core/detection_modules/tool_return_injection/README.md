@@ -9,7 +9,7 @@ Prompt Injection, IPI）**检测模块。它订阅 `tool_output` 事件，把工
 
 运行形态：`notify` 模式——后台异步检测，不参与运行时阻断；命中风险时产出
 `has_risk=true` 报告并落盘，供态势感知与审计使用。模块在 `module.yaml` 中声明
-`notify_execution: worker_thread`：分析器需同步阻塞等待 `agent_shield` SDK 的协程结果，
+`detection_execution: worker_thread`：分析器需同步阻塞等待 `agent_shield` SDK 的协程结果，
 因此建模与分析在该模块独占的工作线程（`ssas-analysis-tool_return_injection`）上执行，
 不占用宿主事件循环；同一会话内按顺序分析，待处理数达到 `notify_max_pending`
 （默认 256）时跳过本次分析并记录 warning。模块默认**禁用**（`module.yaml`

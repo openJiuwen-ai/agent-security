@@ -116,7 +116,7 @@ plugins:
 - 类属性 `expected_model_type`：期望的建模数据类型
 - 方法 `def analyze(self, model_data: Any) -> dict`：输入建模数据，返回威胁分析报告（同步函数）
 
-两个方法都是普通同步函数（不是 `async def`）。执行位置由流水线决定：默认在事件循环线程直接调用；模块声明 `notify_execution: worker_thread` 或以 auth 模式订阅时，在该模块独占的工作线程上调用。因此插件内不要创建或等待 asyncio 对象，需要 I/O 时使用阻塞调用。
+两个方法都是普通同步函数（不是 `async def`）。执行位置由流水线决定，统一由模块 `module.yaml` 的 `detection_execution` 控制：默认 `event_loop` 在事件循环线程直接调用；声明 `worker_thread` 时在该模块独占的工作线程上调用。**含 auth 订阅的模块必须声明 `detection_execution: worker_thread`**，否则模块加载时抛出 `ValueError`（auth 分析固定在该模块工作线程执行；若 notify 路径仍留在事件循环线程，同一插件实例会被两个线程并发调用）。因此插件内不要创建或等待 asyncio 对象，需要 I/O 时使用阻塞调用。
 
 `build_model` 收到的 `event_desc` 是引擎统一事件序列化后的 json，主要结构：
 

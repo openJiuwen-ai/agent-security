@@ -4,7 +4,7 @@
 
 验证 _aggregate_reports 聚合策略、空报告列表返回无风险、
 多报告聚合取最高风险等级、run 方法端到端(用 mock module_manager)、
-检测分析下放工作线程(notify_execution=worker_thread / auth 始终下放)
+检测分析下放工作线程(detection_execution=worker_thread / auth 始终下放)
 与 auth 超时控制。
 """
 
@@ -379,7 +379,7 @@ class TestPipelineRun:
 
 
 class TestModuleWorkerOffload:
-    """检测分析下放工作线程:notify_execution=worker_thread 与 auth 始终下放。"""
+    """检测分析下放工作线程:detection_execution=worker_thread 与 auth 始终下放。"""
 
     @staticmethod
     def _make_mock_mm(analyze: Callable[[dict], dict]) -> tuple[MagicMock, MagicMock]:
@@ -389,7 +389,7 @@ class TestModuleWorkerOffload:
         """
         module = MagicMock()
         module.name = "m"
-        module.config = {"notify_execution": "worker_thread"}
+        module.config = {"detection_execution": "worker_thread"}
         module.modeler.build_model = MagicMock(side_effect=lambda desc: {"event_id": desc["event_id"]})
         module.analyzer.analyze = analyze
         mock_mm = MagicMock()
@@ -573,6 +573,42 @@ class TestModuleWorkerOffload:
             assert pipeline._workers == {}  # pylint: disable=protected-access
         finally:
             await pipeline.close()
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    async def test_mixed_subscriptions_share_one_worker_thread(
+        ssas_config: AgentSSASConfig,
+    ) -> None:
+        """验证同时含 notify 与 auth 订阅的模块,两条路径的建模与分析都在同一工作线程执行。"""
+        calls: list[tuple[str, str]] = []
+
+        def _build_model(desc: dict) -> dict:
+            calls.append((f"{desc['event_id']}-build", threading.current_thread().name))
+            return {"event_id": desc["event_id"]}
+
+        def _analyze(model_data: dict) -> dict:
+            calls.append((model_data["event_id"], threading.current_thread().name))
+            return _make_safe_report()
+
+        mock_mm, module = TestModuleWorkerOffload._make_mock_mm(_analyze)
+        module.modeler.build_model = MagicMock(side_effect=_build_model)
+        mock_mm.get_subscribers_with_mode = MagicMock(
+            side_effect=[[("m", "notify")], [("m", "auth")]]
+        )
+        pipeline = ThreatAnalysisPipeline(ssas_config, mock_mm)
+        try:
+            await pipeline.run(_make_unified_event(event_id="e-notify"))
+            await pipeline.run(_make_unified_event(event_id="e-auth"))
+            await pipeline.wait_background_tasks()
+        finally:
+            await pipeline.close()
+
+        assert sorted(name for name, _ in calls) == [
+            "e-auth", "e-auth-build", "e-notify", "e-notify-build",
+        ]
+        # 建模与分析全部在该模块唯一的工作线程上执行,事件循环线程从未调用插件
+        assert {thread for _, thread in calls} == {"ssas-analysis-m"}
 
     @staticmethod
     @pytest.mark.unit

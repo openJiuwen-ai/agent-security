@@ -276,7 +276,7 @@ AgentSSASCore 子系统的插件化架构支持两类生态参与者：
 | `enabled` | bool | `True` | 模块开关 |
 | `subscribed_events` | list[str] | `["*"]` | 订阅的事件类型列表，`*` 表示订阅所有事件。支持 `:auth` 后缀（如 `tool_input:auth`） |
 | `auth_timeout_policy` | str | `allow` | auth 超时策略：`allow`（放行，返回无风险）/ `reject`（阻断，返回高风险）。当模块 auth 模式检测超时时按此策略生成默认报告 |
-| `notify_execution` | str | `event_loop` | notify 模式下建模与分析的执行位置：`event_loop`（默认，在事件循环线程直接执行）/ `worker_thread`（提交到该模块独占的工作线程 `ssas-analysis-{module}` 执行，不占用事件循环，同会话严格有序，受 `notify_max_pending` 背压约束）。仅影响 notify 路径，auth 模式始终在工作线程执行 |
+| `detection_execution` | str | `event_loop` | 本模块建模与分析（`build_model` + `analyze`，对 notify 与 auth 订阅统一生效）的执行位置：`event_loop`（默认，在事件循环线程直接执行）/ `worker_thread`（提交到该模块独占的工作线程 `ssas-analysis-{module}` 执行，不占用事件循环，同会话严格有序，notify 任务受 `notify_max_pending` 背压约束）。auth 分析始终在工作线程执行，含 auth 订阅的模块必须声明 `worker_thread`（否则 notify 与 auth 路径分属两条线程，同一插件实例会被并发调用），模块加载时校验并抛出 `ValueError` |
 
 此外，每个检测模块的 `plugins` 段声明其建模插件和分析插件，各插件有自己的 `config` 参数。
 
@@ -929,8 +929,8 @@ subscribed_events:
 
 检测模块订阅事件时，通过后缀语法区分订阅模式：`tool_input`（默认 notify 模式）、`tool_input:auth`（auth 模式）。两种模式影响 `report_event` 的同步/异步行为：
 
-- **notify 模式**（默认）：异步检测。检测模块不需同步等待结果，`report_event` 不需要等待该模块的检测结果即可返回。适用于事后审计、日志记录等场景。检测仍在后台异步执行（建模→分析→存储→呈现完整流程），威胁日志正常生成，存储正常持久化，只是不影响 `report_event` 返回的 `RiskAssessment`。"后台异步"仅指 `report_event` 不等待，并不代表分析不占用事件循环：建模与分析的执行位置由模块 `module.yaml` 的 `notify_execution` 决定——默认 `event_loop` 在事件循环线程直接执行（会占用事件循环），`worker_thread` 则提交到该模块独占的工作线程执行，不占用事件循环；`worker_thread` 模式受 `notify_max_pending` 背压约束，满时跳过本次分析并记录 warning。
-- **auth 模式**：同步检测。检测模块需要同步等待结果，`report_event` 必须同步等待该模块的检测结果完成后才能返回。适用于需要在工具执行前做出阻断决策的场景（如工具输入内容的安全检查）。auth 分析一律提交到该模块独占的工作线程执行（与 `notify_execution` 无关），等待期间事件循环保持可调度，因此 `auth_timeout` 对所有 auth 模块真实生效；超时按模块 `auth_timeout_policy` 处理（默认 `allow` 放行），工作线程继续跑完但结果丢弃。
+- **notify 模式**（默认）：异步检测。检测模块不需同步等待结果，`report_event` 不需要等待该模块的检测结果即可返回。适用于事后审计、日志记录等场景。检测仍在后台异步执行（建模→分析→存储→呈现完整流程），威胁日志正常生成，存储正常持久化，只是不影响 `report_event` 返回的 `RiskAssessment`。"后台异步"仅指 `report_event` 不等待，并不代表分析不占用事件循环：建模与分析的执行位置由模块 `module.yaml` 的 `detection_execution` 决定——默认 `event_loop` 在事件循环线程直接执行（会占用事件循环），`worker_thread` 则提交到该模块独占的工作线程执行，不占用事件循环；`worker_thread` 模式受 `notify_max_pending` 背压约束，满时跳过本次分析并记录 warning。
+- **auth 模式**：同步检测。检测模块需要同步等待结果，`report_event` 必须同步等待该模块的检测结果完成后才能返回。适用于需要在工具执行前做出阻断决策的场景（如工具输入内容的安全检查）。auth 分析一律提交到该模块独占的工作线程执行（模块管理器要求含 auth 订阅的模块声明 `detection_execution: worker_thread`，否则加载时抛出 `ValueError`），等待期间事件循环保持可调度，因此 `auth_timeout` 对所有 auth 模块真实生效；超时按模块 `auth_timeout_policy` 处理（默认 `allow` 放行），工作线程继续跑完但结果丢弃。
 
 `report_event` 的返回行为由订阅模式决定：
 
@@ -1484,8 +1484,8 @@ flowchart LR
 
 **notify/auth 订阅模式行为**：
 
-- **notify 模式**：异步检测。流水线仍通过 `asyncio.create_task` 调度后台任务、不等待结果。`report_event` 直接返回无风险 `RiskAssessment`（`risk_level=Safe`），检测在后台异步进行。适用于事后审计、日志记录等场景。后台 task 引用保存在 `_background_tasks` 集合中,防止被 GC 回收；task 完成后通过 `add_done_callback` 自动从集合中移除。建模与分析的执行位置由模块 `module.yaml` 的 `notify_execution` 决定（仅影响 notify 路径）：默认 `event_loop` 在事件循环线程直接执行；`worker_thread` 则提交到该模块独占的工作线程（线程名 `ssas-analysis-{module}`）执行，不占用事件循环，并受 `notify_max_pending` 背压约束。当前 `agent_moss` 与 `tool_return_injection` 两个模块已声明 `worker_thread`。
-- **auth 模式**：同步检测。流水线通过 `asyncio.wait_for` 同步等待该模块的检测结果，超时时间为 `AgentSSASConfig.auth_timeout`（默认 2 秒）。`report_event` 必须同步等待所有 auth 模式的检测完成（或超时后按默认策略返回），再聚合为 `RiskAssessment` 返回。适用于需要在工具执行前做出阻断决策的场景（如安全检测事件）。auth 的建模与分析一律提交到该模块独占的工作线程执行（与 `notify_execution` 无关），等待期间事件循环保持可调度，`auth_timeout` 对所有 auth 模块真实生效；等待上界为"该模块当前正在执行的一个分析 + 自身分析"。
+- **notify 模式**：异步检测。流水线仍通过 `asyncio.create_task` 调度后台任务、不等待结果。`report_event` 直接返回无风险 `RiskAssessment`（`risk_level=Safe`），检测在后台异步进行。适用于事后审计、日志记录等场景。后台 task 引用保存在 `_background_tasks` 集合中,防止被 GC 回收；task 完成后通过 `add_done_callback` 自动从集合中移除。建模与分析的执行位置由模块 `module.yaml` 的 `detection_execution` 决定：默认 `event_loop` 在事件循环线程直接执行；`worker_thread` 则提交到该模块独占的工作线程（线程名 `ssas-analysis-{module}`）执行，不占用事件循环，并受 `notify_max_pending` 背压约束。当前 `agent_moss` 与 `tool_return_injection` 两个模块已声明 `worker_thread`。
+- **auth 模式**：同步检测。流水线通过 `asyncio.wait_for` 同步等待该模块的检测结果，超时时间为 `AgentSSASConfig.auth_timeout`（默认 2 秒）。`report_event` 必须同步等待所有 auth 模式的检测完成（或超时后按默认策略返回），再聚合为 `RiskAssessment` 返回。适用于需要在工具执行前做出阻断决策的场景（如安全检测事件）。auth 的建模与分析一律提交到该模块独占的工作线程执行（含 auth 订阅的模块必须声明 `detection_execution: worker_thread`，加载时校验），等待期间事件循环保持可调度，`auth_timeout` 对所有 auth 模块真实生效；等待上界为"该模块当前正在执行的一个分析 + 自身分析"。
 - **auth 超时处理**：如果 auth 订阅者超过 `auth_timeout` 未返回，按该模块的 `auth_timeout_policy`（默认 `allow`）生成默认报告：`allow` 返回无风险报告（`risk_level=Safe`），`reject` 返回高风险报告（`risk_level=High`）。AgentSSASCore 子系统不因检测模块超时而阻断 jiuwenswarm 业务。超时后工作线程继续跑完该分析，但结果丢弃；仍在排队的任务不再执行。
 - **auth 超时的行为变化**：此前分析在事件循环线程同步执行，事件循环被占住导致 `auth_timeout` 实际上无法触发，Rail 会等待完整分析时长；现在超时真实生效。`active_protection` 部署若分析耗时超过 `auth_timeout`，会更多走超时放行路径，需据此调整 `auth_timeout`。
 - **工作线程调度规则**：每个需要工作线程的模块独占一条线程，模块内严格串行（历史完整性由构造保证），模块间互不阻塞。任务按路由键分桶（依次取 `aux_ids.session_id`、`trace.trace_id`、`event_id` 中第一个非空字符串）；同一路由键内严格 FIFO；不同路由键之间 auth 任务（优先级 0）优先于其他会话的 notify 任务（优先级 1）——auth 可以越过其他会话排队的 notify，但不会越过同会话更早的任务。顺序保证按路由键生效；以其他键划分历史的分析器跨键顺序不保证。
@@ -1549,7 +1549,7 @@ run(unified):
     event_desc = unified.to_event_desc()
 
     # notify 模式：后台异步执行（不等待结果），完成后统一告警落库
-    #   模块内建模+分析的执行位置由 module.yaml 的 notify_execution 决定:
+    #   模块内建模+分析的执行位置由 module.yaml 的 detection_execution 决定:
     #   event_loop(默认)在事件循环线程直接调用;worker_thread 提交到模块独占工作线程,
     #   该模块待处理数(排队 + 执行中)达到 notify_max_pending 时跳过本次分析
     if notify_modules:
@@ -1588,7 +1588,7 @@ _run_module_pipeline(module_name, event_desc, execution):
         # 始终提交到该模块独占的工作线程(优先级 0 = auth), 不设上限;
         # 等待期间事件循环可调度, 因此 wait_for 的 auth_timeout 定时器能够触发
         outcome = await _analyze_on_worker(module_name, module, event_desc, priority=AUTH)
-    elif execution == "notify" and module.config.notify_execution == "worker_thread":
+    elif execution == "notify" and module.config.detection_execution == "worker_thread":
         if _notify_pending[module_name] >= _config.notify_max_pending:
             log_warning("notify 待处理任务已达上限, 跳过分析"); return None
         _notify_pending[module_name] += 1
@@ -1642,7 +1642,7 @@ _analyze_on_worker(module_name, module, event_desc, priority):
 
 | 常量 | 值 | 说明 |
 |------|-----|------|
-| `MODE_NOTIFY` | `"notify"` | 异步通知模式。流水线后台异步执行检测（建模→分析→存储→呈现完整流程），`report_event` 不等待结果直接返回无风险 `RiskAssessment(Safe)`。建模与分析的执行位置由模块的 `notify_execution` 决定（事件循环线程或模块独占工作线程） |
+| `MODE_NOTIFY` | `"notify"` | 异步通知模式。流水线后台异步执行检测（建模→分析→存储→呈现完整流程），`report_event` 不等待结果直接返回无风险 `RiskAssessment(Safe)`。建模与分析的执行位置由模块的 `detection_execution` 决定（事件循环线程或模块独占工作线程） |
 | `MODE_AUTH` | `"auth"` | 同步授权模式。流水线同步等待检测结果（建模与分析始终在模块独占工作线程执行），聚合为 `RiskAssessment` 返回 |
 
 **聚合事件展开映射**：
@@ -1750,7 +1750,7 @@ class DataModelerPlugin(Protocol):
         """
 ```
 
-`build_model` 是普通同步函数（不再是 `async def`）。流水线可能在不同线程上调用它：`notify_execution: event_loop`（默认）时在事件循环线程直接调用；`worker_thread` 或 auth 模式时在该模块独占的工作线程上调用。插件实现不应假设自己运行在事件循环线程，也不应创建或等待 asyncio 对象。
+`build_model` 是普通同步函数（不再是 `async def`）。流水线可能在不同线程上调用它：`detection_execution: event_loop`（默认）时在事件循环线程直接调用；`worker_thread` 或 auth 模式时在该模块独占的工作线程上调用。插件实现不应假设自己运行在事件循环线程，也不应创建或等待 asyncio 对象。
 
 ### 6.3 BlankDataModeler（空白插件）
 
@@ -1842,7 +1842,7 @@ class ThreatAnalyzerPlugin(Protocol):
         """
 ```
 
-与 `build_model` 相同，`analyze` 是普通同步函数（不再是 `async def`）。由于 auth 模式的分析一律在模块工作线程执行，需要阻塞等待外部 SDK 的插件（如 `tool_return_injection`）应通过 `module.yaml` 的 `notify_execution: worker_thread` 让 notify 路径也在工作线程执行，避免在事件循环线程上阻塞。
+与 `build_model` 相同，`analyze` 是普通同步函数（不再是 `async def`）。由于 auth 模式的分析一律在模块工作线程执行，需要阻塞等待外部 SDK 的插件（如 `tool_return_injection`）应通过 `module.yaml` 的 `detection_execution: worker_thread` 让 notify 路径也在工作线程执行，避免在事件循环线程上阻塞。
 
 ### 7.3 BlankThreatAnalyzer（空白插件）
 
@@ -2734,7 +2734,7 @@ AgentSSASCore 子系统基于 OCSF 1.8.0+ 的 Detection Finding 事件类（clas
 | `event_version` | str | `CURRENT_EVENT_VERSION` | 该检测模块适配的 event 格式版本号（如 `"1.0"`）。数据预处理模块据此判断是否需要调用格式转换接口（见 5.11 节） |
 | `subscribed_events` | list[str] | `["*"]` | 订阅的事件类型列表，`*` 表示订阅所有事件。支持基础事件类型和聚合事件类型 |
 | `analytic_type_id` | int | — | 分析类型 ID，用于 OCSF `finding_info.analytic.type_id`：1=Rule, 2=Behavior |
-| `notify_execution` | str | `event_loop` | notify 模式下建模与分析的执行位置：`event_loop`（默认，事件循环线程）/ `worker_thread`（模块独占工作线程 `ssas-analysis-{module}`，不占用事件循环，同会话严格有序，受 `notify_max_pending` 背压约束）。仅影响 notify 路径，auth 模式始终在工作线程执行 |
+| `detection_execution` | str | `event_loop` | 本模块建模与分析（对 notify 与 auth 订阅统一生效）的执行位置：`event_loop`（默认，事件循环线程）/ `worker_thread`（模块独占工作线程 `ssas-analysis-{module}`，不占用事件循环，同会话严格有序，notify 任务受 `notify_max_pending` 背压约束）。含 auth 订阅的模块必须声明 `worker_thread`，否则模块加载抛出 `ValueError` |
 | `plugins` | list | — | 插件列表（必须包含 1 个建模插件 + 1 个分析插件） |
 
 **每个插件声明包含**：
@@ -2856,7 +2856,7 @@ plugins:
 
 **定位**：基于生命周期事件分析，输出威胁检测结果。
 
-**事件订阅**：订阅 6 个生命周期基础事件（`invoke_start` / `llm_input` / `llm_output` / `tool_input` / `tool_output` / `invoke_end`），均为 notify 模式。模块声明 `notify_execution: worker_thread`，建模与分析在该模块独占的工作线程（`ssas-analysis-agent_moss`）上执行，不占用宿主事件循环；同一会话内按顺序分析。
+**事件订阅**：订阅 6 个生命周期基础事件（`invoke_start` / `llm_input` / `llm_output` / `tool_input` / `tool_output` / `invoke_end`），均为 notify 模式。模块声明 `detection_execution: worker_thread`，建模与分析在该模块独占的工作线程（`ssas-analysis-agent_moss`）上执行，不占用宿主事件循环；同一会话内按顺序分析。
 
 **建模插件**：`AgentMossModeler`，基于生命周期事件构建 Agent 行为模型，包括行为基线、模式特征等。
 
@@ -2875,7 +2875,7 @@ subscribed_events:
   - "tool_input"
   - "tool_output"
   - "invoke_end"
-notify_execution: worker_thread   # notify 建模与分析在模块独占工作线程执行
+detection_execution: worker_thread   # notify 建模与分析在模块独占工作线程执行
 analytic_type_id: 2
 
 plugins:
