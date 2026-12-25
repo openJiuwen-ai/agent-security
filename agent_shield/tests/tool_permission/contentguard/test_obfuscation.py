@@ -134,6 +134,39 @@ def test_overlong_command_hits_fast() -> None:
     assert scan_obfuscation("echo " + "a" * (10 * 1024 + 1)) is not None
 
 
+def test_powershell_enc_prefix_abbreviations_all_hit() -> None:
+    """PowerShell 无歧义参数前缀缩写 -enc … -encodedcommand 全部命中。"""
+
+    for flag in (
+        "-e", "-en", "-enc", "-enco", "-encod", "-encode", "-encoded",
+        "-encodedc", "-encodedco", "-encodedcom", "-encodedcomm",
+        "-encodedcomma", "-encodedcomman", "-encodedcommand",
+    ):
+        assert scan_obfuscation(f"powershell {flag} QQ==") is not None, flag
+    assert scan_obfuscation("pwsh -EncodedCommand SQBFAFgA") is not None
+    # 非 PowerShell 工具的 -e 不误报。
+    assert scan_obfuscation("bash -e script.sh") is None
+
+
+def test_variable_assembly_no_catastrophic_backtracking() -> None:
+    """变量拼接规则在最坏输入上线性失败（ReDoS 回归）。"""
+
+    import time
+
+    # 大量赋值段 + 变量引用、无管道收尾（原无界 .* 最坏形态）。
+    worst = ";".join(f"v{i}=x;u{i % 26}=${chr(97 + i % 26)}" for i in range(400))
+    t0 = time.perf_counter()
+    assert scan_obfuscation(worst) is None
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.5, f"non-hit worst case took {elapsed * 1000:.0f}ms"
+
+    # 命中语义保持：两个短变量引用 + 管道进 shell。
+    assert scan_obfuscation("a=1;b=2;echo $a$b | bash") is not None
+    assert scan_obfuscation("x=he;y=llo;msg=$x$y;printf $msg | zsh") is not None
+    # 良性变量使用不误报。
+    assert scan_obfuscation("export A=1 B=2; echo $A$B") is None
+
+
 # ---------- 组件层：engine 接入（视图层默认开启） ----------
 
 def test_views_on_by_default_confusion_is_ask() -> None:
@@ -203,6 +236,51 @@ def test_views_invalid_config_rejected() -> None:
         PermissionEngine({**_TOOL_ALLOW, "command_views": {"enabled": "yes"}})
     with pytest.raises(ValueError):
         PermissionEngine({**_TOOL_ALLOW, "command_views": {"enabled": True, "mode": "block"}})
+
+
+def test_views_invalid_section_and_unknown_keys_rejected() -> None:
+    """非映射 section 与未知键显式报错（拼写错误不得静默弱化策略）。"""
+
+    component = CommandViewsComponent()
+    with pytest.raises(TypeError):
+        component.configure({"command_views": "disabled"})
+    with pytest.raises(ValueError):
+        component.configure({"command_views": {"enbled": False}})  # 拼写错误
+    with pytest.raises(ValueError):
+        component.configure({"command_views": {"mode": "DENY"}})  # 大写非法
+
+
+def test_views_configure_failure_keeps_previous_policy() -> None:
+    """configure 抛错时组件旧策略保持生效（engine 热更新失败不降级）。"""
+
+    component = CommandViewsComponent()
+    component.configure({"command_views": {"enabled": False, "mode": "deny"}})
+    assert component.active() is False
+    with pytest.raises(ValueError):
+        component.configure({"command_views": {"mode": "block"}})
+    # 失败后旧策略原样保留。
+    assert component.active() is False
+    route = RouteContext(
+        kind=CandidateKind.ORIGINAL,
+        command_dialect=CommandDialect.POSIX_SHELL,
+        is_shell=True,
+    )
+    verdict = asyncio.run(
+        component.evaluate("bash", {"command": "certutil -decode x.b64 x.out"}, route=route)
+    )
+    assert verdict is None  # 组件仍关闭，未被重置为默认开启
+
+
+def test_engine_update_config_failure_keeps_old_components() -> None:
+    """engine.update_config 失败时旧组件策略整体保持生效。"""
+
+    engine = PermissionEngine({**_TOOL_ALLOW, "command_views": {"enabled": False}})
+    with pytest.raises(ValueError):
+        engine.update_config({**_TOOL_ALLOW, "command_views": {"mode": "boom"}})
+    result = asyncio.run(
+        engine.check_permission("bash", {"command": "echo aGVsbG8= | base64 -d | bash"})
+    )
+    assert result.matched_rule != "command_views:obfuscation"  # 旧配置（关闭）仍生效
 
 
 def test_component_active_reflects_switch() -> None:

@@ -42,7 +42,9 @@ _RULE_SPECS: tuple[tuple[str, str], ...] = (
     (
         (
             r"(?:^|[\s;&|])(?:powershell|pwsh)(?:\.exe)?\b[^\n]*"
-            r"\s-(?:e|enc|encodencommand|encodedcommand|encodedcommand)\b"
+            # PowerShell 参数前缀缩写：-enc … -encodedcommand 均合法。
+            r"\s-(?:e|en|enc|enco|encod|encode|encoded|encodedc|encodedco|"
+            r"encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)\b"
         ),
         "powershell encoded command",
     ),
@@ -60,8 +62,11 @@ _RULE_SPECS: tuple[tuple[str, str], ...] = (
      "echo escape pipe"),
     # $'…\\NNN' ANSI-C 转义（八进制/hex）。
     (r"\$'[^']*(?:\\[0-7]{1,3}|\\x[0-9a-fA-F]{1,2})[^']*'", "ANSI-C octal/hex escape"),
-    # 变量拼接展开（短变量名 + 拼接）。
-    (r"=.{1,2};.*\$[a-zA-Z]\b.*\$[a-zA-Z]\b[^;&|]*\|\s*(?:bash|sh|zsh)\b",
+    # 变量拼接展开（短变量名 + 拼接）。原子组（py311+）锁定每次匹配路径：
+    # 「赋值 → 120 字符内首个变量引用 → 60 字符内次引用 → 60 字符内管道进
+    # shell」，全部扫描有界——大量变量引用且无管道收尾的脚本线性失败，
+    # 杜绝原 `.*` 无界配对/重叠回溯（ReDoS）。
+    (r"=.{1,2};(?>.{0,120}?\$[a-zA-Z]\b)(?>.{0,60}?\$[a-zA-Z]\b).{0,60}?\|\s*(?:bash|sh|zsh)\b",
      "short variable assembly pipe"),
     # 进程替换 / heredoc 执行。
     (r"[<>]\(\s*(?:curl|wget|fetch)\b", "process substitution fetch"),
@@ -114,6 +119,7 @@ class CommandViewsComponent:
     """
 
     _MODES = frozenset({"ask", "deny"})
+    _SECTION_KEYS = frozenset({"enabled", "mode"})
 
     def __init__(self) -> None:
         self._enabled = True
@@ -125,19 +131,29 @@ class CommandViewsComponent:
         return self._enabled
 
     def configure(self, config: Mapping[str, object]) -> None:
-        """Read ``command_views``; absent section keeps the default-on view."""
+        """Read ``command_views``; absent section keeps the default-on view.
+
+        Missing keys fall back to defaults; an explicitly wrong value type,
+        an out-of-range mode or an unknown key raises so that a typo can
+        never silently weaken the deployed policy.
+        """
         if not isinstance(config, Mapping):
             raise TypeError("Engine configuration must be a mapping")
         section = config.get("command_views")
-        if not isinstance(section, Mapping):
+        if section is None:
             self._enabled = True
             self._mode = "ask"
             return
+        if not isinstance(section, Mapping):
+            raise TypeError("command_views section must be a mapping")
+        unknown = set(section) - self._SECTION_KEYS
+        if unknown:
+            raise ValueError(f"unknown command_views keys: {sorted(unknown)}")
         enabled = section.get("enabled", True)
         if not isinstance(enabled, bool):
             raise TypeError("command_views.enabled must be a boolean")
         mode = section.get("mode", "ask")
-        if mode not in self._MODES:
+        if not isinstance(mode, str) or mode not in self._MODES:
             raise ValueError(f"command_views.mode must be one of {sorted(self._MODES)}")
         self._enabled = enabled
         self._mode = mode
