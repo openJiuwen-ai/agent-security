@@ -8,6 +8,7 @@ _resolve_ssas_home 环境变量优先级。
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 from pathlib import Path
 
@@ -210,6 +211,26 @@ class TestAgentSSASConfig:
         c = AgentSSASConfig.from_dict({"notify_max_pending": 0})
         assert c.notify_max_pending == 1
         assert any("notify_max_pending" in r.message for r in caplog.records)
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    def test_notify_max_pending_below_one_clamped_on_direct_construct(
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """验证直接构造 AgentSSASConfig 时 notify_max_pending 小于 1 同样按 1 处理。"""
+        caplog.set_level(logging.WARNING, logger="agent_ssas.core.framework.config.settings")
+        c = AgentSSASConfig(notify_max_pending=0)
+        assert c.notify_max_pending == 1
+        assert any("notify_max_pending" in r.message for r in caplog.records)
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    def test_notify_max_pending_below_one_clamped_on_replace() -> None:
+        """验证 dataclasses.replace 传入无效 notify_max_pending 时同样按 1 处理。"""
+        c = dataclasses.replace(AgentSSASConfig(), notify_max_pending=0)
+        assert c.notify_max_pending == 1
 
     @staticmethod
     @pytest.mark.unit

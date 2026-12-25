@@ -287,6 +287,11 @@ class AgentSSASConfig:
             if val is not None:
                 setattr(self, field_name, val)
 
+        # 环境变量覆盖后再次校验(直接构造与 dataclasses.replace 由 __post_init__ 校验)
+        self._normalize_notify_max_pending()
+
+    def __post_init__(self) -> None:
+        """直接构造与 dataclasses.replace 同样执行 notify_max_pending 校验。"""
         self._normalize_notify_max_pending()
 
     def _normalize_notify_max_pending(self) -> None:
@@ -294,6 +299,8 @@ class AgentSSASConfig:
 
         上限为 0 或负数会让所有 notify 分析被跳过,属于明显误配;
         记录 warning 并回退为 1,保证至少允许一个任务在途。
+        直接构造(含 dataclasses.replace)经 __post_init__ 调用,
+        配置加载在环境变量覆盖后再次调用,保证所有构造路径共用同一校验。
         """
         if not isinstance(self.notify_max_pending, int) or self.notify_max_pending < 1:
             logger.warning(

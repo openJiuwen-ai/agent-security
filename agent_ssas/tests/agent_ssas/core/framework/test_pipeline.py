@@ -737,6 +737,36 @@ class TestModuleWorkerOffload:
     @staticmethod
     @pytest.mark.unit
     @pytest.mark.level1
+    async def test_replaced_config_with_invalid_pending_still_accepts_first_task(
+        ssas_config: AgentSSASConfig,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """验证 dataclasses.replace 传入无效 notify_max_pending 时归一化为 1,首个任务不被跳过。"""
+        threads: list[str] = []
+
+        def _analyze(_model_data: dict) -> dict:
+            threads.append(threading.current_thread().name)
+            return _make_safe_report()
+
+        mock_mm, _module = TestModuleWorkerOffload._make_mock_mm(_analyze)
+        config = dataclasses.replace(ssas_config, notify_max_pending=0)
+        assert config.notify_max_pending == 1
+        pipeline = ThreatAnalysisPipeline(config, mock_mm)
+        caplog.set_level(
+            logging.WARNING, logger="agent_ssas.core.framework.analysis_pipeline.pipeline"
+        )
+        try:
+            await pipeline.run(_make_unified_event())
+            await pipeline.wait_background_tasks()
+        finally:
+            await pipeline.close()
+
+        assert len(threads) == 1 and threads[0].startswith("ssas-analysis-")
+        assert "已达上限" not in caplog.text
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
     async def test_auth_timeout_enforced_on_worker_thread(
         ssas_config: AgentSSASConfig,
         caplog: pytest.LogCaptureFixture,
