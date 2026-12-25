@@ -78,8 +78,10 @@ class AgentSSASConfig:
 
     # auth 模式超时(秒):auth 订阅者超过此时间未返回时,按模块默认策略处理
     auth_timeout: float = 2.0
-    # notify 后台分析的每模块待处理上限(排队 + 执行中),达到后跳过新分析并记录 warning
-    notify_max_pending: int = 256
+    # 每模块待处理上限(排队 + 执行中),notify 与 auth 各自计数、共用同一上限:
+    # notify 达限时跳过本次分析并记录 warning;auth 达限时不再入队,
+    # 立即按 auth_timeout_policy 返回默认报告并记录 warning
+    max_pending: int = 256
 
     # AgentSSASSecurityRail 决策策略模式名
     # observe_only: 仅观察,全部放行(默认,避免二次阻断)
@@ -174,7 +176,7 @@ class AgentSSASConfig:
             "enable_exception_hooks",
             "risk_report_threshold",
             "auth_timeout",
-            "notify_max_pending",
+            "max_pending",
             "decision_policy",
             "modules",
         }
@@ -242,7 +244,7 @@ class AgentSSASConfig:
             "SSAS_ALERT_TTL_DAYS": "alert_ttl_days",
             "SSAS_REPORT_FILE_TTL_DAYS": "report_file_ttl_days",
             "SSAS_CLEANUP_INTERVAL_HOURS": "cleanup_interval_hours",
-            "SSAS_NOTIFY_MAX_PENDING": "notify_max_pending",
+            "SSAS_MAX_PENDING": "max_pending",
         }
         for env_key, field_name in int_fields.items():
             val = os.environ.get(env_key)
@@ -288,26 +290,26 @@ class AgentSSASConfig:
                 setattr(self, field_name, val)
 
         # 环境变量覆盖后再次校验(直接构造与 dataclasses.replace 由 __post_init__ 校验)
-        self._normalize_notify_max_pending()
+        self._normalize_max_pending()
 
     def __post_init__(self) -> None:
-        """直接构造与 dataclasses.replace 同样执行 notify_max_pending 校验。"""
-        self._normalize_notify_max_pending()
+        """直接构造与 dataclasses.replace 同样执行 max_pending 校验。"""
+        self._normalize_max_pending()
 
-    def _normalize_notify_max_pending(self) -> None:
-        """notify_max_pending 小于 1 时按 1 处理(fail-open,与其他配置项一致)。
+    def _normalize_max_pending(self) -> None:
+        """max_pending 小于 1 时按 1 处理(fail-open,与其他配置项一致)。
 
-        上限为 0 或负数会让所有 notify 分析被跳过,属于明显误配;
-        记录 warning 并回退为 1,保证至少允许一个任务在途。
+        上限为 0 或负数会让所有 notify 分析被跳过、所有 auth 分析直接返回默认报告,
+        属于明显误配;记录 warning 并回退为 1,保证至少允许一个任务在途。
         直接构造(含 dataclasses.replace)经 __post_init__ 调用,
         配置加载在环境变量覆盖后再次调用,保证所有构造路径共用同一校验。
         """
-        if not isinstance(self.notify_max_pending, int) or self.notify_max_pending < 1:
+        if not isinstance(self.max_pending, int) or self.max_pending < 1:
             logger.warning(
-                "notify_max_pending=%r 无效,已按 1 处理(必须为不小于 1 的整数)",
-                self.notify_max_pending,
+                "max_pending=%r 无效,已按 1 处理(必须为不小于 1 的整数)",
+                self.max_pending,
             )
-            self.notify_max_pending = 1
+            self.max_pending = 1
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> AgentSSASConfig:

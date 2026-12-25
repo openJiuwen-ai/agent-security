@@ -35,9 +35,10 @@ JiuwenSwarm 运行时事件，而是消费 AgentSSAS 已经预处理的统一事
 模块在 `module.yaml` 中声明 `detection_execution: worker_thread`，因此 AgentMoss 的
 建模与分析在该模块独占的工作线程（线程名 `ssas-analysis-agent_moss`）上执行，
 不占用宿主事件循环。同一会话（路由键依次取 `session_id`、`trace_id`、`event_id`）
-内的事件按顺序分析，不同会话之间互不阻塞。该路径受 `notify_max_pending`
+内的事件按顺序分析，不同会话之间互不阻塞。该路径受 `max_pending`
 背压约束：当该模块排队 + 执行中的 notify 任务达到上限（默认 256）时，新的
-AgentMoss 分析被跳过并记录 warning，原始事件仍已落库。
+AgentMoss 分析被跳过并记录 warning，原始事件仍已落库（notify 与 auth 各自计数、
+共用该上限，AgentMoss 仅以 notify 订阅运行）。
 
 因此，“检出高风险”不等于“已经阻断高风险动作”。
 
@@ -619,7 +620,7 @@ AgentMoss 会话历史和报告缓存是进程内有界状态，不持久化，�
 | `event_version` | `1.0` | AgentSSAS 事件格式版本 |
 | `analytic_type_id` | `2` | OCSF 分析类型映射为 Behavior |
 | `report_only_risks` | `true` | 安全结果不写入模块结果库和 OCSF 日志 |
-| `detection_execution` | `worker_thread` | 建模与分析（对本模块 notify 与 auth 订阅统一生效）在模块独占工作线程执行（默认 `event_loop` 为事件循环线程）；同一会话内顺序分析，notify 任务受 `notify_max_pending` 背压约束 |
+| `detection_execution` | `worker_thread` | 建模与分析（对本模块 notify 与 auth 订阅统一生效）在模块独占工作线程执行（默认 `event_loop` 为事件循环线程）；同一会话内顺序分析，notify 与 auth 任务受 `max_pending` 背压约束 |
 | `subscribed_events` | 6 类生命周期事件 | 均为默认 notify 订阅 |
 
 ### 15.2 分析器配置
@@ -791,7 +792,7 @@ PYTHONPATH=src <python> -m pytest tests -q
 2. 事件是否属于 6 类已订阅生命周期事件；
 3. `event_node.action_name`、`input_content` 和 `output_content` 是否完整；
 4. `risk_threshold` 是否高于实际风险分；
-5. 后台 notify 任务是否已完成，或是否因该模块 notify 待处理数达到 `notify_max_pending` 而被跳过（日志中会有 "notify 待处理任务已达上限, 跳过分析" 的 warning）；
+5. 后台 notify 任务是否已完成，或是否因该模块 notify 待处理数达到 `max_pending` 而被跳过（日志中会有 "notify 待处理任务已达上限, 跳过分析" 的 warning）；
 6. `modules/agent_moss/result.db`、`reports/threat_log/` 和主库 `alerts` 表是否可写；
 7. 运行日志中是否存在建模、分析、存储或呈现异常。
 

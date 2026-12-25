@@ -46,7 +46,7 @@ Environment variable parsing rules:
 | `enable_exception_hooks` | bool | `true` | `SSAS_ENABLE_EXCEPTION_HOOKS` | Exception hooks switch (Reserved, not effective in current version) |
 | `risk_report_threshold` | str | `low` | `SSAS_RISK_REPORT_THRESHOLD` | Risk reporting threshold (reserved field, not effective in the current version; does not affect what is reported) |
 | `auth_timeout` | float | `2.0` | `SSAS_AUTH_TIMEOUT` | Timeout in seconds for auth-mode subscribers (auth analysis runs on the module worker thread; the event loop stays schedulable while waiting, so the timeout takes real effect) |
-| `notify_max_pending` | int | `256` | `SSAS_NOTIFY_MAX_PENDING` | Per-module cap on pending notify background analyses (queued + in flight); once reached, new analyses are skipped with a warning; auth tasks have no cap |
+| `max_pending` | int | `256` | `SSAS_MAX_PENDING` | Per-module cap on pending analyses (queued + in flight); notify and auth are counted separately and share this cap: once notify reaches it, new notify analyses are skipped with a warning; once auth reaches it, the analysis is not enqueued and the default report per `auth_timeout_policy` is returned immediately |
 | `decision_policy` | str | `observe_only` | `SSAS_DECISION_POLICY` | Decision policy name |
 | `modules` | dict | `{}` | — | Per detection module configuration |
 
@@ -55,7 +55,7 @@ Notes:
 - `mode` corresponds to the `AgentSSASMode` enum: `inprocess` (in-process library mode, zero network latency) and `http` (standalone HTTP service mode, shared by multiple agents).
 - `risk_report_threshold` takes one of the five risk levels (`safe` / `low` / `medium` / `high` / `critical`). The field is currently only read and stored by settings and **does not filter what is actually reported**; it is a reserved field.
 - `auth_timeout`: when an auth-mode subscriber does not return within this time, the module default policy applies. Auth analysis always runs on the module-dedicated worker thread and the event loop stays schedulable while waiting, so the timeout takes real effect for every auth module (the upper bound on waiting is "the analysis currently executing + the module's own analysis"); after a timeout the worker thread finishes running but the result is discarded. In `active_protection` deployments, if analysis takes longer than `auth_timeout`, the timeout-allow path is taken more often, so adjust the value accordingly.
-- `notify_max_pending`: counts queued plus in-flight notify background analyses per module; once the cap is reached, new notify analyses of that module are skipped with a warning (the raw event has already been persisted). It only has a practical effect for modules with `detection_execution: worker_thread`. Values below 1 are treated as 1 with a warning (also when constructing `AgentSSASConfig` directly or via `dataclasses.replace`).
+- `max_pending`: counts queued plus in-flight pending analyses per module; notify and auth are counted separately and share the same cap (the counts are not merged, so notify saturating the cap never starves auth, which has queue priority). Once the notify count reaches the cap, new notify analyses of that module are skipped with a warning (the raw event has already been persisted); once the auth count reaches the cap, the analysis is not enqueued and the module's `auth_timeout_policy` default report is returned immediately with a warning, without waiting for the worker thread. It only has a practical effect for modules with `detection_execution: worker_thread` (auth analysis always runs on the worker thread). Values below 1 are treated as 1 with a warning (also when constructing `AgentSSASConfig` directly or via `dataclasses.replace`).
 - `modules` has no corresponding environment variable and can only be configured via config.yaml.
 - `storage_backend`, `rail_priority`, `enable_exception_hooks`, and `risk_report_threshold` are reserved fields, not effective in the current version. `storage_backend` currently supports `sqlite` only; when any other value is passed, `from_dict` logs a warning (without raising) and the actual backend remains SQLiteStore.
 
@@ -102,8 +102,9 @@ ssas:
 
   # Timeout in seconds for auth-mode subscribers
   auth_timeout: 2.0
-  # Per-module cap on pending notify background analyses (queued + in flight); once reached, new analyses are skipped with a warning
-  notify_max_pending: 256
+  # Per-module cap on pending analyses (queued + in flight); notify and auth are counted separately and share it;
+  # notify reaching the cap skips new analyses with a warning, auth reaching the cap returns the auth_timeout_policy default report immediately
+  max_pending: 256
 
   # HTTP mode only (effective when mode=http)
   http_endpoint: "http://localhost:8443"
@@ -187,7 +188,7 @@ SSAS_RAIL_PRIORITY=80
 SSAS_ENABLE_EXCEPTION_HOOKS=true
 SSAS_RISK_REPORT_THRESHOLD=low
 SSAS_AUTH_TIMEOUT=2.0
-SSAS_NOTIFY_MAX_PENDING=256
+SSAS_MAX_PENDING=256
 SSAS_DECISION_POLICY=observe_only
 ```
 

@@ -56,7 +56,7 @@ plugins:                          # 必需,须同时包含以下两类插件
 | `subscribed_events` | 否 | 订阅事件列表，默认 `["*"]` |
 | `analytic_type_id` | 否 | 分析类型 ID，用于 OCSF 报告的 `analytic.type` 映射：1=Rule、2=Behavior，默认 0 |
 | `auth_timeout_policy` | 否 | auth 模式订阅者超时后的默认策略：`allow`（默认，超时视为无风险并放行）或 `reject`（超时视为 high 风险并建议 block），与流水线的超时报告一致 |
-| `detection_execution` | 否 | 本模块建模与分析（`build_model` + `analyze`，对 notify 与 auth 订阅统一生效）的执行位置：`event_loop`（默认，在事件循环线程直接执行）或 `worker_thread`（提交到该模块独占的工作线程 `ssas-analysis-<模块名>` 执行，不占用事件循环；同一会话内按顺序分析，notify 任务受 `notify_max_pending` 背压约束）。auth 分析始终在模块工作线程执行，因此**含 auth 订阅的模块必须声明 `worker_thread`**，否则模块加载时抛出 `ValueError`（auth 分析固定在工作线程执行，若 notify 路径留在事件循环线程，同一插件实例会被两个线程并发调用） |
+| `detection_execution` | 否 | 本模块建模与分析（`build_model` + `analyze`，对 notify 与 auth 订阅统一生效）的执行位置：`event_loop`（默认，在事件循环线程直接执行）或 `worker_thread`（提交到该模块独占的工作线程 `ssas-analysis-<模块名>` 执行，不占用事件循环；同一会话内按顺序分析，notify 与 auth 任务受 `max_pending` 背压约束）。auth 分析始终在模块工作线程执行，因此**含 auth 订阅的模块必须声明 `worker_thread`**，否则模块加载时抛出 `ValueError`（auth 分析固定在工作线程执行，若 notify 路径留在事件循环线程，同一插件实例会被两个线程并发调用） |
 | `report_only_risks` | 否 | 为 `true` 时仍分析所有事件，但只将 `has_risk=true` 的报告写入模块结果库并生成 OCSF 日志，默认 `false` |
 | `plugins` | 是 | 插件列表，必须同时包含一个 `data_modeling` 与一个 `threat_analysis` 插件 |
 
@@ -162,7 +162,7 @@ plugins:
   - `agent_behavior_graph_trusted_egress_patterns` / `agent_behavior_graph_egress_tool_patterns`：可信出口模式与出口工具模式白名单。
   - `max_history_events`：按 session 维护的有界历史上限。
   - `max_history_keys`：历史键（session/request/uncorrelated）数量上限，超过后最旧键组按 FIFO 淘汰（与 `max_history_events` 共同保证历史内存有界）。
-- 模块以 notify 模式运行：所有事件仍会分析并更新会话历史；由于 `report_only_risks: true`，只有风险结果、建议动作与脱敏 ABG 证据会写入 `modules/agent_moss/result.db` 及威胁日志，无风险结果不上报。决策以建议形式上报（`advisory_notify`），不直接阻断 JiuwenSwarm。模块声明 `detection_execution: worker_thread`，建模与分析在模块独占的工作线程 `ssas-analysis-agent_moss` 上执行，不占用宿主事件循环；同一会话内按顺序分析，不同会话之间互不阻塞；该模块排队 + 执行中的 notify 任务达到 `notify_max_pending`（默认 256）时，新的分析被跳过并记录 warning（原始事件仍已落库）。
+- 模块以 notify 模式运行：所有事件仍会分析并更新会话历史；由于 `report_only_risks: true`，只有风险结果、建议动作与脱敏 ABG 证据会写入 `modules/agent_moss/result.db` 及威胁日志，无风险结果不上报。决策以建议形式上报（`advisory_notify`），不直接阻断 JiuwenSwarm。模块声明 `detection_execution: worker_thread`，建模与分析在模块独占的工作线程 `ssas-analysis-agent_moss` 上执行，不占用宿主事件循环；同一会话内按顺序分析，不同会话之间互不阻塞；该模块排队 + 执行中的 notify 任务达到 `max_pending`（默认 256）时，新的分析被跳过并记录 warning（原始事件仍已落库）。
 - `analytic_type_id: 2` 在 OCSF 报告中映射为 `analytic.type = "Behavior"`。
 
 ### security_rail_detection

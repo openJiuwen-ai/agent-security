@@ -4,8 +4,8 @@
 
 验证 _aggregate_reports 聚合策略、空报告列表返回无风险、
 多报告聚合取最高风险等级、run 方法端到端(用 mock module_manager)、
-检测分析下放工作线程(detection_execution=worker_thread / auth 始终下放)
-与 auth 超时控制。
+检测分析下放工作线程(detection_execution=worker_thread / auth 始终下放)、
+max_pending 上限(notify / auth 各自计数共用上限)与 auth 超时控制。
 """
 
 from __future__ import annotations
@@ -522,18 +522,18 @@ class TestModuleWorkerOffload:
     @staticmethod
     @pytest.mark.unit
     @pytest.mark.level1
-    async def test_notify_max_pending_skips(
+    async def test_max_pending_skips_notify(
         ssas_config: AgentSSASConfig,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """验证 notify 待处理数达到 notify_max_pending 时跳过分析并记录 warning。"""
+        """验证 notify 待处理数达到 max_pending 时跳过分析并记录 warning。"""
         order: list[str] = []
         started = threading.Event()
         gate = threading.Event()
         mock_mm, _module = TestModuleWorkerOffload._make_mock_mm(
             TestModuleWorkerOffload._make_blocking_analyze(order, started, gate)
         )
-        config = dataclasses.replace(ssas_config, notify_max_pending=1)
+        config = dataclasses.replace(ssas_config, max_pending=1)
         pipeline = ThreatAnalysisPipeline(config, mock_mm)
         caplog.set_level(
             logging.WARNING, logger="agent_ssas.core.framework.analysis_pipeline.pipeline"
@@ -543,14 +543,139 @@ class TestModuleWorkerOffload:
                 await pipeline.run(_make_unified_event(event_id=event_id))
             await _wait_threading_event(started)
             await asyncio.sleep(0.05)  # 让后两个后台任务执行限流判断
-            assert "已达上限" in caplog.text
+            assert "notify 待处理任务已达上限" in caplog.text
             assert order == ["e1"]
             gate.set()
             await pipeline.wait_background_tasks()
-            assert pipeline._notify_pending.get("m", 0) == 0  # pylint: disable=protected-access
+            assert pipeline._pending["m"]["notify"] == 0  # pylint: disable=protected-access
         finally:
             gate.set()
             await pipeline.close()
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    async def test_max_pending_skips_auth_returns_default_report(
+        ssas_config: AgentSSASConfig,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """验证 auth 待处理数达到 max_pending 时不入队,立即按 auth_timeout_policy 返回默认报告。"""
+        order: list[str] = []
+        started = threading.Event()
+        gate = threading.Event()
+        mock_mm, module = TestModuleWorkerOffload._make_mock_mm(
+            TestModuleWorkerOffload._make_blocking_analyze(order, started, gate)
+        )
+        mock_mm.get_subscribers_with_mode = MagicMock(return_value=[("m", "auth")])
+        module.config = {"detection_execution": "worker_thread", "auth_timeout_policy": "reject"}
+        config = dataclasses.replace(ssas_config, max_pending=1, auth_timeout=5.0)
+        pipeline = ThreatAnalysisPipeline(config, mock_mm)
+        caplog.set_level(
+            logging.WARNING, logger="agent_ssas.core.framework.analysis_pipeline.pipeline"
+        )
+        try:
+            first = asyncio.create_task(pipeline.run(_make_unified_event(event_id="e1")))
+            await _wait_threading_event(started)  # e1 的 auth 分析正在执行,占用唯一名额
+            second = await pipeline.run(_make_unified_event(event_id="e2"))
+            gate.set()
+            first_assessment = await first
+        finally:
+            gate.set()
+            await pipeline.close()
+
+        # e2 未入队:分析器只收到 e1,默认报告按模块的 reject 策略生成
+        assert order == ["e1"]
+        assert second.has_risk is True
+        assert second.risk_level == RiskLevel.HIGH
+        assert second.risk_type == "auth_timeout_reject"
+        assert "auth 待处理任务已达上限" in caplog.text
+        # e1 正常完成,未走默认报告
+        assert first_assessment.risk_type == "none"
+        assert pipeline._pending["m"]["auth"] == 0  # pylint: disable=protected-access
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    async def test_notify_at_max_pending_does_not_block_auth(
+        ssas_config: AgentSSASConfig,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """验证 notify 占满 max_pending 不影响同模块 auth 入队分析(两者各自计数)。"""
+        order: list[str] = []
+        started = threading.Event()
+        gate = threading.Event()
+        mock_mm, _module = TestModuleWorkerOffload._make_mock_mm(
+            TestModuleWorkerOffload._make_blocking_analyze(order, started, gate)
+        )
+        # 依次上报:notify e1(占满 notify 名额)、notify e2(被跳过)、auth e3(仍可入队)
+        mock_mm.get_subscribers_with_mode = MagicMock(
+            side_effect=[[("m", "notify")], [("m", "notify")], [("m", "auth")]]
+        )
+        config = dataclasses.replace(ssas_config, max_pending=1, auth_timeout=5.0)
+        pipeline = ThreatAnalysisPipeline(config, mock_mm)
+        caplog.set_level(
+            logging.WARNING, logger="agent_ssas.core.framework.analysis_pipeline.pipeline"
+        )
+        try:
+            await pipeline.run(_make_unified_event(session_id="t", event_id="e1"))
+            await _wait_threading_event(started)  # e1 的 notify 分析正在执行
+            await pipeline.run(_make_unified_event(session_id="t", event_id="e2"))
+            await asyncio.sleep(0.05)  # 让 e2 的后台任务执行限流判断
+            assert "notify 待处理任务已达上限" in caplog.text
+            auth_task = asyncio.create_task(
+                pipeline.run(_make_unified_event(session_id="s", event_id="e3"))
+            )
+            await asyncio.sleep(0.05)  # e3 的 auth 分析已提交到工作线程队列
+            gate.set()
+            assessment = await auth_task
+            await pipeline.wait_background_tasks()
+        finally:
+            gate.set()
+            await pipeline.close()
+
+        # e2 被跳过;e3 不受 notify 占满上限的影响,等 e1 完成后正常分析
+        assert order == ["e1", "e3"]
+        assert assessment.risk_type == "none"
+        assert "auth 待处理任务已达上限" not in caplog.text
+        pending = pipeline._pending["m"]  # pylint: disable=protected-access
+        assert pending == {"notify": 0, "auth": 0}
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    async def test_auth_pending_released_after_timeout(
+        ssas_config: AgentSSASConfig,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """验证 auth 超时取消后待处理名额在 finally 中释放,后续 auth 事件不被上限误拒。"""
+        order: list[str] = []
+        started = threading.Event()
+        gate = threading.Event()
+        mock_mm, _module = TestModuleWorkerOffload._make_mock_mm(
+            TestModuleWorkerOffload._make_blocking_analyze(order, started, gate)
+        )
+        mock_mm.get_subscribers_with_mode = MagicMock(
+            side_effect=[[("m", "auth")], [("m", "auth")]]
+        )
+        config = dataclasses.replace(ssas_config, max_pending=1, auth_timeout=0.5)
+        pipeline = ThreatAnalysisPipeline(config, mock_mm)
+        caplog.set_level(
+            logging.WARNING, logger="agent_ssas.core.framework.analysis_pipeline.pipeline"
+        )
+        try:
+            timed_out = await pipeline.run(_make_unified_event(event_id="e1"))
+            # 超时取消后名额已释放(e1 的分析仍在工作线程上阻塞)
+            assert timed_out.risk_type == "auth_timeout_allow"
+            assert pipeline._pending["m"]["auth"] == 0  # pylint: disable=protected-access
+            gate.set()
+            second = await pipeline.run(_make_unified_event(event_id="e2"))
+        finally:
+            gate.set()
+            await pipeline.close()
+
+        assert "auth 待处理任务已达上限" not in caplog.text
+        assert order == ["e1", "e2"]
+        assert second.risk_type == "none"
 
     @staticmethod
     @pytest.mark.unit
@@ -741,7 +866,7 @@ class TestModuleWorkerOffload:
         ssas_config: AgentSSASConfig,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """验证 dataclasses.replace 传入无效 notify_max_pending 时归一化为 1,首个任务不被跳过。"""
+        """验证 dataclasses.replace 传入无效 max_pending 时归一化为 1,首个任务不被跳过。"""
         threads: list[str] = []
 
         def _analyze(_model_data: dict) -> dict:
@@ -749,8 +874,8 @@ class TestModuleWorkerOffload:
             return _make_safe_report()
 
         mock_mm, _module = TestModuleWorkerOffload._make_mock_mm(_analyze)
-        config = dataclasses.replace(ssas_config, notify_max_pending=0)
-        assert config.notify_max_pending == 1
+        config = dataclasses.replace(ssas_config, max_pending=0)
+        assert config.max_pending == 1
         pipeline = ThreatAnalysisPipeline(config, mock_mm)
         caplog.set_level(
             logging.WARNING, logger="agent_ssas.core.framework.analysis_pipeline.pipeline"

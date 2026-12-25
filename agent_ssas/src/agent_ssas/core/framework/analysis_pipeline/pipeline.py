@@ -12,11 +12,12 @@ ThreatAnalysisPipeline 从检测模块管理器查询订阅列表,
   有风险的报告由后台任务写入主库 alerts 表(告警落库不受同步返回影响)。
   建模+分析的执行位置由 module.yaml 的 detection_execution 决定:
   event_loop(默认)在事件循环线程上直接执行;worker_thread 则提交到
-  该模块独占的工作线程执行,并受 notify_max_pending 上限约束。
+  该模块独占的工作线程执行,并受 max_pending 上限约束。
 - auth 模式:同步检测,report_event 必须等待该模块的检测结果完成后才能返回。
   建模+分析始终在该模块独占的工作线程上执行,因此 AgentSSASConfig.auth_timeout
   (默认 2 秒)始终生效:等待上界为当前正在执行的一个分析 + 自身分析;
-  超时则按该模块的 auth_timeout_policy(默认 allow)生成默认报告,不阻断业务。
+  超时则按该模块的 auth_timeout_policy(默认 allow)生成默认报告,不阻断业务;
+  该模块 auth 待处理数达到 max_pending 时不再入队,立即按同一默认策略返回。
   含 auth 订阅的模块必须声明 detection_execution: worker_thread(否则加载时
   抛 ValueError),使其 notify 与 auth 两条路径同在该模块工作线程执行,
   插件实例不会被事件循环线程与工作线程并发调用。
@@ -28,8 +29,10 @@ ThreatAnalysisPipeline 从检测模块管理器查询订阅列表,
   trace.trace_id、event_id 中第一个非空字符串;
 - 不同会话之间 auth 任务优先于其他会话的 notify 任务(auth 可越过其他会话
   排队的 notify,但不能越过同会话更早的任务);
-- notify 待处理任务数(排队 + 执行中)按模块计入 notify_max_pending 上限,
-  达到上限时跳过该次分析;auth 不设上限。
+- notify 与 auth 待处理任务数(排队 + 执行中)按模块各自计数,共用 max_pending
+  上限(不合并计数,notify 占满不会误伤有队列优先级的 auth):
+  notify 达限时跳过该次分析;auth 达限时不再入队,立即按 auth_timeout_policy
+  返回默认报告。
 """
 
 from __future__ import annotations
@@ -107,8 +110,9 @@ class ThreatAnalysisPipeline:
         self._background_tasks: set[asyncio.Task[Any]] = set()
         # 每个检测模块独占的分析工作线程(按模块名懒创建)
         self._workers: dict[str, ModuleWorker] = {}
-        # 各模块 notify 模式待处理任务数(排队 + 执行中),用于 notify_max_pending 限流
-        self._notify_pending: dict[str, int] = {}
+        # 各模块待处理任务数(排队 + 执行中),外层键为模块名、内层键为订阅模式
+        # (notify / auth),两者各自计数、共用 max_pending 上限
+        self._pending: dict[str, dict[str, int]] = {}
 
     def _worker_for(self, module_name: str) -> ModuleWorker:
         """获取检测模块独占的工作线程,不存在时懒创建。
@@ -304,11 +308,12 @@ class ThreatAnalysisPipeline:
         - notify 订阅者:后台异步执行(不等待结果),后台任务完成后
           有风险的报告统一写入主库 alerts 表。分析在事件循环线程还是
           模块工作线程执行由模块的 detection_execution 决定,工作线程模式下
-          待处理数达到 notify_max_pending 的模块本次跳过分析。
+          待处理数达到 max_pending 的模块本次跳过分析。
         - auth 订阅者:同步等待结果,聚合为 RiskAssessment 返回,
           有风险的报告同样写入主库 alerts 表。分析始终在模块工作线程执行,
           auth_timeout 始终生效(每个模块的等待上界 = 当前正在执行的一个分析 +
-          自身分析;各模块并行等待,不逐个累加)。
+          自身分析;各模块并行等待,不逐个累加);该模块 auth 待处理数达到
+          max_pending 时不再入队,立即按 auth_timeout_policy 返回默认报告。
         - 全 notify 时返回无风险 RiskAssessment(检测在后台异步进行)。
 
         工作线程内同一会话(路由键)严格 FIFO,跨会话 auth 优先于 notify。
@@ -364,7 +369,7 @@ class ThreatAnalysisPipeline:
         """执行一组 notify 订阅模块的流水线,完成后统一告警落库。
 
         notify 建模+分析的执行位置由各模块的 detection_execution 决定:
-        worker_thread 时提交到模块工作线程(按 notify_max_pending 限流),
+        worker_thread 时提交到模块工作线程(按 max_pending 限流),
         否则在事件循环线程上直接执行。
 
         Args:
@@ -485,6 +490,8 @@ class ThreatAnalysisPipeline:
         始终生效:每个模块的等待上界为该模块当前正在执行的一个分析 +
         自身的分析。超时后按模块的 auth_timeout_policy(默认 allow)生成默认
         报告,被取消的分析若仍在排队则不再执行,正在执行的则允许跑完(结果丢弃)。
+        该模块 auth 待处理数(排队 + 执行中)达到 max_pending 时不再入队,
+        直接按同一默认策略返回,不等待工作线程。
 
         Args:
             module_names: auth 模式检测模块名列表。
@@ -523,10 +530,11 @@ class ThreatAnalysisPipeline:
         module_name: str,
         event_desc: dict[str, Any],
     ) -> dict[str, Any]:
-        """根据检测模块的 auth_timeout_policy 生成超时默认报告。
+        """根据检测模块的 auth_timeout_policy 生成默认报告。
 
         从 module.yaml 的 auth_timeout_policy 字段读取策略(默认 allow),
-        生成对应的威胁分析报告。
+        生成对应的威胁分析报告。auth 超时与 auth 待处理数达到 max_pending
+        两种情况均使用该默认报告。
 
         Args:
             module_name: 检测模块名。
@@ -590,10 +598,14 @@ class ThreatAnalysisPipeline:
         - "loop":在事件循环线程上直接同步调用(默认,兼容直接调用方);
         - "notify":notify 模式。模块 detection_execution 为 worker_thread 时
           提交到该模块独占的工作线程(按会话路由键 FIFO、跨会话 auth 优先),
-          该模块 notify 待处理数(排队 + 执行中)达到 notify_max_pending 时
+          该模块 notify 待处理数(排队 + 执行中)达到 max_pending 时
           跳过本次分析;否则与 "loop" 相同;
-        - "auth":auth 模式,始终提交到该模块独占的工作线程,不设上限,
-          保证 asyncio.wait_for 的 auth_timeout 定时器能够触发。
+        - "auth":auth 模式,始终提交到该模块独占的工作线程,
+          保证 asyncio.wait_for 的 auth_timeout 定时器能够触发;
+          该模块 auth 待处理数达到 max_pending 时不再入队,立即返回默认报告。
+        notify 与 auth 按模块各自计数、共用 max_pending 上限;名额在 finally
+        中释放,超时取消的 auth 任务同样释放(其已开始的分析在工作线程继续
+        跑完,结果丢弃)。
         任一步骤异常时记录日志并跳过该模块,不影响其他模块的执行。
         建模或分析失败时返回 None;存储或呈现失败时仍返回已产出的报告。
         模块启用 report_only_risks 时,无风险报告仍用于聚合,
@@ -605,7 +617,8 @@ class ThreatAnalysisPipeline:
             execution: 建模 + 分析的执行方式,取值 "loop" / "notify" / "auth"。
 
         Returns:
-            威胁分析报告(简化格式);建模或分析失败时返回 None。
+            威胁分析报告(简化格式);建模或分析失败时返回 None;
+            auth 待处理数达限时返回按 auth_timeout_policy 生成的默认报告。
         """
         module = self._module_manager.get_module(module_name)
         if module is None:
@@ -613,15 +626,24 @@ class ThreatAnalysisPipeline:
             return None
 
         # 数据建模 + 威胁分析:按执行方式选择在事件循环线程直接调用,
-        # 或提交到模块独占的工作线程
-        if execution == EXECUTION_AUTH:
-            outcome = await self._analyze_on_worker(
-                module_name, module, event_desc, PRIORITY_AUTH
-            )
-        elif execution == EXECUTION_NOTIFY and self._module_uses_worker_thread(module):
-            pending = self._notify_pending.get(module_name, 0)
-            max_pending = self._config.notify_max_pending
+        # 或提交到模块独占的工作线程(auth 一律走工作线程,notify 由模块决定)
+        if execution == EXECUTION_AUTH or self._module_uses_worker_thread(module):
+            # execution 取值即订阅模式名(notify / auth),直接作为计数键
+            counters = self._pending.setdefault(module_name, {})
+            pending = counters.get(execution, 0)
+            max_pending = self._config.max_pending
             if pending >= max_pending:
+                # notify 与 auth 各自计数、共用上限:notify 达限时跳过本次分析;
+                # auth 达限时不再入队,立即按 auth_timeout_policy 返回默认报告
+                if execution == EXECUTION_AUTH:
+                    logger.warning(
+                        "auth 待处理任务已达上限,按默认策略返回: "
+                        "module_name=%s pending=%s max=%s",
+                        module_name,
+                        pending,
+                        max_pending,
+                    )
+                    return self._make_timeout_report(module_name, event_desc)
                 logger.warning(
                     "notify 待处理任务已达上限,跳过分析: module_name=%s pending=%s max=%s",
                     module_name,
@@ -629,13 +651,14 @@ class ThreatAnalysisPipeline:
                     max_pending,
                 )
                 return None
-            self._notify_pending[module_name] = pending + 1
+            counters[execution] = pending + 1
+            priority = PRIORITY_AUTH if execution == EXECUTION_AUTH else PRIORITY_NOTIFY
             try:
                 outcome = await self._analyze_on_worker(
-                    module_name, module, event_desc, PRIORITY_NOTIFY
+                    module_name, module, event_desc, priority
                 )
             finally:
-                self._notify_pending[module_name] -= 1
+                counters[execution] -= 1
         else:
             outcome = self._build_and_analyze(module_name, module, event_desc)
 
