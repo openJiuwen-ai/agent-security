@@ -58,17 +58,22 @@ _INLINE_OPTS = r"(?:\s+(?:-[A-Za-z]+|--eval))??"
 # 命令文本上限，防超长输入拖垮主循环（对照 #89 的 10KB 设计）。
 _MAX_COMMAND_LEN = 10 * 1024
 
-# 模块级预编译：形态一（带引号，同种引号闭合，DOTALL 支持多行代码体）。
+# 模块级预编译：形态一（带引号，同种引号闭合，DOTALL 支持多行代码体；
+# 体 ``(?:\\.|(?!\1).)*`` 跳过反斜杠转义序列，代码体内的 ``\"`` 不会提前闭合）。
 _QUOTED_RE = re.compile(
-    rf"(?is){_INTERPRETERS}{_INLINE_OPTS}\s+(?:-[ce]\s+|--eval\s+)(['\"])(.*?)\1"
+    rf"(?is){_INTERPRETERS}{_INLINE_OPTS}\s+(?:-[ce]\s+|--eval\s+)(['\"])((?:\\.|(?!\1).)*)\1"
 )
 # 模块级预编译：形态二（无引号，截到行/管道/分号边界）。
 _UNQUOTED_RE = re.compile(
     rf"(?i){_INTERPRETERS}{_INLINE_OPTS}\s+(?:-[ce]\s+|--eval\s+)([^\n|;]+)"
 )
-# 模块级预编译：heredoc（定界符配对提取代码体）。
+# 模块级预编译：heredoc（定界符配对提取代码体）。命令名限定为解释器
+# （与 _INTERPRETERS 同口径，含路径前缀），`cat <<EOF` 等数据写入不误判；
+# 解释器与 << 之间允许次要选项（python3 - <<'EOF' / python -u - <<'EOF'）。
 _HEREDOC_RE = re.compile(
-    r"(?is)(?:^|[\s;&|])[\w./-]+\s*(?:<<|<<-)\s*['\"]?(\w+)['\"]?[^\n]*\n(.*?)\n\1(?:\s|$)"
+    r"(?is)(?:^|[\s;&|])(?:\b(?:python(?:[23]|[0-9][0-9.]*)?|py|node(?:js)?|bash|sh|zsh|dash|ksh)"
+    r"|/usr/bin/(?:bash|sh|zsh|dash|ksh))\b(?:\s+(?:-[A-Za-z]*))*"
+    r"\s*(?:<<|<<-)\s*['\"]?(\w+)['\"]?[^\n]*\n(.*?)\n\1(?:\s|$)"
 )
 
 
@@ -130,9 +135,12 @@ class InlineDangerComponent:
         self._mode: str = "ask"
 
     def active(self) -> bool:
+        """True when content_guard was explicitly enabled."""
+
         return self._enabled
 
     def configure(self, config: Mapping[str, object]) -> None:
+        """Read ``content_guard``; absent section keeps the component off."""
         if not isinstance(config, Mapping):
             raise TypeError("Engine configuration must be a mapping")
         section = config.get("content_guard")
@@ -164,6 +172,8 @@ class InlineDangerComponent:
         *,
         route: RouteContext | None = None,
     ) -> PermissionResult | None:
+        """Judge one candidate with the inline danger scan result."""
+
         del tool_name
         if not self._enabled:
             return None

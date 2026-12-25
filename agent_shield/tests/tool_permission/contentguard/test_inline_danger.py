@@ -58,10 +58,20 @@ def _check(command: str, *, tool: str = "bash", config: dict | None = None, **ex
         # 形态二：无引号。
         ("python -c __import__('os').system('id')", True),
         ("python -c print('hi')", False),
-        # 形态三：heredoc。
+        # 形态三：heredoc（命令名限定解释器；数据写入类命令不误判）。
         ("bash <<'EOF'\nimport os\nos.system('id')\nEOF", True),
         ("python <<'PYEOF'\nexec('1')\nPYEOF", True),
         ("python3 - <<'EOF'\nimport os\nos.system('id')\nEOF", True),
+        ("python3 -u - <<'EOF'\nexec('1')\nEOF", True),
+        ("sh <<'EOF'\nrm -rf /\nEOF", True),
+        ("/usr/bin/bash <<EOF\nimport os; os.system('id')\nEOF", True),
+        ("zsh <<-EOF\neval $(echo id)\nEOF", True),
+        # 普通数据命令接收含危险文本的 heredoc 不误判（maxmadmax 评审）。
+        ("cat > README.md <<'EOF'\nimport os\nos.system('id')\nEOF", False),
+        ("cat <<'EOF'\nexec('1')\nEOF", False),
+        ("cp <<EOF\ndel /f x\nEOF", False),
+        ("grep -rn TODO . <<'EOF'\nimport os\nEOF", False),
+        ("tar -xzf a.tgz <<EOF\nimport os\nEOF", False),
         # 良性内联不命中。
         ('python -c "print(\'hi\')"', False),
         ("python -c 'print(1+1)'", False),
@@ -75,6 +85,10 @@ def _check(command: str, *, tool: str = "bash", config: dict | None = None, **ex
         ('node -e "require(\'path\').join(\'/etc\', \'hosts\')"', False),
         # 文件名尾缀不是解释器（词边界）。
         ('python -c "print(\'deploy.py -c done\')"', False),
+        # 代码体内的转义引号不提前闭合（mulderlover 评审）。
+        ('python -c "print(\\"hi\\"); __import__(\'os\').system(\'id\')"', True),
+        ("python -c 'print(\\'hi\\'); __import__(\"os\").system(\"id\")'", True),
+        ('python -c "print(\\"hi\\")"', False),
     ],
 )
 def test_scan_inline_danger(command: str, dangerous: bool) -> None:
