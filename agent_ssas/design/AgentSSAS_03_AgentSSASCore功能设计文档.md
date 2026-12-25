@@ -1522,16 +1522,12 @@ class ThreatAnalysisPipeline:
     # 内部持有: _config, _module_manager, _storage(主库 SQLiteStore,告警落库用),
     #           _presentation(AgentSSASThreatLog)
     #           _background_tasks(set[asyncio.Task]) 保存 notify 模式后台 task 引用, 防止被 GC 回收
-    #           _workers(dict[str, ModuleWorker]) 每个检测模块独占的分析工作线程(懒创建, 线程名 ssas-analysis-{module})
-    #           _pending(dict[str, dict[str, int]]) 各模块待处理任务数(排队 + 执行中), 按订阅模式(notify/auth)分别计数, 共用 max_pending 上限
 
     async def run(self, unified: UnifiedEvent) -> RiskAssessment:
         """执行事件的全流水线，返回聚合后的 RiskAssessment。"""
-
-    async def close(self) -> None:
-        """关闭全部模块工作线程(幂等):排队任务取消,正在执行的分析跑完后线程退出。
-        AgentSSASBackend.close() 会调用本方法。"""
 ```
+
+补充说明：流水线内部按检测模块懒创建独占工作线程（线程名 `ssas-analysis-{module}`），并按"模块 + 订阅模式（notify / auth）"分别统计待处理任务数（排队 + 执行中），两者共用 `max_pending` 上限。`close()` 幂等，取消排队任务、等待正在执行的分析跑完后退出线程，由 `AgentSSASBackend.close()` 调用。
 
 **`run` 流程伪代码**：
 
@@ -1581,44 +1577,36 @@ _run_auth_subs_pipeline(module_names, event_desc):
     return reports
 
 
-# 模块内"建模 + 分析"的执行位置(execution 决定), 存储/呈现仍在事件循环线程 await
-_run_module_pipeline(module_name, event_desc, execution):
-    module = _module_manager.get_module(module_name)
-    use_worker = execution == "auth" or module.config.detection_execution == "worker_thread"
-    if use_worker:
-        # auth 一律走工作线程(优先级 0), 等待期间事件循环可调度, 因此 wait_for 的 auth_timeout 定时器能够触发;
-        # notify 仅在模块声明 worker_thread 时走工作线程(优先级 1)
-        # notify 与 auth 按模块各自计数(排队 + 执行中), 共用 max_pending 上限; execution 取值即计数键
-        mode = execution                                   # "notify" / "auth"
-        if _pending[module_name][mode] >= _config.max_pending:
-            if mode == "auth":
-                log_warning("auth 待处理任务已达上限, 按默认策略返回")
-                return _make_timeout_report(module_name, event_desc)   # 按 auth_timeout_policy 生成默认报告, 不入队
-            log_warning("notify 待处理任务已达上限, 跳过分析"); return None
-        _pending[module_name][mode] += 1
-        try:
-            outcome = await _analyze_on_worker(module_name, module, event_desc,
-                                               priority=AUTH if mode == "auth" else NOTIFY)
-        finally:
-            _pending[module_name][mode] -= 1
-    else:
-        outcome = _build_and_analyze(module_name, module, event_desc)   # 事件循环线程直接同步调用
-    stage, _model_data, report = outcome
-    if stage != "ok": return None                                 # 建模/分析失败, 日志已记录
-    ...                                                           # 报告丰富 → 存储 → 呈现(同前)
+# 单个模块的流水线：决定建模 + 分析在哪里执行，再进入报告丰富 → 存储 → 呈现
+run_module_pipeline(module_name, event_desc, execution):
+    若 execution 为 auth，或模块声明 detection_execution 为 worker_thread:
+        # auth 一律走模块工作线程；notify 仅在模块声明 worker_thread 时走工作线程
+        # notify 与 auth 按模块各自计数（排队 + 执行中），共用 max_pending 上限
+        mode = execution 对应的订阅模式（notify / auth）
+        若 该模块 mode 待处理数 ≥ max_pending:
+            若 mode 为 auth:
+                记录 warning；不入队
+                返回 按模块 auth_timeout_policy 生成的默认报告
+            否则:
+                记录 warning；返回 空（跳过本次分析）
+        该模块 mode 待处理数 + 1
+        尝试: 把「建模 + 分析」提交到该模块工作线程并等待结果（auth 优先级 0，notify 优先级 1）
+        最终: 该模块 mode 待处理数 - 1（超时取消的 auth 任务同样释放名额）
+    否则:
+        在事件循环线程直接同步执行「建模 + 分析」
+    若 建模或分析失败: 返回 空（日志已记录）
+    后续: 报告丰富 → 存储 → 呈现（同前）
 
-# 工作线程执行:把同步的 build_model + analyze 提交到模块独占线程并等待结果
-_build_and_analyze(module_name, module, event_desc):               # 同步函数, 绝不抛异常
-    model_data = module.modeler.build_model(event_desc)             # 同步契约
-    report     = module.analyzer.analyze(model_data)                # 同步契约
-    return ("ok", model_data, report)
+# 工作线程内：同一任务、同一线程顺序执行，同步调用，绝不抛异常
+build_and_analyze(module_name, event_desc):
+    建模数据 = 建模插件.build_model(event_desc)
+    报告 = 分析插件.analyze(建模数据)
+    返回 (成功状态, 建模数据, 报告)
 
-_analyze_on_worker(module_name, module, event_desc, priority):
-    cf = _worker_for(module_name).submit(_routing_key(event_desc),   # session_id → trace_id → event_id
-                                         priority, _build_and_analyze,
-                                         module_name, module, event_desc)
-    ok, value = await asyncio.wrap_future(cf)                        # 工作线程不向 Future 抛异常, 以 (ok, value) 返回
-    return value if ok else ("worker_error", None, None)
+# 工作线程调度
+analyze_on_worker(module_name, event_desc, priority):
+    按路由键（session_id → trace_id → event_id）与优先级把 build_and_analyze 提交到该模块独占线程
+    等待结果：工作线程不向 Future 抛异常，失败时按 worker_error 处理
 ```
 
 ---
@@ -1747,12 +1735,7 @@ class DataModelerPlugin(Protocol):
     name: str
     model_type: str  # 建模数据类型标识，与威胁分析插件的 expected_model_type 匹配
 
-    def build_model(self, event_desc: dict[str, Any]) -> Any:
-        """构建建模数据（同步函数）。
-
-        执行位置由流水线决定（事件循环线程或模块工作线程；auth 模式必然在工作线程），
-        在工作线程执行时不得使用 asyncio 对象，需要 I/O 时使用阻塞调用。
-        """
+    def build_model(self, event_desc: dict[str, Any]) -> Any: ...
 ```
 
 `build_model` 是普通同步函数（不再是 `async def`）。流水线可能在不同线程上调用它：`detection_execution: event_loop`（默认）时在事件循环线程直接调用；`worker_thread` 或 auth 模式时在该模块独占的工作线程上调用。插件实现不应假设自己运行在事件循环线程，也不应创建或等待 asyncio 对象。
@@ -1839,12 +1822,7 @@ class ThreatAnalyzerPlugin(Protocol):
     name: str
     expected_model_type: str  # 与建模插件的 model_type 匹配
 
-    def analyze(self, model_data: Any) -> dict[str, Any]:
-        """分析建模数据并返回威胁分析报告（同步函数）。
-
-        执行位置由流水线决定（事件循环线程或模块工作线程；auth 模式必然在工作线程），
-        在工作线程执行时不得使用 asyncio 对象，需要 I/O 时使用阻塞调用。
-        """
+    def analyze(self, model_data: Any) -> dict[str, Any]: ...
 ```
 
 与 `build_model` 相同，`analyze` 是普通同步函数（不再是 `async def`）。由于 auth 模式的分析一律在模块工作线程执行，需要阻塞等待外部 SDK 的插件（如 `tool_return_injection`）应通过 `module.yaml` 的 `detection_execution: worker_thread` 让 notify 路径也在工作线程执行，避免在事件循环线程上阻塞。
