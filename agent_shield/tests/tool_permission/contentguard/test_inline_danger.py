@@ -100,6 +100,26 @@ def test_overlong_command_hits() -> None:
     assert scan_inline_danger("python -c \"" + "a" * (10 * 1024 + 1) + "\"") is not None
 
 
+def test_quoted_body_no_catastrophic_backtracking() -> None:
+    """引号提取分支互斥：未闭合引号 + 连续转义的最坏输入线性失败（maxmadmax 评审）。"""
+
+    import time
+
+    worst_cases = [
+        # 未闭合双引号 + 连续反斜杠（分支重叠回溯的最坏形态）。
+        'python -c "' + "\\\\" * 300,
+        # 未闭合引号 + 连续转义序列交替。
+        "python -c '" + ("\\x" * 1500),
+        # 大量未闭合引号段。
+        ('node -e "' + "\\\\" * 100 + "; ") * 30,
+    ]
+    for command in worst_cases:
+        t0 = time.perf_counter()
+        assert scan_inline_danger(command) is None, command[:40]
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.5, f"worst case took {elapsed * 1000:.0f}ms: {command[:40]}"
+
+
 def test_multiline_quoted_body() -> None:
     """带引号形态支持多行代码体（DOTALL）。"""
 
