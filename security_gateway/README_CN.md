@@ -78,15 +78,33 @@ etcd 是 vault 的写权威；不配 `etcd` 就是单机模式。
 
 ### 客户端
 
-`etcd.client` 选择后端。两个后端是互斥的可选 extra，**不会自动回落**：
+`etcd.client` 选择后端。唯一支持的后端是 `etcd3gw` 可选 extra；旧 gRPC `etcd3`
+extra 已移除——上游 etcd3 0.12 的生成代码无法在任何含 CVE 修复的 protobuf
+运行时上加载（CVE-2025-4565、CVE-2026-0994），保留该 extra 会把 protobuf 钉死在
+无修复的 3.x 线：
 
 ```sh
-pip install "security-gateway[etcd3gw]"   # 默认；HTTP/JSON gateway，无 protobuf 依赖
-pip install "security-gateway[etcd3]"     # gRPC；需要 protobuf<4
+pip install "security-gateway[etcd3gw]"   # HTTP/JSON gateway，无 protobuf 依赖
 ```
 
-`etcd3gw` 要求 etcd 开放 `/v3/*` HTTP gateway，且 Python 3.11 以上。选中的后端没装时，
-连接会直接报错，不会静默换另一个。
+`etcd3gw` 要求 etcd 开放 `/v3/*` HTTP gateway，且 Python 3.11 以上。未安装时，
+连接会直接报错。
+
+### 存量 gRPC（`etcd3`）部署的迁移
+
+移除 extra 不会改动运行中的集群，但仍选择 `etcd3` 的配置会在校验阶段被拒绝
+（`platform/config.py` 的 `Config._validate_etcd`），拨号入口（`vault/etcd.py` 的
+`dial_etcd`）也会拒绝旧客户端——即使环境里仍装有旧依赖。未启用 etcd 的单机部署、
+以及已使用默认 `etcd3gw` 的部署不受影响。原地升级步骤：
+
+1. 确认 etcd 服务端已开放 `/v3/*` HTTP/JSON gateway，核对端点协议
+   （`http://` / `https://`）与 TLS / mTLS 配置；若服务端为 gateway 单独配置了监听地址，
+   需把 `etcd.endpoints` 指向该地址。
+2. `pip install "security-gateway[etcd3gw]"`。
+3. 将配置中的 `etcd.client` 改为 `etcd3gw`，或删除该项以采用默认值。
+4. 验证集群读写（执行 `vault.provision` 后，以 etcd 模式打开 vault）。
+5. 移除 extra 声明不会自动卸载已安装的包。用 `pip list` 检查环境中是否残留
+   `etcd3`、`grpcio`、`protobuf<4`，确认无其他组件依赖后移除。
 
 ### 节点身份
 

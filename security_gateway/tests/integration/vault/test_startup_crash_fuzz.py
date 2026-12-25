@@ -8,6 +8,7 @@ deployment uses.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import random
 import secrets
@@ -38,7 +39,9 @@ from security_gateway.vault.clusterdek import Fingerprint
 from security_gateway.vault.certificates import NodeCredentials, PeerTrust
 from security_gateway.vault.etcd import EtcdConfig
 
-from ._etcd import drop_namespace
+from security_gateway.vault.etcdstore.etcd3gw import Etcd3gwKV
+
+from ._etcd import drop_namespace, open_gateway_client
 
 ETCD_ENDPOINT_ENV = "CRED_ROUTER_ETCD_ENDPOINT"
 WORKER = Path(__file__).with_name("_startup_worker.py")
@@ -57,6 +60,10 @@ pytestmark = [
     pytest.mark.skipif(
         not os.environ.get(ETCD_ENDPOINT_ENV),
         reason="a real etcd is needed; set CRED_ROUTER_ETCD_ENDPOINT",
+    ),
+    pytest.mark.skipif(
+        importlib.util.find_spec("etcd3gw") is None,
+        reason="install security-gateway[etcd3gw]",
     ),
 ]
 
@@ -228,10 +235,9 @@ def test_a_random_crash_at_any_recovery_phase(tmp_path):
     and requires the next open to leave a usable store.  The seed and
     phase are in the failure message so a failure can be replayed.
     """
-    import etcd3
+    pytest.importorskip("etcd3gw", reason="install security-gateway[etcd3gw]")
 
     rng = random.Random(BASE_SEED)
-    host, _, port = _endpoint().removeprefix("http://").partition(":")
     for iteration in range(12):
         namespace = "startup-mixed-" + uuid.uuid4().hex[:12]
         cert_a, key_a, pin_a = _identity(tmp_path, "node-a")
@@ -263,9 +269,9 @@ def test_a_random_crash_at_any_recovery_phase(tmp_path):
                     owner.put(_record(100 + i))
                 owner.close()
                 owner = None
-                client = etcd3.Etcd3Client(host=host, port=int(port or 2379))
+                client = open_gateway_client(_endpoint())
                 try:
-                    client.delete(f"/security_gateway/{namespace}/presence/node-b")
+                    Etcd3gwKV(client).delete(f"/security_gateway/{namespace}/presence/node-b")
                 finally:
                     client.close()
             delay = rng.uniform(0.0, 0.3)

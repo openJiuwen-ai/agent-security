@@ -3,11 +3,11 @@
 This is a small file about a small thing, and the small thing broke the
 whole TLS path.
 
-``etcd3.Etcd3Client`` spells its client certificate ``cert_cert`` and
-takes ``ca_cert`` and ``cert_key`` beside it.  Both call sites used to
-pass ``cert`` instead — the name the configuration uses — and the client
-answers that with a ``TypeError`` at construction.  So every deployment
-that configured ``etcd.tls`` failed to start, and with it the entire
+The etcd client spells its client certificate ``cert_cert`` and takes
+``ca_cert`` and ``cert_key`` beside it.  The dialer used to pass ``cert``
+instead — the name the configuration uses — and the client answers that
+with a ``TypeError`` at construction.  So every deployment that
+configured ``etcd.tls`` failed to start, and with it the entire
 multi-node cluster path: in that mode the node's identity *is* its etcd
 client certificate, so TLS is not optional.
 
@@ -21,15 +21,25 @@ narrow and mechanical:
 The check against the signature is the part that matters: it is the only
 one that fails when the client changes, and it fails with the name it
 does not take.
+
+Since the legacy gRPC ``etcd3`` extra was removed (CVE-2025-4565,
+CVE-2026-0994), the vault dials only the ``etcd3gw`` HTTP gateway.  The
+dialer refuses every other ``client`` before it builds a client or a
+TLS temporary file: removing the dependency declaration does not
+uninstall the package an in-place upgrade left behind.
 """
 
 from __future__ import annotations
 
 import sys
 import types
+from typing import Any
 
 import pytest
 
+from security_gateway.vault import etcd as vault_etcd
+from security_gateway.vault.certificates import TransportTLS
+from security_gateway.vault.errors import VaultError
 from security_gateway.vault.etcdstore import tls_client_kwargs
 
 #: The names the client takes its TLS material under.
@@ -123,6 +133,28 @@ def _stub_etcd3() -> types.ModuleType:
     return module
 
 
+class _FakeGatewayClient:
+    """A gateway client that answers the generation seed the dial runs."""
+
+    def __init__(self, **called: Any) -> None:
+        self.called = called
+
+    @staticmethod
+    def transaction(payload: dict[str, Any]) -> dict[str, Any]:
+        return {"succeeded": True, "header": {"revision": 1}}
+
+
+def _gateway_client_factory(built: list[_FakeGatewayClient]) -> Any:
+    """A stand-in for ``build_etcd3gw_client`` that records what it builds."""
+
+    def factory(host: str, port: int, **kwargs: Any) -> _FakeGatewayClient:
+        client = _FakeGatewayClient(host=host, port=port, **kwargs)
+        built.append(client)
+        return client
+
+    return factory
+
+
 def test_the_tls_material_is_named_the_way_the_client_names_it():
     """The helper hands over three names, and they are the client's."""
     kwargs = tls_client_kwargs("ca.pem", "cert.pem", "key.pem")
@@ -152,14 +184,12 @@ def test_the_client_takes_the_names_we_hand_it():
     does not take the name we invented.  Any other failure is the
     connection, which this test does not care about.
     """
-    try:
-        etcd3 = pytest.importorskip("etcd3", reason="the etcd extra is not installed")
-    except TypeError as exc:  # protobuf 6 refuses etcd3's generated descriptors
-        pytest.skip(f"etcd3 cannot import with the installed protobuf: {exc}")
+    pytest.importorskip("etcd3gw", reason="install security-gateway[etcd3gw]")
+    from etcd3gw.client import Etcd3Client
 
     kwargs = tls_client_kwargs("ca.pem", "cert.pem", "key.pem")
     try:
-        etcd3.Etcd3Client(host="127.0.0.1", port=1, **kwargs)
+        Etcd3Client(host="127.0.0.1", port=1, **kwargs)
     except TypeError as exc:
         pytest.fail(f"the etcd client does not take {sorted(kwargs)}: {exc}")
     except Exception:
@@ -167,13 +197,56 @@ def test_the_client_takes_the_names_we_hand_it():
         pass
 
 
+def test_a_config_that_names_no_client_dials_the_gateway(monkeypatch):
+    """A config that names no client dials the etcd3gw HTTP gateway."""
+    from security_gateway.vault.etcdstore import etcd3gw as etcd3gw_module
+
+    built: list[_FakeGatewayClient] = []
+    monkeypatch.setattr(
+        etcd3gw_module, "build_etcd3gw_client", _gateway_client_factory(built)
+    )
+
+    authority = vault_etcd.dial_etcd(
+        vault_etcd.EtcdConfig(endpoints=("127.0.0.1:2379",), namespace="kwargcheck")
+    )
+    try:
+        assert len(built) == 1
+        assert built[0].called["host"] == "127.0.0.1"
+        assert built[0].called["port"] == 2379
+    finally:
+        authority.close()
+
+
+def test_an_explicit_gateway_client_is_accepted(monkeypatch):
+    """``client="etcd3gw"`` dials the gateway it names."""
+    from security_gateway.vault.etcdstore import etcd3gw as etcd3gw_module
+
+    built: list[_FakeGatewayClient] = []
+    monkeypatch.setattr(
+        etcd3gw_module, "build_etcd3gw_client", _gateway_client_factory(built)
+    )
+
+    authority = vault_etcd.dial_etcd(
+        vault_etcd.EtcdConfig(
+            endpoints=("127.0.0.1:2379",),
+            client="etcd3gw",
+            namespace="kwargcheck",
+        )
+    )
+    try:
+        assert len(built) == 1
+    finally:
+        authority.close()
+
+
 def test_the_vault_hands_the_client_names_it_takes(monkeypatch):
     """The vault's own dialer passes the client's names."""
-    from security_gateway.vault import etcd as vault_etcd
+    from security_gateway.vault.etcdstore import etcd3gw as etcd3gw_module
 
-    monkeypatch.setitem(sys.modules, "etcd3", _stub_etcd3())
-
-    from security_gateway.vault.certificates import TransportTLS
+    built: list[_FakeGatewayClient] = []
+    monkeypatch.setattr(
+        etcd3gw_module, "build_etcd3gw_client", _gateway_client_factory(built)
+    )
 
     tls = TransportTLS(
         server_ca_file="ca.pem",
@@ -183,16 +256,45 @@ def test_the_vault_hands_the_client_names_it_takes(monkeypatch):
     authority = vault_etcd.dial_etcd(
         vault_etcd.EtcdConfig(
             endpoints=("127.0.0.1:2379",),
-            client="etcd3",
+            client="etcd3gw",
             namespace="kwargcheck",
             tls=tls,
         )
     )
     try:
-        client = getattr(authority, "_client")
-        called = getattr(client, "_client_at")(0).called
-        assert called["ca_cert"] == "ca.pem"
-        assert called["cert_cert"] == "cert.pem"
-        assert called["cert_key"] == "key.pem"
+        assert built[0].called["ca_cert"] == "ca.pem"
+        assert built[0].called["cert_cert"] == "cert.pem"
+        assert built[0].called["cert_key"] == "key.pem"
     finally:
         authority.close()
+
+
+def test_the_legacy_grpc_client_is_refused(monkeypatch):
+    """``client="etcd3"`` is refused even with the old extra importable.
+
+    Removing the dependency declaration does not uninstall the package
+    an in-place upgrade left behind, so the dialer itself must reject
+    the backend, before any client or TLS temporary file is built.
+    """
+    monkeypatch.setitem(sys.modules, "etcd3", _stub_etcd3())
+
+    with pytest.raises(VaultError, match="etcd3gw"):
+        vault_etcd.dial_etcd(
+            vault_etcd.EtcdConfig(
+                endpoints=("127.0.0.1:2379",),
+                client="etcd3",
+                namespace="kwargcheck",
+            )
+        )
+
+
+def test_an_unknown_client_is_refused():
+    """A client the dialer has never heard of is refused, not guessed."""
+    with pytest.raises(VaultError, match="etcd3gw"):
+        vault_etcd.dial_etcd(
+            vault_etcd.EtcdConfig(
+                endpoints=("127.0.0.1:2379",),
+                client="grpc",
+                namespace="kwargcheck",
+            )
+        )

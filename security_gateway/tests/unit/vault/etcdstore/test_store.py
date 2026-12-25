@@ -466,5 +466,5 @@ def test_building_the_client_without_etcd3_says_so(monkeypatch) -> None:
     # The extra is blocked outright, so the test says the same thing
     # whether or not the environment happens to have it installed.
     monkeypatch.setitem(sys.modules, "etcd3", None)
-    with pytest.raises(ImportError, match="optional extra"):
+    with pytest.raises(ImportError, match=r"removed.*security-gateway\[etcd3gw\]"):
         build_etcd_client()
