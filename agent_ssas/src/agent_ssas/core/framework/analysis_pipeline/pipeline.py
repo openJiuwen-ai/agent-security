@@ -300,7 +300,8 @@ class ThreatAnalysisPipeline:
           待处理数达到 notify_max_pending 的模块本次跳过分析。
         - auth 订阅者:同步等待结果,聚合为 RiskAssessment 返回,
           有风险的报告同样写入主库 alerts 表。分析始终在模块工作线程执行,
-          auth_timeout 始终生效(等待上界 = 当前正在执行的一个分析 + 自身分析)。
+          auth_timeout 始终生效(每个模块的等待上界 = 当前正在执行的一个分析 +
+          自身分析;各模块并行等待,不逐个累加)。
         - 全 notify 时返回无风险 RiskAssessment(检测在后台异步进行)。
 
         工作线程内同一会话(路由键)严格 FIFO,跨会话 auth 优先于 notify。
@@ -439,7 +440,12 @@ class ThreatAnalysisPipeline:
     ) -> list[dict[str, Any]]:
         """执行一组订阅模块的流水线,返回报告列表。
 
-        遍历每个模块执行建模→分析→存储→呈现,收集非 None 的报告。
+        各模块并发执行建模→分析→存储→呈现:子任务按 module_names 顺序调度,
+        首次挂起前即完成分析任务的提交(工作线程模式提交到各自模块线程),
+        因此同一事件内各模块按顺序提交、慢模块不推迟其他模块开始分析;
+        同一会话先后到达的事件,其后台任务也按到达顺序调度,各模块接收
+        分析任务的顺序与事件到达顺序一致(工作线程的会话内 FIFO 以此为前提)。
+        随后统一等待汇总,收集非 None 的报告。
         execution 透传给 _run_module_pipeline,决定建模+分析的执行位置。
 
         Args:
@@ -450,14 +456,14 @@ class ThreatAnalysisPipeline:
         Returns:
             威胁分析报告列表(跳过失败模块)。
         """
-        reports: list[dict[str, Any]] = []
-        for module_name in module_names:
-            report = await self._run_module_pipeline(
-                module_name, event_desc, execution=execution
-            )
-            if report is not None:
-                reports.append(report)
-        return reports
+        results = await asyncio.gather(
+            *(
+                self._run_module_pipeline(name, event_desc, execution=execution)
+                for name in module_names
+            ),
+            return_exceptions=True,
+        )
+        return [report for report in results if isinstance(report, dict)]
 
     async def _run_auth_subs_pipeline(
         self,
@@ -466,11 +472,12 @@ class ThreatAnalysisPipeline:
     ) -> list[dict[str, Any]]:
         """执行 auth 模式订阅模块的流水线(含超时控制),返回报告列表。
 
-        对每个 auth 模块使用 asyncio.wait_for 控制超时。分析始终提交到
-        模块工作线程执行,事件循环不被阻塞,因此超时定时器始终生效:
-        等待上界为该模块当前正在执行的一个分析 + 自身的分析。
-        超时后按模块的 auth_timeout_policy(默认 allow)生成默认报告,
-        被取消的分析若仍在排队则不再执行,正在执行的则允许跑完(结果丢弃)。
+        各 auth 模块并发提交并各自等待,对每个模块使用 asyncio.wait_for 控制
+        超时:模块之间不逐个累加等待,总等待上界为单个模块的上界。
+        分析始终提交到模块工作线程执行,事件循环不被阻塞,因此超时定时器
+        始终生效:每个模块的等待上界为该模块当前正在执行的一个分析 +
+        自身的分析。超时后按模块的 auth_timeout_policy(默认 allow)生成默认
+        报告,被取消的分析若仍在排队则不再执行,正在执行的则允许跑完(结果丢弃)。
 
         Args:
             module_names: auth 模式检测模块名列表。
@@ -479,18 +486,16 @@ class ThreatAnalysisPipeline:
         Returns:
             威胁分析报告列表(含超时后生成的默认报告)。
         """
-        reports: list[dict[str, Any]] = []
         timeout = self._config.auth_timeout
-        for module_name in module_names:
+
+        async def _run_with_timeout(module_name: str) -> dict[str, Any] | None:
             try:
-                report = await asyncio.wait_for(
+                return await asyncio.wait_for(
                     self._run_module_pipeline(
                         module_name, event_desc, execution=EXECUTION_AUTH
                     ),
                     timeout=timeout,
                 )
-                if report is not None:
-                    reports.append(report)
             except TimeoutError:
                 logger.warning(
                     "auth 模式检测超时,按默认策略返回: "
@@ -498,12 +503,13 @@ class ThreatAnalysisPipeline:
                     module_name,
                     timeout,
                 )
-                report = self._make_timeout_report(
-                    module_name, event_desc
-                )
-                if report is not None:
-                    reports.append(report)
-        return reports
+                return self._make_timeout_report(module_name, event_desc)
+
+        results = await asyncio.gather(
+            *(_run_with_timeout(module_name) for module_name in module_names),
+            return_exceptions=True,
+        )
+        return [report for report in results if isinstance(report, dict)]
 
     def _make_timeout_report(
         self,

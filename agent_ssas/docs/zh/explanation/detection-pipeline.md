@@ -105,6 +105,7 @@ flowchart TB
 - **auth 超时兜底**（`AgentSSASConfig.auth_timeout` 默认 2.0 秒）：超时的 auth 模块按其 module.yaml 的 `auth_timeout_policy` 生成默认报告——`allow`（默认）产出无风险报告（`risk_level=safe`，`recommended_actions=["log"]`），`reject` 产出高风险报告（`risk_level=high`，`risk_score=75.0`，`recommended_actions=["block"]`）。也就是说**超时本身也被建模为一种检测结果**，而不是异常。auth 分析一律在模块工作线程执行，所以该超时对所有 auth 模块真实生效：等待上界是"该模块当前正在执行的一个分析 + 自身分析"；超时后工作线程继续跑完但结果丢弃。
 - **"后台异步"不等于"不占用事件循环"**：notify 的 `asyncio.create_task` 只是让 `report_event` 不等待结果；建模与分析本身默认在事件循环线程同步执行，会占住事件循环。需要避免占用事件循环的模块（当前 `agent_moss` 与 `tool_return_injection`）在 module.yaml 中声明 `detection_execution: worker_thread`，分析改在该模块独占的工作线程（`ssas-analysis-<模块名>`）上执行：同一会话内严格有序，不同会话之间互不阻塞，auth 任务可越过其他会话排队的 notify；待处理数达到 `notify_max_pending`（默认 256）时跳过本次分析并记录 warning。
 - **混合订阅**：同一事件既有 notify 又有 auth 订阅者时，notify 者后台跑、auth 者同步等，返回值只反映 auth 侧。
+- **模块间并行**：同一事件的各订阅模块按订阅顺序并发提交分析任务，再统一等待汇总，慢模块不会推迟其他模块开始分析；同一会话内各模块按事件到达顺序接收任务。多个 auth 模块并行等待，`report_event` 的等待时间不超过单个模块的上界。
 - **当前内置模块全部是 notify 模式**（agent_moss、security_rail_detection 的 module.yaml 均无 `:auth` 后缀），所以现阶段 `report_event` 实际总是立即返回无风险结果，检测全部在后台完成。auth 是为未来"参与决策的检测模块"预留的执行通道。
 
 ## 聚合策略详解

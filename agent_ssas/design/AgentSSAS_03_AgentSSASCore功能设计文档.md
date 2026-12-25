@@ -930,7 +930,7 @@ subscribed_events:
 检测模块订阅事件时，通过后缀语法区分订阅模式：`tool_input`（默认 notify 模式）、`tool_input:auth`（auth 模式）。两种模式影响 `report_event` 的同步/异步行为：
 
 - **notify 模式**（默认）：异步检测。检测模块不需同步等待结果，`report_event` 不需要等待该模块的检测结果即可返回。适用于事后审计、日志记录等场景。检测仍在后台异步执行（建模→分析→存储→呈现完整流程），威胁日志正常生成，存储正常持久化，只是不影响 `report_event` 返回的 `RiskAssessment`。"后台异步"仅指 `report_event` 不等待，并不代表分析不占用事件循环：建模与分析的执行位置由模块 `module.yaml` 的 `detection_execution` 决定——默认 `event_loop` 在事件循环线程直接执行（会占用事件循环），`worker_thread` 则提交到该模块独占的工作线程执行，不占用事件循环；`worker_thread` 模式受 `notify_max_pending` 背压约束，满时跳过本次分析并记录 warning。
-- **auth 模式**：同步检测。检测模块需要同步等待结果，`report_event` 必须同步等待该模块的检测结果完成后才能返回。适用于需要在工具执行前做出阻断决策的场景（如工具输入内容的安全检查）。auth 分析一律提交到该模块独占的工作线程执行（模块管理器要求含 auth 订阅的模块声明 `detection_execution: worker_thread`，否则加载时抛出 `ValueError`），等待期间事件循环保持可调度，因此 `auth_timeout` 对所有 auth 模块真实生效；超时按模块 `auth_timeout_policy` 处理（默认 `allow` 放行），工作线程继续跑完但结果丢弃。
+- **auth 模式**：同步检测。检测模块需要同步等待结果，`report_event` 必须同步等待该模块的检测结果完成后才能返回。适用于需要在工具执行前做出阻断决策的场景（如工具输入内容的安全检查）。auth 分析一律提交到该模块独占的工作线程执行（模块管理器要求含 auth 订阅的模块声明 `detection_execution: worker_thread`，否则加载时抛出 `ValueError`），等待期间事件循环保持可调度，因此 `auth_timeout` 对所有 auth 模块真实生效；超时按模块 `auth_timeout_policy` 处理（默认 `allow` 放行），工作线程继续跑完但结果丢弃。多个 auth 模块并行提交与等待，总等待上界为单个模块的上界，不逐个累加。
 
 `report_event` 的返回行为由订阅模式决定：
 
@@ -1484,8 +1484,8 @@ flowchart LR
 
 **notify/auth 订阅模式行为**：
 
-- **notify 模式**：异步检测。流水线仍通过 `asyncio.create_task` 调度后台任务、不等待结果。`report_event` 直接返回无风险 `RiskAssessment`（`risk_level=Safe`），检测在后台异步进行。适用于事后审计、日志记录等场景。后台 task 引用保存在 `_background_tasks` 集合中,防止被 GC 回收；task 完成后通过 `add_done_callback` 自动从集合中移除。建模与分析的执行位置由模块 `module.yaml` 的 `detection_execution` 决定：默认 `event_loop` 在事件循环线程直接执行；`worker_thread` 则提交到该模块独占的工作线程（线程名 `ssas-analysis-{module}`）执行，不占用事件循环，并受 `notify_max_pending` 背压约束。当前 `agent_moss` 与 `tool_return_injection` 两个模块已声明 `worker_thread`。
-- **auth 模式**：同步检测。流水线通过 `asyncio.wait_for` 同步等待该模块的检测结果，超时时间为 `AgentSSASConfig.auth_timeout`（默认 2 秒）。`report_event` 必须同步等待所有 auth 模式的检测完成（或超时后按默认策略返回），再聚合为 `RiskAssessment` 返回。适用于需要在工具执行前做出阻断决策的场景（如安全检测事件）。auth 的建模与分析一律提交到该模块独占的工作线程执行（含 auth 订阅的模块必须声明 `detection_execution: worker_thread`，加载时校验），等待期间事件循环保持可调度，`auth_timeout` 对所有 auth 模块真实生效；等待上界为"该模块当前正在执行的一个分析 + 自身分析"。
+- **notify 模式**：异步检测。流水线仍通过 `asyncio.create_task` 调度后台任务、不等待结果。`report_event` 直接返回无风险 `RiskAssessment`（`risk_level=Safe`），检测在后台异步进行。适用于事后审计、日志记录等场景。后台 task 引用保存在 `_background_tasks` 集合中,防止被 GC 回收；task 完成后通过 `add_done_callback` 自动从集合中移除。建模与分析的执行位置由模块 `module.yaml` 的 `detection_execution` 决定：默认 `event_loop` 在事件循环线程直接执行；`worker_thread` 则提交到该模块独占的工作线程（线程名 `ssas-analysis-{module}`）执行，不占用事件循环，并受 `notify_max_pending` 背压约束。当前 `agent_moss` 与 `tool_return_injection` 两个模块已声明 `worker_thread`。同一事件的各订阅模块按订阅顺序并发提交、统一等待汇总，慢模块不推迟其他模块开始分析；同会话内各模块按事件到达顺序接收分析任务。
+- **auth 模式**：同步检测。流水线通过 `asyncio.wait_for` 同步等待该模块的检测结果，超时时间为 `AgentSSASConfig.auth_timeout`（默认 2 秒）。`report_event` 必须同步等待所有 auth 模式的检测完成（或超时后按默认策略返回），再聚合为 `RiskAssessment` 返回。适用于需要在工具执行前做出阻断决策的场景（如安全检测事件）。auth 的建模与分析一律提交到该模块独占的工作线程执行（含 auth 订阅的模块必须声明 `detection_execution: worker_thread`，加载时校验），等待期间事件循环保持可调度，`auth_timeout` 对所有 auth 模块真实生效；等待上界为"该模块当前正在执行的一个分析 + 自身分析"；多个 auth 模块并行等待，总等待不超过单个模块的上界。
 - **auth 超时处理**：如果 auth 订阅者超过 `auth_timeout` 未返回，按该模块的 `auth_timeout_policy`（默认 `allow`）生成默认报告：`allow` 返回无风险报告（`risk_level=Safe`），`reject` 返回高风险报告（`risk_level=High`）。AgentSSASCore 子系统不因检测模块超时而阻断 jiuwenswarm 业务。超时后工作线程继续跑完该分析，但结果丢弃；仍在排队的任务不再执行。
 - **auth 超时的行为变化**：此前分析在事件循环线程同步执行，事件循环被占住导致 `auth_timeout` 实际上无法触发，Rail 会等待完整分析时长；现在超时真实生效。`active_protection` 部署若分析耗时超过 `auth_timeout`，会更多走超时放行路径，需据此调整 `auth_timeout`。
 - **工作线程调度规则**：每个需要工作线程的模块独占一条线程，模块内严格串行（历史完整性由构造保证），模块间互不阻塞。任务按路由键分桶（依次取 `aux_ids.session_id`、`trace.trace_id`、`event_id` 中第一个非空字符串）；同一路由键内严格 FIFO；不同路由键之间 auth 任务（优先级 0）优先于其他会话的 notify 任务（优先级 1）——auth 可以越过其他会话排队的 notify，但不会越过同会话更早的任务。顺序保证按路由键生效；以其他键划分历史的分析器跨键顺序不保证。

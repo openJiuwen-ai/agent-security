@@ -611,6 +611,130 @@ class TestModuleWorkerOffload:
         assert {thread for _, thread in calls} == {"ssas-analysis-m"}
 
     @staticmethod
+    def _make_two_module_mm(
+        analyze_a: Callable[[dict], dict], analyze_b: Callable[[dict], dict]
+    ) -> MagicMock:
+        """构造含模块 a、b(均为 worker_thread 模式)的 mock module_manager,订阅序列由调用方设置。"""
+        modules = {}
+        for name, analyze in (("a", analyze_a), ("b", analyze_b)):
+            module = MagicMock()
+            module.name = name
+            module.config = {"detection_execution": "worker_thread"}
+            module.modeler.build_model = MagicMock(
+                side_effect=lambda desc: {"event_id": desc["event_id"]}
+            )
+            module.analyzer.analyze = analyze
+            modules[name] = module
+        mock_mm = MagicMock()
+        mock_mm.get_module = MagicMock(side_effect=modules.get)
+        mock_mm.get_storage = MagicMock(return_value=None)
+        return mock_mm
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    async def test_submission_order_follows_event_arrival_across_modules(
+        ssas_config: AgentSSASConfig,
+    ) -> None:
+        """验证同会话事件的订阅集合不同时,各模块仍按事件到达顺序接收分析任务。
+
+        e1 订阅 [a, b],e2 只订阅 [b];a 阻塞期间 e2 的任务不得先于 e1 进入 b。
+        """
+        order_a: list[str] = []
+        order_b: list[str] = []
+        started = threading.Event()
+        gate = threading.Event()
+
+        def _analyze_b(model_data: dict) -> dict:
+            order_b.append(model_data["event_id"])
+            return _make_safe_report()
+
+        mock_mm = TestModuleWorkerOffload._make_two_module_mm(
+            TestModuleWorkerOffload._make_blocking_analyze(order_a, started, gate),
+            _analyze_b,
+        )
+        mock_mm.get_subscribers_with_mode = MagicMock(
+            side_effect=[[("a", "notify"), ("b", "notify")], [("b", "notify")]]
+        )
+        pipeline = ThreatAnalysisPipeline(ssas_config, mock_mm)
+        try:
+            await pipeline.run(_make_unified_event(session_id="s1", event_id="e1"))
+            await _wait_threading_event(started)  # e1 的 a 分析正在执行
+            await pipeline.run(_make_unified_event(session_id="s1", event_id="e2"))
+            await asyncio.sleep(0.05)  # e2 的后台任务已运行
+            gate.set()
+            await pipeline.wait_background_tasks()
+        finally:
+            gate.set()
+            await pipeline.close()
+
+        assert order_b == ["e1", "e2"]
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    async def test_slow_module_does_not_delay_other_modules(
+        ssas_config: AgentSSASConfig,
+    ) -> None:
+        """验证慢模块分析未完成时,同一事件的其他订阅模块已立即执行(模块间隔离)。"""
+        order_a: list[str] = []
+        order_b: list[str] = []
+        started = threading.Event()
+        gate = threading.Event()
+
+        def _analyze_b(model_data: dict) -> dict:
+            order_b.append(model_data["event_id"])
+            return _make_safe_report()
+
+        mock_mm = TestModuleWorkerOffload._make_two_module_mm(
+            TestModuleWorkerOffload._make_blocking_analyze(order_a, started, gate),
+            _analyze_b,
+        )
+        mock_mm.get_subscribers_with_mode = MagicMock(
+            return_value=[("a", "notify"), ("b", "notify")]
+        )
+        pipeline = ThreatAnalysisPipeline(ssas_config, mock_mm)
+        try:
+            await pipeline.run(_make_unified_event(event_id="e1"))
+            await _wait_threading_event(started)
+            await asyncio.sleep(0.05)  # 给 b 的分析任务执行时间
+            assert order_a == ["e1"]  # a 仍在执行(gate 未放行)
+            assert order_b == ["e1"]  # b 未等待 a,已完成分析
+            gate.set()
+            await pipeline.wait_background_tasks()
+        finally:
+            gate.set()
+            await pipeline.close()
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    async def test_auth_modules_wait_in_parallel(ssas_config: AgentSSASConfig) -> None:
+        """验证多个 auth 模块并行等待:总耗时不随模块数逐个累加。"""
+
+        def _slow_analyze(_model_data: dict) -> dict:
+            time.sleep(0.4)
+            return _make_safe_report()
+
+        mock_mm = TestModuleWorkerOffload._make_two_module_mm(_slow_analyze, _slow_analyze)
+        mock_mm.get_subscribers_with_mode = MagicMock(
+            return_value=[("a", "auth"), ("b", "auth")]
+        )
+        config = dataclasses.replace(ssas_config, auth_timeout=1.0)
+        pipeline = ThreatAnalysisPipeline(config, mock_mm)
+        try:
+            start = time.perf_counter()
+            assessment = await pipeline.run(_make_unified_event())
+            elapsed = time.perf_counter() - start
+        finally:
+            await pipeline.close()
+
+        # 两个模块均正常完成(未走超时默认报告)
+        assert "auth_timeout" not in assessment.risk_type
+        # 逐个等待至少 0.8s;并行等待约为单个分析的时长
+        assert elapsed < 0.75, f"auth 模块被逐个等待: {elapsed:.3f}s"
+
+    @staticmethod
     @pytest.mark.unit
     @pytest.mark.level1
     async def test_auth_timeout_enforced_on_worker_thread(
