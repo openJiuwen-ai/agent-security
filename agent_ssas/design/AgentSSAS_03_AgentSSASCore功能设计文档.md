@@ -1563,18 +1563,15 @@ run(unified):
     return RiskAssessment()
 
 
-# auth 模式执行（含超时控制）
+# auth 模式执行（含超时控制）：各模块按订阅顺序并发提交、各自等待，再统一汇总
 _run_auth_subs_pipeline(module_names, event_desc):
-    reports = []
-    for module_name in module_names:
-        try:
-            report = await wait_for(_run_module_pipeline(module_name, event_desc, execution="auth"),
-                                    timeout=_config.auth_timeout)
-            if report: reports.append(report)
-        except TimeoutError:
-            report = _make_timeout_report(module_name, event_desc)   # 按模块 auth_timeout_policy 生成默认报告
-            if report: reports.append(report)
-    return reports
+    子任务列表 = []
+    对 module_names 中每个模块（按订阅顺序）:
+        启动子任务: 以 auth_timeout 等待该模块的 run_module_pipeline(execution=auth)
+            若超时: 取该模块 auth_timeout_policy 生成的默认报告
+        子任务列表加入该子任务（启动即提交分析，不等待其完成）
+    并发等待全部子任务结束，收集非空报告   # 总等待上界为单个模块的上界，不逐模块累加
+    返回 报告列表
 
 
 # 单个模块的流水线：决定建模 + 分析在哪里执行，再进入报告丰富 → 存储 → 呈现
