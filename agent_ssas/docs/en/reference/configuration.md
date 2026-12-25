@@ -13,7 +13,7 @@ Related documentation:
 The loading order is:
 
 1. **Defaults**: the dataclass defaults of the `AgentSSASConfig` fields.
-2. **The `ssas` section of config.yaml**: `AgentSSASConfig.from_dict(data)` reads the `ssas` section and recognizes known fields only (unknown fields are ignored); `from_dict(None)` uses the field defaults but still applies the `SSAS_` environment variable overrides. `AgentSSASConfig.from_yaml(path)` reads the whole config.yaml and extracts the `ssas` section; a file without an `ssas` section is equivalent to the default configuration and likewise still applies the `SSAS_` environment variable overrides.
+2. **The `ssas` section of config.yaml**: `AgentSSASConfig.from_dict(data)` reads the `ssas` section and recognizes known fields only (unknown fields are ignored); `from_dict(None)` uses the field defaults but still applies the `SSAS_` environment variable overrides. `AgentSSASConfig.from_yaml(path)` reads the whole config.yaml and extracts the `ssas` section; a file without an `ssas` section is equivalent to the default configuration and likewise still applies the `SSAS_` environment variable overrides. AgentSSAS itself ships and auto-loads no configuration file: `from_yaml` is for embedders reading their own config.yaml (for JiuwenSwarm, its `config.yaml`, whose `ssas` section templates live under `jiuwenswarm/resources/config*.yaml` in the JiuwenSwarm repository); the JiuwenSwarm integration actually loads through `from_dict(ssas_cfg)`.
 3. **`SSAS_`-prefixed environment variables**: applied on top of the above, with the highest precedence.
 
 That is: `SSAS_` environment variables > the config.yaml `ssas` section > field defaults.

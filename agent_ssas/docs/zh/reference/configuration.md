@@ -13,7 +13,7 @@ AgentSSAS 的配置由 `AgentSSASConfig`（定义于 `src/agent_ssas/core/framew
 加载顺序为：
 
 1. **默认值**：`AgentSSASConfig` 各字段的 dataclass 默认值。
-2. **config.yaml 的 `ssas` 段**：`AgentSSASConfig.from_dict(data)` 读取 `ssas` 段内容，仅识别已知字段（未知字段被忽略）；`from_dict(None)` 时直接使用字段默认值，但仍会应用 `SSAS_` 环境变量覆盖。`AgentSSASConfig.from_yaml(path)` 读取整个 config.yaml 并提取 `ssas` 段；文件中没有 `ssas` 段时等同默认配置，同样会应用 `SSAS_` 环境变量覆盖。
+2. **config.yaml 的 `ssas` 段**：`AgentSSASConfig.from_dict(data)` 读取 `ssas` 段内容，仅识别已知字段（未知字段被忽略）；`from_dict(None)` 时直接使用字段默认值，但仍会应用 `SSAS_` 环境变量覆盖。`AgentSSASConfig.from_yaml(path)` 读取整个 config.yaml 并提取 `ssas` 段；文件中没有 `ssas` 段时等同默认配置，同样会应用 `SSAS_` 环境变量覆盖。AgentSSAS 自身不携带、也不自动加载任何配置文件：`from_yaml` 供嵌入方读取自己的 config.yaml（即 JiuwenSwarm 的 `config.yaml`，其 `ssas` 段模板见 JiuwenSwarm 仓库的 `jiuwenswarm/resources/config*.yaml`）时使用；JiuwenSwarm 集成实际通过 `from_dict(ssas_cfg)` 加载。
 3. **`SSAS_` 前缀环境变量**：在上述结果上覆盖，优先级最高。
 
 即：`SSAS_` 环境变量 > config.yaml `ssas` 段 > 字段默认值。
