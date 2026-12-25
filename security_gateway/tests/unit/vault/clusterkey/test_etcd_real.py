@@ -38,6 +38,7 @@ import uuid
 
 from cryptography.hazmat.primitives.asymmetric import ec
 import pytest
+from tests.integration.vault._etcd import open_gateway_client
 
 from security_gateway.vault.clusterdek import (
     HandoverRequest,
@@ -52,7 +53,7 @@ from security_gateway.vault.clusterkey.handover import (
     await_answer,
     publish_request,
 )
-from security_gateway.vault.etcdstore.store import Etcd3KV
+from security_gateway.vault.etcdstore.etcd3gw import Etcd3gwKV
 
 from .conftest import handover_test_dek, make_test_node, make_test_roster
 
@@ -66,23 +67,11 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _endpoint() -> tuple[str, int]:
-    """The endpoint, split into the host and the port the client takes."""
-    value = os.environ[ETCD_ENDPOINT_ENV].strip()
-    for prefix in ("http://", "https://"):
-        if value.startswith(prefix):
-            prefix_length = len(prefix)
-            value = value[prefix_length:]
-    host, _, port = value.rstrip("/").partition(":")
-    return host, int(port or 2379)
-
-
 def _client():
     """A connection to the live etcd."""
-    import etcd3
+    pytest.importorskip("etcd3gw", reason="install security-gateway[etcd3gw]")
 
-    host, port = _endpoint()
-    return etcd3.Etcd3Client(host=host, port=port)
+    return open_gateway_client(os.environ[ETCD_ENDPOINT_ENV].strip())
 
 
 @pytest.fixture
@@ -104,7 +93,7 @@ def client():
 @pytest.fixture
 def store(client, namespace) -> KVClusterStore:
     """The cluster's half of the authority, over the live etcd."""
-    return KVClusterStore(Etcd3KV(client), namespace)
+    return KVClusterStore(Etcd3gwKV(client), namespace)
 
 
 def test_the_handover_delivers_the_key_to_the_requester(store):
@@ -152,7 +141,7 @@ def test_a_second_connection_finds_the_request(store, namespace):
 
     other = _client()
     try:
-        elsewhere = KVClusterStore(Etcd3KV(other), namespace)
+        elsewhere = KVClusterStore(Etcd3gwKV(other), namespace)
         entries = elsewhere.list_handover_requests()
     finally:
         other.close()

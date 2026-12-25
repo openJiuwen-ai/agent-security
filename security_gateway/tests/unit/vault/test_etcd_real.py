@@ -21,6 +21,7 @@ have its tests step on each other.
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+import importlib.util
 import os
 import time
 import uuid
@@ -47,10 +48,16 @@ from .conftest import make_test_schema
 #: takes.  The tests that need a real server are skipped when it is not set.
 ETCD_ENDPOINT_ENV = "CRED_ROUTER_ETCD_ENDPOINT"
 
-pytestmark = pytest.mark.skipif(
-    not os.environ.get(ETCD_ENDPOINT_ENV),
-    reason="a real etcd is needed; set CRED_ROUTER_ETCD_ENDPOINT",
-)
+pytestmark = [
+    pytest.mark.skipif(
+        not os.environ.get(ETCD_ENDPOINT_ENV),
+        reason="a real etcd is needed; set CRED_ROUTER_ETCD_ENDPOINT",
+    ),
+    pytest.mark.skipif(
+        importlib.util.find_spec("etcd3gw") is None,
+        reason="install security-gateway[etcd3gw]",
+    ),
+]
 
 
 def _identity(directory) -> tuple[str, str]:
@@ -137,16 +144,11 @@ def vault(tmp_path, namespace):
 
 def _store(namespace: str):
     """A store over the real etcd, for the facts the vault writes itself."""
-    import etcd3
-    from security_gateway.vault.etcdstore import split_endpoint
-    from security_gateway.vault.etcdstore.cluster import generation_key
-    from security_gateway.vault.etcdstore.store import Store
+    from tests.integration.vault._etcd import open_gateway_store
 
-    host, port = split_endpoint(_endpoint())
-    client = etcd3.Etcd3Client(host=host, port=int(port or 2379), timeout=5.0)
-    return Store.from_client(
-        client, namespace, generation_key=generation_key(namespace)
-    )
+    pytest.importorskip("etcd3gw", reason="install security-gateway[etcd3gw]")
+
+    return open_gateway_store(_endpoint(), namespace, timeout=5.0)
 
 
 def _wait_for(predicate, timeout: float = 15.0) -> bool:
@@ -290,25 +292,28 @@ def test_the_fleet_rotation_gate_of_a_fleet_that_has_rotated_is_not_moved(
     """
     from security_gateway.vault.etcdstore import last_rotation_at, set_last_rotation_at
 
-    store = _store(namespace)
-    rotated_at = datetime.now(UTC).replace(microsecond=0) - timedelta(hours=2)
-    set_last_rotation_at(store.kv, store.ns, rotated_at)
-
-    opened = Vault.open(
-        VaultConfig(
-            data_dir=str(tmp_path / "vault"),
-            etcd=_etcd_cfg(tmp_path, namespace),
-        ),
-        make_test_schema(),
-    )
+    client, store = _store(namespace)
     try:
-        gate = last_rotation_at(store.kv, store.ns)
-    finally:
-        opened.close()
+        rotated_at = datetime.now(UTC).replace(microsecond=0) - timedelta(hours=2)
+        set_last_rotation_at(store.kv, store.ns, rotated_at)
 
-    assert abs((gate - rotated_at).total_seconds()) < 1.0, (
-        f"the gate of a fleet that had rotated was moved: {rotated_at} -> {gate}"
-    )
+        opened = Vault.open(
+            VaultConfig(
+                data_dir=str(tmp_path / "vault"),
+                etcd=_etcd_cfg(tmp_path, namespace),
+            ),
+            make_test_schema(),
+        )
+        try:
+            gate = last_rotation_at(store.kv, store.ns)
+        finally:
+            opened.close()
+
+        assert abs((gate - rotated_at).total_seconds()) < 1.0, (
+            f"the gate of a fleet that had rotated was moved: {rotated_at} -> {gate}"
+        )
+    finally:
+        client.close()
 
 
 def test_the_rotation_lock_is_exclusive_against_a_real_etcd(vault, namespace):

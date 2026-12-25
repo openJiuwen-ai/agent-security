@@ -955,6 +955,24 @@ def test_etcd_client_must_name_one_backend():
         config.validate()
 
 
+def test_etcd_client_etcd3_is_rejected():
+    config = Config.from_dict(
+        {
+            "etcd": {
+                "endpoints": ["http://127.0.0.1:2379"],
+                "client": "etcd3",
+            },
+            "cluster": {
+                "node_cert_file": "/id.pem",
+                "node_key_file": "/id.key",
+                "node_ca_file": "/id-ca.pem",
+            },
+        }
+    )
+    with pytest.raises(ConfigError, match="etcd3gw"):
+        config.validate()
+
+
 def test_tls_client_pair_requires_the_server_ca():
     config = Config.from_dict(
         {

@@ -21,7 +21,8 @@ import pytest
 
 from security_gateway.vault.etcdstore.cluster import Cluster
 from security_gateway.vault.etcdstore.cluster_keys import mint_key
-from security_gateway.vault.etcdstore.store import Store
+
+from ._etcd import delete_prefix, open_gateway_store
 
 ETCD_ENDPOINT_ENV = "CRED_ROUTER_ETCD_ENDPOINT"
 WORKER = Path(__file__).with_name("_mint_worker.py")
@@ -35,14 +36,6 @@ pytestmark = [
 ]
 
 
-def _endpoint() -> tuple[str, int]:
-    value = os.environ[ETCD_ENDPOINT_ENV].strip()
-    for prefix in ("http://", "https://"):
-        value = value.removeprefix(prefix)
-    host, _, port = value.rstrip("/").partition(":")
-    return host, int(port or 2379)
-
-
 @pytest.fixture
 def namespace():
     return "mint-kill-" + uuid.uuid4().hex[:12]
@@ -50,15 +43,13 @@ def namespace():
 
 @pytest.fixture
 def control(namespace):
-    import etcd3
+    pytest.importorskip("etcd3gw", reason="install security-gateway[etcd3gw]")
 
-    host, port = _endpoint()
-    client = etcd3.Etcd3Client(host=host, port=port)
-    store = Store.from_client(client, namespace)
+    client, store = open_gateway_store(os.environ[ETCD_ENDPOINT_ENV].strip(), namespace)
     try:
         yield Cluster(store.kv, namespace, store.leases)
     finally:
-        client.delete_prefix(f"/security_gateway/{namespace}/")
+        delete_prefix(client, f"/security_gateway/{namespace}/")
         client.close()
 
 

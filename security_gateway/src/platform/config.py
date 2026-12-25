@@ -522,10 +522,14 @@ class Config:
         namespace = self.etcd.namespace
         if "/" in namespace or any(ch.isspace() for ch in namespace):
             raise ConfigError("etcd.namespace must not contain a slash or whitespace")
-        if self.etcd.client not in ("etcd3gw", "etcd3"):
+        if self.etcd.client == "etcd3":
             raise ConfigError(
-                "etcd.client must be 'etcd3gw' (HTTP/JSON) or 'etcd3' (gRPC)"
+                "etcd.client 'etcd3' is no longer supported because the legacy "
+                "gRPC etcd3 extra was removed (CVE-2025-4565, CVE-2026-0994); "
+                "migrate to 'etcd3gw'"
             )
+        if self.etcd.client != "etcd3gw":
+            raise ConfigError("etcd.client must be 'etcd3gw' (HTTP/JSON)")
         tls = self.etcd.tls
         if tls.client_partially_set():
             raise ConfigError(

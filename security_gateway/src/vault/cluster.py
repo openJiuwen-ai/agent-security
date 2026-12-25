@@ -116,9 +116,9 @@ class EtcdConfig:
     #: The etcd endpoints.
     endpoints: tuple[str, ...] = ()
 
-    #: The wire client: ``"etcd3gw"`` (HTTP/JSON, no protobuf) or
-    #: ``"etcd3"`` (gRPC, needs the protobuf pin). Exactly one is
-    #: installed and this selects it; there is no automatic fallback.
+    #: The wire client: ``"etcd3gw"`` (HTTP/JSON, no protobuf). The
+    #: legacy gRPC ``"etcd3"`` extra was removed (CVE-2025-4565,
+    #: CVE-2026-0994), and there is no automatic fallback.
     client: str = "etcd3gw"
 
     #: The keyspace the vault keeps its records *and* its handover keys in.

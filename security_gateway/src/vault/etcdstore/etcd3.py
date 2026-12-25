@@ -81,7 +81,9 @@ def build_etcd_client(
         import etcd3  # noqa: PLC0415 - the etcd extra is optional
     except ImportError as exc:
         raise ImportError(
-            "the etcd client is an optional extra; install it with 'pip install security_gateway[etcd]'"
+            "the legacy gRPC 'etcd3' extra has been removed from "
+            "security-gateway (CVE-2025-4565, CVE-2026-0994); use 'etcd3gw' "
+            "via 'pip install security-gateway[etcd3gw]' instead"
         ) from exc
     return etcd3.Etcd3Client(host=host, port=port, timeout=timeout, **kwargs)
 

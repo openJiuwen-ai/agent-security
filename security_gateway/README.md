@@ -106,17 +106,46 @@ is a local single-machine store.
 
 ### Client
 
-`etcd.client` selects the backend. The two backends are mutually exclusive
-optional extras and there is **no automatic fallback**:
+`etcd.client` selects the backend. The only supported backend is the
+`etcd3gw` optional extra; the legacy gRPC `etcd3` extra was removed because
+upstream `etcd3` 0.12 ships generated code that cannot load on any
+CVE-fixed protobuf runtime, which would pin protobuf to the unpatched 3.x
+line (CVE-2025-4565, CVE-2026-0994):
 
 ```sh
-pip install "security-gateway[etcd3gw]"   # default; HTTP/JSON gateway, no protobuf
-pip install "security-gateway[etcd3]"     # gRPC; needs protobuf<4
+pip install "security-gateway[etcd3gw]"   # HTTP/JSON gateway, no protobuf
 ```
 
-`etcd3gw` needs the server's `/v3/*` HTTP gateway and Python 3.11+. If the
-selected backend is not installed, connecting fails; it never silently
-switches to the other one.
+`etcd3gw` needs the server's `/v3/*` HTTP gateway and Python 3.11+. If it is
+not installed, connecting fails.
+
+### Migrating an existing gRPC (`etcd3`) deployment
+
+Removing the extra does not touch a running cluster, but a configuration that
+still selects `etcd3` is now rejected at validation time (`Config._validate_etcd`
+in `platform/config.py`) and by the dial entry (`dial_etcd` in `vault/etcd.py`),
+even when the old packages are still installed. Deployments without etcd, or
+already on the default `etcd3gw` backend, are not affected. For an in-place
+upgrade:
+
+1. Confirm the etcd server exposes the `/v3/*` HTTP/JSON gateway, and check
+   the endpoint scheme (`http://` / `https://`) and TLS / mTLS settings; if the
+   server listens for the gateway on a separate address, point `etcd.endpoints`
+   at it.
+2. `pip install "security-gateway[etcd3gw]"`.
+3. Set `etcd.client: etcd3gw` in the configuration, or remove the key to use
+   the default.
+4. Keep the existing node identity, open a vault in etcd mode with the migrated
+   configuration, write an isolated verification record and read it back to confirm
+   cluster reads and writes, then remove the record. Do not re-run `vault.provision`
+   on an existing node: it only writes the identity into the local node key store,
+   exits with an error (return code 2) when the identity already exists, and never
+   touches the cluster, so it is neither an upgrade step nor proof that the gateway
+   can read and write the target cluster. Only a node that actually lacks an identity
+   runs `vault.provision` once first, as described under *Node identity*.
+5. Removing the extra does not uninstall packages that are already present.
+   Check the environment with `pip list` for leftover `etcd3`, `grpcio`, and
+   `protobuf<4`, and remove them once nothing else depends on them.
 
 ### Node identity
 

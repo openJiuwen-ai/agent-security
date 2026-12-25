@@ -16,11 +16,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Exactly one etcd backend, selected by ``etcd.client``. There is no
-# automatic fallback: installing both would reintroduce the protobuf
-# conflict the default avoids.
+# The only supported etcd backend is the HTTP/JSON gateway, selected by
+# ``etcd.client``. The legacy gRPC ``etcd3`` extra was removed: upstream
+# etcd3 0.12 ships pre-3.19 generated code that cannot load on any
+# CVE-fixed protobuf runtime (>=4.25.8 / >=5.29.6 / >=6.33.5), so keeping
+# the extra would pin protobuf to the unpatched 3.x line
+# (CVE-2025-4565, CVE-2026-0994).
 etcd3gw = ["etcd3gw>=2.4"]
-etcd3 = ["etcd3>=0.12", "protobuf>=3.20,<4"]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",

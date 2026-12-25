@@ -31,9 +31,9 @@ import os
 import uuid
 
 import pytest
+from tests.integration.vault._etcd import open_gateway_store
 
-from security_gateway.vault.etcdstore.cluster import Cluster, NodeEntry, generation_key
-from security_gateway.vault.etcdstore.store import Store
+from security_gateway.vault.etcdstore.cluster import Cluster, NodeEntry
 
 #: The endpoint a real etcd is at, in the ``host:port`` form the client
 #: takes.  The tests that need a real server are skipped when it is not set.
@@ -45,17 +45,6 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _endpoint() -> tuple[str, int]:
-    """The endpoint, split into the host and the port the client takes."""
-    value = os.environ[ETCD_ENDPOINT_ENV].strip()
-    for prefix in ("http://", "https://"):
-        if value.startswith(prefix):
-            prefix_length = len(prefix)
-            value = value[prefix_length:]
-    host, _, port = value.rstrip("/").partition(":")
-    return host, int(port or 2379)
-
-
 @pytest.fixture
 def namespace() -> str:
     """A namespace of this test's own."""
@@ -65,12 +54,10 @@ def namespace() -> str:
 @pytest.fixture
 def store(namespace):
     """A store over a live etcd."""
-    import etcd3
+    pytest.importorskip("etcd3gw", reason="install security-gateway[etcd3gw]")
 
-    host, port = _endpoint()
-    client = etcd3.Etcd3Client(host=host, port=port)
-    handle = Store.from_client(
-        client, namespace, generation_key=generation_key(namespace)
+    client, handle = open_gateway_store(
+        os.environ[ETCD_ENDPOINT_ENV].strip(), namespace
     )
     try:
         yield handle

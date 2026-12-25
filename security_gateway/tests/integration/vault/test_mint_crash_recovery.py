@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import multiprocessing
 import os
 import secrets
@@ -25,15 +26,22 @@ from security_gateway.vault.errors import RotationInProgressError
 from security_gateway.vault.certificates import NodeCredentials, PeerTrust
 from security_gateway.vault.etcd import EtcdConfig
 from security_gateway.vault.etcdstore.cluster_keys import presence_key
+from security_gateway.vault.etcdstore.etcd3gw import Etcd3gwKV
+
+from ._etcd import delete_prefix, open_gateway_client
 
 ETCD_ENDPOINT_ENV = "CRED_ROUTER_ETCD_ENDPOINT"
 
 pytestmark = [
     pytest.mark.slow,
     pytest.mark.skipif(
-    not os.environ.get(ETCD_ENDPOINT_ENV),
-    reason="a real etcd is needed; set CRED_ROUTER_ETCD_ENDPOINT",
-)
+        not os.environ.get(ETCD_ENDPOINT_ENV),
+        reason="a real etcd is needed; set CRED_ROUTER_ETCD_ENDPOINT",
+    ),
+    pytest.mark.skipif(
+        importlib.util.find_spec("etcd3gw") is None,
+        reason="install security-gateway[etcd3gw]",
+    ),
 ]
 
 
@@ -75,14 +83,13 @@ def namespace() -> str:
 
 @pytest.fixture
 def client(namespace):
-    import etcd3
+    pytest.importorskip("etcd3gw", reason="install security-gateway[etcd3gw]")
 
-    host, _, port = _endpoint().removeprefix("http://").partition(":")
-    connection = etcd3.Etcd3Client(host=host, port=int(port or 2379))
+    connection = open_gateway_client(_endpoint())
     try:
         yield connection
     finally:
-        connection.delete_prefix(f"/security_gateway/{namespace}/")
+        delete_prefix(connection, f"/security_gateway/{namespace}/")
         connection.close()
 
 
@@ -176,7 +183,7 @@ def test_a_recovery_candidate_is_not_used_before_its_commit(
         old.put(_record("old", "before-recovery"))
     finally:
         old.close()
-    client.delete(presence_key(namespace, "node-b"))
+    Etcd3gwKV(client).delete(presence_key(namespace, "node-b"))
 
     original = KVClusterStore.recover_mint
 
