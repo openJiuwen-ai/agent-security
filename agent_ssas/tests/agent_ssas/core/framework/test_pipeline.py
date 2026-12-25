@@ -821,6 +821,79 @@ class TestModuleWorkerOffload:
         assert result.has_risk is False
         assert order == ["running", "after"]
 
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    async def test_close_cancels_unstarted_background_tasks(
+        ssas_config: AgentSSASConfig,
+    ) -> None:
+        """验证 close 时尚未运行的后台任务被取消:不提交分析,也不重建工作线程。"""
+        order: list[str] = []
+        started = threading.Event()
+        gate = threading.Event()
+        mock_mm, _module = TestModuleWorkerOffload._make_mock_mm(
+            TestModuleWorkerOffload._make_blocking_analyze(order, started, gate)
+        )
+        pipeline = ThreatAnalysisPipeline(ssas_config, mock_mm)
+        try:
+            await pipeline.run(_make_unified_event(event_id="e1"))  # 后台任务尚未首次运行
+            await pipeline.close()  # 立即关闭
+            await asyncio.sleep(0.05)
+            gate.set()
+            await pipeline.wait_background_tasks()
+            assert order == []
+            assert pipeline._workers == {}  # pylint: disable=protected-access
+        finally:
+            gate.set()
+            await pipeline.close()
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    async def test_close_during_multi_module_execution(
+        ssas_config: AgentSSASConfig,
+    ) -> None:
+        """验证多模块执行中关闭:各模块执行中的分析允许跑完,后台任务结束,且无线程重建。"""
+        order_a: list[str] = []
+        order_b: list[str] = []
+        started_a = threading.Event()
+        started_b = threading.Event()
+        gate_a = threading.Event()
+        gate_b = threading.Event()
+
+        def _analyze_a(model_data: dict) -> dict:
+            order_a.append(model_data["event_id"])
+            started_a.set()
+            gate_a.wait(timeout=5.0)
+            return _make_safe_report()
+
+        def _analyze_b(model_data: dict) -> dict:
+            order_b.append(model_data["event_id"])
+            started_b.set()
+            gate_b.wait(timeout=5.0)
+            return _make_safe_report()
+
+        mock_mm = TestModuleWorkerOffload._make_two_module_mm(_analyze_a, _analyze_b)
+        mock_mm.get_subscribers_with_mode = MagicMock(
+            return_value=[("a", "notify"), ("b", "notify")]
+        )
+        pipeline = ThreatAnalysisPipeline(ssas_config, mock_mm)
+        try:
+            await pipeline.run(_make_unified_event(event_id="e1"))
+            await _wait_threading_event(started_a)
+            await _wait_threading_event(started_b)
+            await pipeline.close()  # 取消等待结果的后台任务,关闭两条工作线程
+            gate_a.set()
+            gate_b.set()
+            await asyncio.sleep(0.05)  # 等待两条执行中的分析跑完
+            assert order_a == ["e1"] and order_b == ["e1"]  # 执行中的分析允许跑完
+            assert not pipeline._background_tasks  # pylint: disable=protected-access
+            assert pipeline._workers == {}  # pylint: disable=protected-access
+        finally:
+            gate_a.set()
+            gate_b.set()
+            await pipeline.close()
+
 
 class TestPipelineAuthTimeout:
     """auth 模式超时控制测试。

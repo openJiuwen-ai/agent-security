@@ -252,10 +252,17 @@ class ThreatAnalysisPipeline:
     async def close(self) -> None:
         """关闭所有模块工作线程(幂等,可重复调用)。
 
-        各模块排队中的分析任务被取消(等待方收到 CancelledError),
-        正在执行的分析允许跑完后线程退出;后台 notify 任务本身不在此取消,
-        由调用方按需等待 wait_background_tasks() 完成。
+        先取消并等待全部已登记的后台任务:尚未提交分析的 notify 后台任务不再
+        提交(关闭后不会懒创建新的工作线程),正在等待工作线程结果的任务就此结束;
+        正在事件循环线程上同步执行的分析跑完后任务才结束,close 随之返回。
+        随后关闭各模块工作线程:排队中的分析任务被取消(等待方收到
+        CancelledError),正在执行的分析允许跑完后线程退出,但其后续
+        存储/呈现不再执行,不会在存储关闭后写入。关闭后再次 run() 仍可
+        使用(懒创建新的工作线程)。
         """
+        for task in list(self._background_tasks):
+            task.cancel()
+        await asyncio.gather(*self._background_tasks, return_exceptions=True)
         workers = list(self._workers.values())
         self._workers.clear()
         for worker in workers:

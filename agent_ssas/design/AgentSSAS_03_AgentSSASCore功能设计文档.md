@@ -1490,7 +1490,7 @@ flowchart LR
 - **auth 超时的行为变化**：此前分析在事件循环线程同步执行，事件循环被占住导致 `auth_timeout` 实际上无法触发，Rail 会等待完整分析时长；现在超时真实生效。`active_protection` 部署若分析耗时超过 `auth_timeout`，会更多走超时放行路径，需据此调整 `auth_timeout`。
 - **工作线程调度规则**：每个需要工作线程的模块独占一条线程，模块内严格串行（历史完整性由构造保证），模块间互不阻塞。任务按路由键分桶（依次取 `aux_ids.session_id`、`trace.trace_id`、`event_id` 中第一个非空字符串）；同一路由键内严格 FIFO；不同路由键之间 auth 任务（优先级 0）优先于其他会话的 notify 任务（优先级 1）——auth 可以越过其他会话排队的 notify，但不会越过同会话更早的任务。顺序保证按路由键生效；以其他键划分历史的分析器跨键顺序不保证。
 - **notify 背压**：`AgentSSASConfig.notify_max_pending`（默认 256）按模块统计排队 + 执行中的 notify 任务数，达到上限时该模块新的 notify 分析被跳过并记录 warning（原始事件仍已落库）；auth 任务不设上限。
-- **线程约束与异常**：工作线程中的任务不向 Future 抛异常，统一以 `(ok, value)` 返回；`ThreatAnalysisPipeline.close()` 关闭全部工作线程（排队任务取消、正在执行的跑完），`AgentSSASBackend.close()` 会调用它。
+- **线程约束与异常**：工作线程中的任务不向 Future 抛异常，统一以 `(ok, value)` 返回；`ThreatAnalysisPipeline.close()` 先取消并等待全部 notify 后台任务（尚未提交的分析不再提交，不会重建工作线程），再关闭全部工作线程（排队任务取消、正在执行的跑完但其结果不再写入），`AgentSSASBackend.close()` 会调用它。
 - **混合模式**：如果同一事件既有 notify 又有 auth 订阅者，notify 订阅者后台异步执行，auth 订阅者同步等待（含超时），`report_event` 返回 auth 订阅者的聚合结果。
 
 ### 5bis.2 聚合策略
