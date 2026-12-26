@@ -13,16 +13,18 @@ import sys
 import time
 from pathlib import Path
 
-from security_gateway.vault.etcdstore.cluster import Cluster
+from security_gateway.vault.etcdstore.cluster import Cluster, generation_key
+from security_gateway.vault.etcdstore.etcd3gw import (
+    Etcd3gwFailoverClient,
+    Etcd3gwKV,
+    Etcd3gwLeases,
+    Etcd3gwWatcherSource,
+)
 from security_gateway.vault.etcdstore.store import Store
 
 
-def _endpoint() -> tuple[str, int]:
-    value = os.environ["MINT_ENDPOINT"].strip()
-    for prefix in ("http://", "https://"):
-        value = value.removeprefix(prefix)
-    host, _, port = value.rstrip("/").partition(":")
-    return host, int(port or 2379)
+def _endpoint() -> str:
+    return os.environ["MINT_ENDPOINT"].strip().rstrip("/")
 
 
 def _ready(payload: dict) -> None:
@@ -30,14 +32,17 @@ def _ready(payload: dict) -> None:
 
 
 def main() -> int:
-    import etcd3
-
-    host, port = _endpoint()
     namespace = os.environ["MINT_NS"]
     node_id = os.environ["MINT_NODE"]
-    client = etcd3.Etcd3Client(host=host, port=port)
+    client = Etcd3gwFailoverClient([_endpoint()])
     try:
-        store = Store.from_client(client, namespace)
+        store = Store(
+            kv=Etcd3gwKV(client),
+            ns=namespace,
+            generation_key=generation_key(namespace),
+            watch_source=Etcd3gwWatcherSource(client),
+            leases=Etcd3gwLeases(client),
+        )
         cluster = Cluster(store.kv, namespace, store.leases)
         mode = os.environ["MINT_MODE"]
         payload: dict[str, object] = {"node_id": node_id}

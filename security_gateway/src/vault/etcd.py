@@ -431,7 +431,6 @@ def dial_etcd(cfg: EtcdConfig) -> EtcdAuthority:
     """Connect to etcd and return the authority handle."""
     from security_gateway.vault.etcdstore import (
         Store,
-        build_failover_client,
         ensure_generation,
         tls_client_kwargs,
     )
@@ -439,6 +438,17 @@ def dial_etcd(cfg: EtcdConfig) -> EtcdAuthority:
 
     if cfg is None or not cfg.endpoints:
         raise VaultError("vault: etcd: at least one endpoint is required")
+
+    # The legacy gRPC etcd3 extra was removed (CVE-2025-4565,
+    # CVE-2026-0994), and removing the dependency declaration does not
+    # uninstall the package an in-place upgrade left behind. Refuse every
+    # other client here, before any client or TLS temporary file exists.
+    backend = getattr(cfg, "client", "etcd3gw") or "etcd3gw"
+    if backend != "etcd3gw":
+        raise VaultError(
+            "vault: etcd: client must be 'etcd3gw' (HTTP/JSON gateway), "
+            f"not {backend!r}; the legacy gRPC etcd3 backend was removed"
+        )
 
     tls = cfg.tls
     if tls is not None and not isinstance(tls, TransportTLS):
@@ -475,7 +485,6 @@ def dial_etcd(cfg: EtcdConfig) -> EtcdAuthority:
             for item in material:
                 item.close()
             raise
-    backend = getattr(cfg, "client", "etcd3gw") or "etcd3gw"
     try:
         if backend == "etcd3gw":
             from .etcdstore.etcd3gw import (
@@ -496,18 +505,6 @@ def dial_etcd(cfg: EtcdConfig) -> EtcdAuthority:
                 generation_key=generation_key(ns),
                 watch_source=Etcd3gwWatcherSource(client),
                 leases=Etcd3gwLeases(client),
-            )
-        elif backend == "etcd3":
-            client = build_failover_client(
-                cfg.endpoints,
-                timeout=cfg.dial_timeout or 5.0,
-                **kwargs,
-            )
-            store = Store.from_client(client, ns, generation_key=generation_key(ns))
-        else:
-            raise VaultError(
-                "vault: etcd: client must be 'etcd3gw' or 'etcd3', "
-                f"not {backend!r}"
             )
     except Exception:
         for item in material:

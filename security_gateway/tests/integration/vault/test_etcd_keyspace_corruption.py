@@ -27,7 +27,8 @@ from security_gateway.vault.etcdstore.cluster_keys import (
 from security_gateway.vault.etcdstore.errors import InvalidValueError, NotFoundError
 from security_gateway.vault.etcdstore.keys import rotation_key
 from security_gateway.vault.etcdstore.leader import acquire_host_leader
-from security_gateway.vault.etcdstore.store import Store
+
+from ._etcd import delete_prefix, open_gateway_store
 
 ETCD_ENDPOINT_ENV = "CRED_ROUTER_ETCD_ENDPOINT"
 
@@ -37,26 +38,16 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _endpoint() -> tuple[str, int]:
-    value = os.environ[ETCD_ENDPOINT_ENV].strip()
-    for prefix in ("http://", "https://"):
-        value = value.removeprefix(prefix)
-    host, _, port = value.rstrip("/").partition(":")
-    return host, int(port or 2379)
-
-
 @pytest.fixture
 def cluster():
-    import etcd3
+    pytest.importorskip("etcd3gw", reason="install security-gateway[etcd3gw]")
 
     namespace = "corrupt-" + uuid.uuid4().hex[:12]
-    host, port = _endpoint()
-    client = etcd3.Etcd3Client(host=host, port=port)
-    store = Store.from_client(client, namespace)
+    client, store = open_gateway_store(os.environ[ETCD_ENDPOINT_ENV].strip(), namespace)
     try:
         yield namespace, Cluster(store.kv, namespace, store.leases), store
     finally:
-        client.delete_prefix(f"/security_gateway/{namespace}/")
+        delete_prefix(client, f"/security_gateway/{namespace}/")
         client.close()
 
 
