@@ -56,6 +56,7 @@ from jiuwenbox.server.runtime.base import (
     RuntimeExecRequest,
     RuntimeFileOpResult,
 )
+from jiuwenbox.server.runtime.capabilities import RuntimeCapabilities
 from jiuwenbox.server.runtime.errors import BackgroundJobNotFoundError
 from jiuwenbox.server.runtime.output import RuntimeOutput
 from jiuwenbox.server.workspace import SANDBOX_WORKSPACE
@@ -955,6 +956,23 @@ class ProcessRuntime(RuntimeAdapter):
     Background commands inherit those streams; unspecified background
     output is discarded. Synchronous exec captures its own response.
     """
+
+    runtime_name = "bubblewrap"
+
+    def capabilities(self) -> RuntimeCapabilities:
+        return RuntimeCapabilities(
+            runtime_name=self.runtime_name,
+            local_pid=True,
+            background_jobs=True,
+            fast_file_io=True,
+            recursive_search=True,
+            network_identity=True,
+            filesystem_acl=True,
+            process_tree_containment=True,
+            egress_filter=True,
+            soft_delete=False,
+            notes=("bubblewrap + Landlock + seccomp; pid namespace + cgroup; netns egress rules",),
+        )
 
     def __init__(self) -> None:
         self._processes: dict[str, subprocess.Popen] = {}

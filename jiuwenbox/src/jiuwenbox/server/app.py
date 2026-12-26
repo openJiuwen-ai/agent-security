@@ -711,13 +711,15 @@ def create_app() -> FastAPI:
             },
         )
 
-    from jiuwenbox.server.routes.sandbox import router as sandbox_router
+    from jiuwenbox.server.routes.capabilities import router as capabilities_router
     from jiuwenbox.server.routes.policy import router as policy_router
     from jiuwenbox.server.routes.proxy import router as proxy_router
+    from jiuwenbox.server.routes.sandbox import router as sandbox_router
 
-    application.include_router(sandbox_router, prefix="/api/v1")
+    application.include_router(capabilities_router, prefix="/api/v1")
     application.include_router(policy_router, prefix="/api/v1")
     application.include_router(proxy_router, prefix="/api/v1")
+    application.include_router(sandbox_router, prefix="/api/v1")
 
     @application.get("/health")
     async def health():

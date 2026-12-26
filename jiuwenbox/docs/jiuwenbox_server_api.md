@@ -267,6 +267,91 @@ print(resp.json())
 }
 ```
 
+## 运行时能力探测
+
+### 查询运行时能力
+
+接口：`GET /api/v1/capabilities`
+
+用途：报告当前主机上每个运行时的可用性与能力集。调用方应在创建沙箱（或选择 `sandbox_runtime`）之前先探测，不要把某种能力当成所有运行时都支持。该接口不依赖 `SandboxManager`，proxy-only 模式下同样可用。
+
+响应字段：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `default_runtime` | string | 平台默认运行时：Linux 为 `bubblewrap`，Windows 为 `windows` |
+| `runtimes` | array | 注册表中的全部运行时，按注册顺序排列 |
+| `runtimes[].name` | string | 运行时名称：`bubblewrap` / `windows` / `lite` / `conch` |
+| `runtimes[].available` | boolean | 该运行时的适配器在当前主机是否可加载 |
+| `runtimes[].capabilities` | object \| null | 可用时为能力集；不可用时为 `null` |
+| `runtimes[].error` | string | 仅在适配器加载失败时出现，说明失败原因 |
+
+`capabilities` 字段：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `runtime_name` | string | 声明能力集的运行时名称 |
+| `local_pid` | boolean | 沙箱进程在宿主机上有本地 PID |
+| `background_jobs` | boolean | 支持后台任务 |
+| `fast_file_io` | boolean | 文件读写/列目录走进程内快速通道 |
+| `recursive_search` | boolean | 支持递归搜索文件 |
+| `live_policy_update` | boolean | 支持对运行中的沙箱热更新策略 |
+| `network_identity` | boolean | 可发现沙箱的网络身份（IP 地址） |
+| `filesystem_acl` | boolean | 文件系统读写路径约束 |
+| `process_tree_containment` | boolean | 进程树约束（pid namespace / Job Object / cgroup pids） |
+| `egress_filter` | boolean | 出站网络过滤（netns + iptables / WFP） |
+| `soft_delete` | boolean | 软删除 / 回收站拦截 |
+| `notes` | array | 可读的实现说明，不参与判定 |
+
+未显式声明能力的运行时各标志均为 `false`（fail-closed 基线）。
+
+请求示例：
+
+```python
+import requests
+
+resp = requests.get("http://127.0.0.1:8321/api/v1/capabilities", timeout=30)
+print(resp.status_code)
+print(resp.json())
+```
+
+响应示例（Linux 主机）：
+
+```json
+{
+  "default_runtime": "bubblewrap",
+  "runtimes": [
+    {
+      "name": "bubblewrap",
+      "available": true,
+      "capabilities": {
+        "runtime_name": "bubblewrap",
+        "local_pid": true,
+        "background_jobs": true,
+        "fast_file_io": true,
+        "recursive_search": true,
+        "live_policy_update": false,
+        "network_identity": true,
+        "filesystem_acl": true,
+        "process_tree_containment": true,
+        "egress_filter": true,
+        "soft_delete": false,
+        "notes": [
+          "bubblewrap + Landlock + seccomp; pid namespace + cgroup; netns egress rules"
+        ]
+      }
+    },
+    {
+      "name": "windows",
+      "available": false,
+      "capabilities": null
+    }
+  ]
+}
+```
+
+`runtimes` 数组还包含 `lite`、`conch` 两项，示例中省略。
+
 ## 沙箱接口
 
 ### 创建沙箱

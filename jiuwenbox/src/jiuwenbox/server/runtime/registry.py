@@ -72,6 +72,11 @@ def available_runtime_names() -> tuple[str, ...]:
     return tuple(result)
 
 
+def runtime_names() -> tuple[str, ...]:
+    """Return every runtime name known to the registry, in registration order."""
+    return tuple(_RUNTIME_IMPORTS)
+
+
 def platform_default_runtime() -> str:
     """Return the runtime name that is the platform default.
 
