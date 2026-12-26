@@ -22,6 +22,11 @@ dependencies = [
 
 [project.optional-dependencies]
 soft-delete = ["agent-security-dll==0.2.0; sys_platform == 'win32'"]
+docker = [
+    "greenlet>=3.3.0",
+    "jinja2>=3.0.0",
+    "numexpr",
+]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
