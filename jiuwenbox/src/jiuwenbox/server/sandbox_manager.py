@@ -187,6 +187,7 @@ class SandboxBackgroundExecRequest:
     workdir: str | None = None
     env: dict[str, str] | None = None
     stdin_data: bytes | None = None
+    timeout_seconds: float | None = None
 
 
 @dataclass(frozen=True)
@@ -244,6 +245,7 @@ class SandboxManager:
         self._sandboxes: dict[str, SandboxRef] = {}
         self._policies: dict[str, SecurityPolicy] = {}
         self._inflight_ops: dict[str, int] = {}
+        self._background_timeout_tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
         # 空闲沙箱淘汰: 后台 reaper task 句柄 + stop event。``None`` 表示当前没有
         # reaper 在跑 (idle_timeout 未配置 / 已被禁用 / 服务尚未 startup)。
         self._idle_reaper_task: asyncio.Task | None = None
@@ -600,6 +602,7 @@ class SandboxManager:
         # Cleanup can wait on processes and namespace teardown. Keep it outside
         # the global state lock so deleting one sandbox does not block unrelated
         # sandbox operations.
+        self._cancel_background_timeouts(sandbox_id)
         try:
             await runtime.cleanup(sandbox_id)
         except WindowsAclCleanupError as exc:
@@ -881,6 +884,72 @@ class SandboxManager:
             if current is ref and current.phase == SandboxPhase.READY:
                 self._mark_active(current)
 
+    def _cancel_background_timeouts(
+        self,
+        sandbox_id: str,
+        job_id: str | None = None,
+    ) -> None:
+        if job_id is not None:
+            task = self._background_timeout_tasks.pop((sandbox_id, job_id), None)
+            if task is not None:
+                task.cancel()
+            return
+        keys = [key for key in self._background_timeout_tasks if key[0] == sandbox_id]
+        for key in keys:
+            task = self._background_timeout_tasks.pop(key, None)
+            if task is not None:
+                task.cancel()
+
+    def _schedule_background_timeout(
+        self,
+        sandbox_id: str,
+        job_id: str,
+        timeout_seconds: float,
+        runtime: RuntimeAdapter,
+    ) -> None:
+        self._cancel_background_timeouts(sandbox_id, job_id)
+        key = (sandbox_id, job_id)
+
+        async def _expire() -> None:
+            try:
+                await asyncio.sleep(timeout_seconds)
+                start = time.monotonic()
+                try:
+                    result = await runtime.kill_background_job(
+                        sandbox_id, job_id, signum=9,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Background job %s/%s timeout kill failed: %s",
+                        sandbox_id, job_id, exc,
+                    )
+                    self.audit.log(
+                        AuditEventType.KILL_BACKGROUND_JOB,
+                        sandbox_id,
+                        job_id=job_id,
+                        signal=9,
+                        killed=False,
+                        reason=f"timeout_kill_failed: {exc!r}",
+                        duration_ms=int((time.monotonic() - start) * 1000),
+                    )
+                    return
+                self.audit.log(
+                    AuditEventType.KILL_BACKGROUND_JOB,
+                    sandbox_id,
+                    job_id=job_id,
+                    signal=9,
+                    killed=result.killed,
+                    reason="timeout",
+                    exit_code=result.exit_code,
+                    duration_ms=int((time.monotonic() - start) * 1000),
+                )
+            except asyncio.CancelledError:
+                return
+            finally:
+                self._background_timeout_tasks.pop(key, None)
+
+        self._background_timeout_tasks[key] = asyncio.create_task(_expire())
+
     def _is_sandbox_ready_for_restart(self, sandbox_id: str) -> bool:
         """Return whether a sandbox is still active and eligible for IPC-failure restart."""
         ref = self._sandboxes.get(sandbox_id)
@@ -1094,6 +1163,7 @@ class SandboxManager:
                 "support stop; use DELETE to destroy the sandbox or "
                 "POST .../restart for cold recreate"
             )
+        self._cancel_background_timeouts(sandbox_id)
         try:
             await self._runtime_for(ref).stop(sandbox_id)
         except WindowsAclCleanupError as exc:
@@ -1115,6 +1185,7 @@ class SandboxManager:
             if ref.runtime != RUNTIME_CONCH:
                 await self._stop_sandbox_unlocked(sandbox_id)
                 return await self._start_sandbox_unlocked(sandbox_id)
+            self._cancel_background_timeouts(sandbox_id)
             runtime = self._runtime_for(ref)
             policy = self._policies.get(sandbox_id)
             if policy is None:
@@ -1300,6 +1371,11 @@ class SandboxManager:
             if request.job_id is None or request.job_id.strip() == ""
             else validate_custom_job_id(request.job_id.strip())
         )
+        timeout_seconds = request.timeout_seconds
+        if timeout_seconds is not None:
+            if timeout_seconds <= 0:
+                raise ValueError("timeout_seconds must be positive")
+            timeout_seconds = clamp_exec_timeout(timeout_seconds)
         existing = await runtime.list_background_jobs(sandbox_id)
         if any(item.job_id == job_id for item in existing):
             raise SandboxConflictError(
@@ -1345,6 +1421,13 @@ class SandboxManager:
             error=result.error_message,
             duration_ms=int((time.monotonic() - start) * 1000),
         )
+        if result.started and timeout_seconds is not None:
+            self._schedule_background_timeout(
+                sandbox_id,
+                result.job_id or job_id,
+                float(timeout_seconds),
+                runtime,
+            )
         return result
 
     async def get_background_job_in_sandbox(
@@ -1407,6 +1490,7 @@ class SandboxManager:
                 signum=signal,
             )
         except BackgroundJobNotFoundError:
+            self._cancel_background_timeouts(sandbox_id, job_id)
             raise
         except Exception as exc:
             self.audit.log(
@@ -1429,6 +1513,8 @@ class SandboxManager:
             exit_code=result.exit_code,
             duration_ms=int((time.monotonic() - start) * 1000),
         )
+        if result.killed or result.reason == "already_exited":
+            self._cancel_background_timeouts(sandbox_id, job_id)
         return result
 
     async def upload_file_to_sandbox(
