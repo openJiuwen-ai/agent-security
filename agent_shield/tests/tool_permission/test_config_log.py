@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import logging
+from copy import deepcopy
 
+import pytest
+
+from agent_shield.tool_permission import new_permission_manager
 from agent_shield.tool_permission.config_log import (
     _subtree_differs,
     flatten_config,
     log_config_diff,
 )
+from agent_shield.tool_permission.runtime.grants import build_operation_grant
 
 
 def test_print_units_split_approval_overrides_by_id() -> None:
@@ -69,9 +74,13 @@ def test_log_config_diff_emits_create_update_remove(caplog) -> None:
     )
     assert any(
         "op=update field=approval_overrides.wild_014 value=" in line
-        and "echo B" in line
+        and "'tools': ['bash']" in line
+        and "'action': 'allow'" in line
         for line in lines
     )
+    assert "echo A" not in caplog.text
+    assert "echo B" not in caplog.text
+    assert snap == first
     assert any("op=remove field=host_guard" in line for line in lines)
     assert sum(1 for line in lines if "op=create field=tools" in line) == 1
 
@@ -98,3 +107,56 @@ def test_multi_leaf_change_under_one_unit_emits_once(caplog) -> None:
     updates = [line for line in lines if "op=update field=file_guard" in line]
     assert len(updates) == 1
     assert "'enabled': False" in updates[0]
+
+
+def test_manager_logs_only_approval_metadata(caplog) -> None:
+    manager = new_permission_manager()
+    grant = build_operation_grant("bash", {"command": "echo sk_fake_key"}, {})
+    grant["extra"] = {"path": "private_path"}
+    config = {"approval_overrides": [grant]}
+    original = deepcopy(config)
+    with caplog.at_level(logging.INFO, logger="agent_shield.tool_permission.config_log"):
+        manager.update_config(config, "demo")
+        manager.update_config(config, "demo")
+        manager.update_config({"approval_overrides": []}, "demo")
+
+    field = f"field=approval_overrides.{grant['id']}"
+    lines = [r.getMessage() for r in caplog.records if field in r.getMessage()]
+    assert len(lines) == 2
+    assert config == original
+    assert lines[0] == (
+        f"permission.config key=demo op=create {field} value="
+        "{'tools': ['bash'], 'action': 'allow'}"
+    )
+    assert "op=remove" in lines[1]
+    assert "sk_fake_key" not in caplog.text
+    assert "private_path" not in caplog.text
+
+
+def test_approval_without_id_hides_entire_fallback_value(caplog) -> None:
+    config = {"approval_overrides": [{"pattern": "echo sk_fake_key"}]}
+    with caplog.at_level(logging.INFO, logger="agent_shield.tool_permission.config_log"):
+        log_config_diff(key="demo", previous=None, config=config)
+
+    assert "field=approval_overrides value=***" in caplog.text
+    assert "sk_fake_key" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"tools": [{"token": "fake_nested"}]},
+        {"tools": ["bash", {"token": "fake_nested"}]},
+        {"tools": {"bash": "fake_mapping"}},
+        {"tools": "fake_string"},
+        {"action": {"token": "fake_action"}},
+        {"action": "fake_action"},
+    ],
+)
+def test_invalid_approval_metadata_hides_summary(caplog, override) -> None:
+    grant = {"id": "demo", "tools": ["bash"], "action": "allow", **override}
+    with caplog.at_level(logging.INFO, logger="agent_shield.tool_permission.config_log"):
+        new_permission_manager().update_config({"approval_overrides": [grant]}, "demo")
+
+    assert "field=approval_overrides.demo value=***" in caplog.text
+    assert "fake_" not in caplog.text

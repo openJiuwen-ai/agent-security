@@ -5,7 +5,8 @@
 Manager keeps ``user_key → full config``.  Each publish compares the previous
 full config with the new one at print-unit granularity (top-level key, or
 ``approval_overrides.<id>``).  Within a unit, recurse to leaves and stop at
-the first difference; emit at most one line for that unit.
+the first difference; emit at most one line for that unit. Compare full
+approval records, but log only tool names and the permission action.
 """
 
 from __future__ import annotations
@@ -14,6 +15,8 @@ import copy
 import logging
 from collections.abc import Mapping
 from typing import Any, Literal
+
+from .models import PermissionLevel
 
 logger = logging.getLogger(__name__)
 
@@ -85,10 +88,27 @@ def _subtree_differs(left: Any, right: Any) -> bool:
     return left != right
 
 
+def _approval_summary_for_log(value: Any) -> dict[str, Any] | str:
+    """Hide the whole payload if approval metadata has an unexpected shape."""
+    if not isinstance(value, Mapping):
+        return "***"
+    tools = value.get("tools")
+    action = value.get("action")
+    if not isinstance(tools, list) or not all(isinstance(tool, str) for tool in tools):
+        return "***"
+    if not isinstance(action, str) or action not in tuple(PermissionLevel):
+        return "***"
+    return {"tools": tools, "action": action}
+
+
 def _emit_field(*, key: str, op: FieldOp, field: str, value: Any = None) -> None:
     if op == "remove":
         logger.info("permission.config key=%s op=remove field=%s", key, field)
         return
+    if field == "approval_overrides":
+        value = "***"
+    elif field.startswith("approval_overrides."):
+        value = _approval_summary_for_log(value)
     logger.info(
         "permission.config key=%s op=%s field=%s value=%s",
         key,
