@@ -1798,9 +1798,9 @@ curl -s -X POST http://127.0.0.1:8322/neo4j/db/neo4j/tx/commit \
 
 接口：`POST /mcp`（Streamable HTTP，挂在应用根路径，不在 `/api/v1` 下）
 
-用途：对外暴露一个工具 `sandbox_run_command`，在沙箱里执行命令。启用 `JIUWENBOX_API_TOKEN` 后同样要带 Bearer token。Host 校验默认允许 `localhost`、`localhost:8321`、`127.0.0.1`、`127.0.0.1:8321`；额外主机用逗号分隔写进 `JIUWENBOX_MCP_ALLOWED_HOSTS`。
+用途：对外暴露 MCP 工具：`sandbox_run_command`（执行命令）、`sandbox_read_file`（读取文本文件）、`sandbox_write_file`（写入 UTF-8 文本文件）、`sandbox_list_files`（列出目录）、`sandbox_delete`（删除沙箱）。启用 `JIUWENBOX_API_TOKEN` 后同样要带 Bearer token。Host 校验默认允许 `localhost`、`localhost:8321`、`127.0.0.1`、`127.0.0.1:8321`；额外主机用逗号分隔写进 `JIUWENBOX_MCP_ALLOWED_HOSTS`。
 
-工具参数：
+`sandbox_run_command` 参数：
 
 | 字段 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
@@ -1813,6 +1813,12 @@ curl -s -X POST http://127.0.0.1:8322/neo4j/db/neo4j/tx/commit \
 | `keep_sandbox` | boolean | `false` | 仅对本次新建的沙箱有效；为 `false` 时执行结束后删除 |
 
 返回字段：`sandbox_id`、`exit_code`、`stdout`、`stderr`、`duration_ms`、`created_sandbox`、`deleted_sandbox`。执行抛错时 `exit_code` 为 `-1`，`stderr` 为异常文本；若沙箱是本次创建且 `keep_sandbox` 为 `false`，仍会尝试删除。
+
+文件/生命周期工具参数均包含 `sandbox_id`，文件工具包含 `sandbox_path`：
+- `sandbox_read_file`：返回 `content`（UTF-8 文本，非法字节替换）与 `size`
+- `sandbox_write_file`：接收 `content` 文本，返回 `ok`、`bytes_written`
+- `sandbox_list_files`：可选 `recursive`、`max_depth`、`include_files`、`include_dirs`，返回 `items`
+- `sandbox_delete`：删除指定沙箱，返回 `deleted`
 
 ## 说明
 

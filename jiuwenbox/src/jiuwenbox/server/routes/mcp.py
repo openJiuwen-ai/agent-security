@@ -14,7 +14,8 @@ from pydantic import BaseModel
 
 from jiuwenbox.logging_config import configure_logging
 from jiuwenbox.models.sandbox import SandboxSpec
-from jiuwenbox.server.sandbox_manager import SandboxExecRequest
+from jiuwenbox.server.sandbox_manager import SandboxExecRequest, SandboxListRequest
+from jiuwenbox.supervisor.daemon_ipc import MAX_FILE_BYTES
 
 configure_logging()
 logger = logging.getLogger(__name__)
@@ -47,8 +48,9 @@ def _build_transport_security() -> TransportSecuritySettings:
 mcp_server = FastMCP(
     "jiuwenbox-mcp",
     instructions=(
-        "JiuwenBox sandbox execution server. "
-        "Use sandbox_run_command to execute commands inside isolated sandboxes."
+        "JiuwenBox sandbox execution server. Use sandbox_run_command to execute "
+        "commands, sandbox_read_file / sandbox_write_file / sandbox_list_files "
+        "for workspace files, and sandbox_delete to remove a sandbox."
     ),
     transport_security=_build_transport_security(),
 )
@@ -174,3 +176,162 @@ async def sandbox_run_command(
         "created_sandbox": created_sandbox,
         "deleted_sandbox": deleted_sandbox,
     }
+
+
+class SandboxReadFileParams(BaseModel):
+    """Parameters for sandbox_read_file."""
+
+    sandbox_id: str
+    sandbox_path: str
+
+
+class SandboxWriteFileParams(BaseModel):
+    """Parameters for sandbox_write_file."""
+
+    sandbox_id: str
+    sandbox_path: str
+    content: str
+
+
+class SandboxListFilesParams(BaseModel):
+    """Parameters for sandbox_list_files."""
+
+    sandbox_id: str
+    sandbox_path: str
+    recursive: bool = False
+    max_depth: int | None = None
+    include_files: bool = True
+    include_dirs: bool = True
+
+
+class SandboxDeleteParams(BaseModel):
+    """Parameters for sandbox_delete."""
+
+    sandbox_id: str
+
+
+@mcp_server.tool()
+async def sandbox_read_file(params: SandboxReadFileParams) -> dict[str, Any]:
+    """Read a UTF-8 text file from a JiuwenBox sandbox."""
+    from jiuwenbox.server.app import get_manager
+
+    try:
+        mgr = get_manager()
+        content = await mgr.download_file_from_sandbox(
+            params.sandbox_id, params.sandbox_path,
+        )
+    except FileNotFoundError:
+        return {
+            "sandbox_id": params.sandbox_id,
+            "sandbox_path": params.sandbox_path,
+            "error": f"File not found: {params.sandbox_path}",
+        }
+    except Exception as exc:
+        logger.exception("MCP sandbox_read_file failed: %s", exc)
+        return {
+            "sandbox_id": params.sandbox_id,
+            "sandbox_path": params.sandbox_path,
+            "error": str(exc),
+        }
+    return {
+        "sandbox_id": params.sandbox_id,
+        "sandbox_path": params.sandbox_path,
+        "content": content.decode("utf-8", "replace"),
+        "size": len(content),
+    }
+
+
+@mcp_server.tool()
+async def sandbox_write_file(params: SandboxWriteFileParams) -> dict[str, Any]:
+    """Write UTF-8 text content to a file inside a JiuwenBox sandbox."""
+    from jiuwenbox.server.app import get_manager
+
+    try:
+        mgr = get_manager()
+        payload = params.content.encode("utf-8")
+        if len(payload) > MAX_FILE_BYTES:
+            mgr.record_upload_rejected(
+                params.sandbox_id,
+                params.sandbox_path,
+                reason="too_large",
+                size=len(payload),
+            )
+            return {
+                "sandbox_id": params.sandbox_id,
+                "sandbox_path": params.sandbox_path,
+                "ok": False,
+                "error": "too_large",
+                "limit_bytes": MAX_FILE_BYTES,
+            }
+        await mgr.upload_file_to_sandbox(
+            params.sandbox_id, params.sandbox_path, payload,
+        )
+    except Exception as exc:
+        logger.exception("MCP sandbox_write_file failed: %s", exc)
+        return {
+            "sandbox_id": params.sandbox_id,
+            "sandbox_path": params.sandbox_path,
+            "ok": False,
+            "error": str(exc),
+        }
+    return {
+        "sandbox_id": params.sandbox_id,
+        "sandbox_path": params.sandbox_path,
+        "ok": True,
+        "bytes_written": len(payload),
+    }
+
+
+@mcp_server.tool()
+async def sandbox_list_files(params: SandboxListFilesParams) -> dict[str, Any]:
+    """List files and directories under a path in a JiuwenBox sandbox."""
+    from jiuwenbox.server.app import get_manager
+
+    try:
+        mgr = get_manager()
+        items = await mgr.list_files_in_sandbox(
+            sandbox_id=params.sandbox_id,
+            request=SandboxListRequest(
+                sandbox_path=params.sandbox_path,
+                recursive=params.recursive,
+                max_depth=params.max_depth,
+                include_files=params.include_files,
+                include_dirs=params.include_dirs,
+            ),
+        )
+    except FileNotFoundError:
+        return {
+            "sandbox_id": params.sandbox_id,
+            "sandbox_path": params.sandbox_path,
+            "error": f"Directory not found: {params.sandbox_path}",
+        }
+    except Exception as exc:
+        logger.exception("MCP sandbox_list_files failed: %s", exc)
+        return {
+            "sandbox_id": params.sandbox_id,
+            "sandbox_path": params.sandbox_path,
+            "error": str(exc),
+        }
+    return {
+        "sandbox_id": params.sandbox_id,
+        "sandbox_path": params.sandbox_path,
+        "items": items,
+    }
+
+
+@mcp_server.tool()
+async def sandbox_delete(params: SandboxDeleteParams) -> dict[str, Any]:
+    """Delete a JiuwenBox sandbox and release its runtime resources."""
+    from jiuwenbox.server.app import get_manager
+
+    try:
+        mgr = get_manager()
+        await mgr.delete_sandbox(params.sandbox_id)
+    except Exception as exc:
+        logger.exception("MCP sandbox_delete failed: %s", exc)
+        return {
+            "sandbox_id": params.sandbox_id,
+            "deleted": False,
+            "error": str(exc),
+        }
+    return {"sandbox_id": params.sandbox_id, "deleted": True}
