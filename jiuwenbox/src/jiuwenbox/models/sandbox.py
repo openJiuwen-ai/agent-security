@@ -24,6 +24,10 @@ SANDBOX_ID_FORMAT_MESSAGE = (
     "and contain only lowercase letters, digits, hyphens, and underscores "
     "(e.g. my-sb_01)"
 )
+RESERVED_SANDBOX_IDS = frozenset({"warnings"})
+RESERVED_SANDBOX_ID_MESSAGE = (
+    "sandbox_id is reserved by a static API route and cannot be used"
+)
 
 
 
@@ -51,6 +55,8 @@ def validate_custom_sandbox_id(value: str) -> str:
     """Validate a user-supplied sandbox_id; return it unchanged on success."""
     if not CUSTOM_SANDBOX_ID_RE.fullmatch(value):
         raise InvalidSandboxIdError(SANDBOX_ID_FORMAT_MESSAGE)
+    if value in RESERVED_SANDBOX_IDS:
+        raise InvalidSandboxIdError(RESERVED_SANDBOX_ID_MESSAGE)
     return value
 
 
