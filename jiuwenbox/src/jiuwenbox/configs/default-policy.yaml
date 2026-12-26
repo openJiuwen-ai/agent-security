@@ -261,7 +261,10 @@ network:
 
     # IP/CIDR ranges blocked as outbound destinations. Block rules take precedence.
     blocked_ips:
+      - "169.254.0.0/16"
       - "169.254.169.254/32"
+      - "fd00:ec2::254/128"
+      - "fe80::/10"
 
     # TCP destination ports allowed for outbound traffic when default is deny.
     allowed_ports:
@@ -373,7 +376,9 @@ conch:
     egress:
       default: allow
       allowed_ips: []
-      blocked_ips: []
+      blocked_ips:
+        - "169.254.0.0/16"
+        - "169.254.169.254/32"
     ingress:
       default: allow
       allowed_ips: []
