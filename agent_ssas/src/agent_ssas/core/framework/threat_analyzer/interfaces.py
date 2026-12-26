@@ -22,11 +22,13 @@ class ThreatAnalyzerPlugin(Protocol):
     name: str
     expected_model_type: str  # 与建模插件的 model_type 匹配
 
-    async def analyze(self, model_data: Any) -> dict[str, Any]:
+    def analyze(self, model_data: Any) -> dict[str, Any]:
         """分析建模数据并返回威胁分析报告。
 
         参数 model_data 为配对的数据建模插件输出的建模数据。
         返回威胁分析报告(简化格式),包含 has_risk、risk_level、
         risk_type、risk_score、confidence、detected_threats、evidence 等字段。
+        执行位置由流水线决定(事件循环线程或模块工作线程;auth 模式必然在工作线程),
+        在工作线程执行时不得使用 asyncio 对象,需要 I/O 时使用阻塞调用。
         """
         ...

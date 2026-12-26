@@ -351,11 +351,15 @@ class DetectionModuleManager:
 
         Returns:
             解析后的配置字典,包含 name、display_name、enabled、event_version、
-            subscribed_events、report_only_risks、modeler、analyzer 字段。
+            subscribed_events、report_only_risks、modeler、analyzer、
+            detection_execution(默认 event_loop)字段。detection_execution 决定
+            本模块所有订阅(notify / auth)的建模与分析的执行位置。
 
         Raises:
             ValueError: YAML 根节点不是 dict、缺少 name 字段、
-                缺少 data_modeling 或 threat_analysis 插件时。
+                缺少 data_modeling 或 threat_analysis 插件、
+                detection_execution 取值无效,或模块含 auth 订阅但未声明
+                worker_thread 时。
             yaml.YAMLError: YAML 解析失败时。
         """
         with open(module_yaml, "r", encoding="utf-8") as f:
@@ -398,15 +402,38 @@ class DetectionModuleManager:
                 f"module.yaml 缺少 threat_analysis 插件: {module_yaml}"
             )
 
+        # detection_execution 决定本模块所有订阅(notify / auth)的建模与分析执行位置:
+        # event_loop(默认)在事件循环线程直接执行;worker_thread 提交到模块独占工作线程。
+        # 含 auth 订阅的模块必须为 worker_thread:auth 分析固定在工作线程执行,
+        # 若 notify 路径留在事件循环线程,同一插件实例会被两个线程并发调用,加载时直接拒绝
+        detection_execution = data.get("detection_execution", "event_loop")
+        if detection_execution not in ("event_loop", "worker_thread"):
+            raise ValueError(
+                f"module.yaml 的 detection_execution 取值无效: {detection_execution!r}"
+                f"(支持 event_loop / worker_thread): {module_yaml}"
+            )
+        subscribed_events = data.get("subscribed_events", ["*"])
+        # 事件规格为 event_type[:mode](与 _register_subscription 一致),通配 * 恒为 notify
+        has_auth_subscription = any(
+            not spec.startswith("*") and spec.split(":", 1)[-1] == MODE_AUTH
+            for spec in subscribed_events
+        )
+        if has_auth_subscription and detection_execution != "worker_thread":
+            raise ValueError(
+                f"module.yaml 含 auth 订阅,notify 与 auth 路径须在同一工作线程执行,"
+                f"请设置 detection_execution: worker_thread: {module_yaml}"
+            )
+
         return {
             "name": name,
             "display_name": data.get("display_name", name),
             "enabled": data.get("enabled", True),
             "event_version": data.get("event_version", "1.0"),
-            "subscribed_events": data.get("subscribed_events", ["*"]),
+            "subscribed_events": subscribed_events,
             "auth_timeout_policy": data.get("auth_timeout_policy", "allow"),
             "analytic_type_id": data.get("analytic_type_id", 0),
             "report_only_risks": data.get("report_only_risks", False),
+            "detection_execution": detection_execution,
             "modeler": modeler_config,
             "analyzer": analyzer_config,
         }

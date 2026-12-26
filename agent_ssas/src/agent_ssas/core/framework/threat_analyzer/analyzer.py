@@ -66,7 +66,7 @@ class ThreatAnalyzer:
             getattr(plugin, "name", type(plugin).__name__),
         )
 
-    async def analyze(self, module_name: str, model_data: Any) -> dict[str, Any]:
+    def analyze(self, module_name: str, model_data: Any) -> dict[str, Any]:
         """执行指定检测模块的威胁分析。
 
         根据模块名查找已注册的威胁分析插件,调用其 analyze 方法。
@@ -92,7 +92,7 @@ class ThreatAnalyzer:
             return self._empty_report(module_name)
 
         try:
-            return await plugin.analyze(model_data)
+            return plugin.analyze(model_data)
         except Exception:
             logger.exception(
                 "威胁分析插件执行失败: module_name=%s, plugin=%s",

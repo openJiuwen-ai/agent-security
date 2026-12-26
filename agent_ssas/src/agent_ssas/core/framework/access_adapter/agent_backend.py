@@ -78,13 +78,19 @@ class AgentSSASBackend:
     async def close(self) -> None:
         """关闭数据库连接,释放资源。
 
-        取消周期性 TTL 清理任务(等待取消完成),随后关闭存储与
-        检测模块管理器。在 Windows 上,SQLite WAL 模式会锁定
+        取消周期性 TTL 清理任务(等待取消完成),随后关闭分析流水线:先取消
+        并等待其 notify 后台任务(尚未提交的分析不再提交,不会重建工作线程),
+        再关闭模块工作线程(排队中的分析任务被取消,正在执行的分析允许
+        跑完但其结果不再写入),然后关闭存储与检测模块管理器。在 Windows 上,SQLite WAL 模式会锁定
         -wal/-shm 文件句柄,若不显式关闭连接,后续清理目录会因
         文件锁定失败。调用方应在不再使用 backend 时调用此方法
         (如测试结束、进程退出前)。
         """
         await self._stop_cleanup_task()
+        try:
+            await self._pipeline.close()
+        except Exception:
+            logger.exception("关闭分析流水线异常,忽略")
         try:
             await self._storage.close()
         except Exception:

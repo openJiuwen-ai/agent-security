@@ -10,11 +10,29 @@ ThreatAnalysisPipeline 从检测模块管理器查询订阅列表,
 订阅模式(notify / auth):
 - notify 模式:异步检测,report_event 不等待结果,直接返回无风险 RiskAssessment。
   有风险的报告由后台任务写入主库 alerts 表(告警落库不受同步返回影响)。
+  建模+分析的执行位置由 module.yaml 的 detection_execution 决定:
+  event_loop(默认)在事件循环线程上直接执行;worker_thread 则提交到
+  该模块独占的工作线程执行,并受 max_pending 上限约束。
 - auth 模式:同步检测,report_event 必须等待该模块的检测结果完成后才能返回。
-  如果 auth 订阅者超过 AgentSSASConfig.auth_timeout(默认 2 秒)未返回,
-  则按该模块的 auth_timeout_policy(默认 allow)生成默认报告,不阻断业务。
+  建模+分析始终在该模块独占的工作线程上执行,因此 AgentSSASConfig.auth_timeout
+  (默认 2 秒)始终生效:等待上界为当前正在执行的一个分析 + 自身分析;
+  超时则按该模块的 auth_timeout_policy(默认 allow)生成默认报告,不阻断业务;
+  该模块 auth 待处理数达到 max_pending 时不再入队,立即按同一默认策略返回。
+  含 auth 订阅的模块必须声明 detection_execution: worker_thread(否则加载时
+  抛 ValueError),使其 notify 与 auth 两条路径同在该模块工作线程执行,
+  插件实例不会被事件循环线程与工作线程并发调用。
 - 如果有任一订阅者是 auth 模式,report_event 同步等待所有 auth 模式检测完成
   (或超时后按默认策略返回)。
+
+工作线程调度(每个检测模块独占一条线程,模块内严格串行):
+- 同一路由键(会话)内严格 FIFO,路由键依次取 aux_ids.session_id、
+  trace.trace_id、event_id 中第一个非空字符串;
+- 不同会话之间 auth 任务优先于其他会话的 notify 任务(auth 可越过其他会话
+  排队的 notify,但不能越过同会话更早的任务);
+- notify 与 auth 待处理任务数(排队 + 执行中)按模块各自计数,共用 max_pending
+  上限(不合并计数,notify 占满不会误伤有队列优先级的 auth):
+  notify 达限时跳过该次分析;auth 达限时不再入队,立即按 auth_timeout_policy
+  返回默认报告。
 """
 
 from __future__ import annotations
@@ -23,6 +41,11 @@ import asyncio
 import logging
 from typing import Any
 
+from agent_ssas.core.framework.analysis_pipeline.module_worker import (
+    PRIORITY_AUTH,
+    PRIORITY_NOTIFY,
+    ModuleWorker,
+)
 from agent_ssas.core.framework.config.settings import AgentSSASConfig
 from agent_ssas.core.framework.core_types.assessment import RiskAssessment, RiskLevel
 from agent_ssas.core.framework.core_types.event import UnifiedEvent
@@ -33,6 +56,11 @@ logger = logging.getLogger(__name__)
 # 订阅模式常量(与 module_manager 保持一致)
 MODE_NOTIFY = "notify"
 MODE_AUTH = "auth"
+
+# 建模+分析的执行位置(见 _run_module_pipeline 的 execution 参数)
+EXECUTION_LOOP = "loop"
+EXECUTION_NOTIFY = "notify"
+EXECUTION_AUTH = "auth"
 
 
 class ThreatAnalysisPipeline:
@@ -45,8 +73,13 @@ class ThreatAnalysisPipeline:
     订阅模式区分:
     - notify 模式的订阅者:后台异步执行(不等待结果),不影响 report_event 返回。
       后台任务完成后,有风险的报告统一写入主库 alerts 表。
+      建模+分析在事件循环线程还是模块工作线程执行,由模块的 detection_execution 决定。
     - auth 模式的订阅者:同步等待结果,report_event 必须等待其完成后才返回。
-      超过 AgentSSASConfig.auth_timeout 未返回时,按模块的 auth_timeout_policy 生成默认报告。
+      分析始终在模块工作线程执行,auth_timeout 超时始终生效,
+      超时后按模块的 auth_timeout_policy 生成默认报告。
+
+    每个检测模块独占一条工作线程(懒创建,首次需要时启动),
+    不再使用时应调用 close() 释放。
     """
 
     def __init__(
@@ -75,6 +108,169 @@ class ThreatAnalysisPipeline:
         self._presentation = AgentSSASThreatLog(config)
         # 后台任务引用集合, 防止 task 被 GC 回收
         self._background_tasks: set[asyncio.Task[Any]] = set()
+        # 每个检测模块独占的分析工作线程(按模块名懒创建)
+        self._workers: dict[str, ModuleWorker] = {}
+        # 各模块待处理任务数(排队 + 执行中),外层键为模块名、内层键为订阅模式
+        # (notify / auth),两者各自计数、共用 max_pending 上限
+        self._pending: dict[str, dict[str, int]] = {}
+
+    def _worker_for(self, module_name: str) -> ModuleWorker:
+        """获取检测模块独占的工作线程,不存在时懒创建。
+
+        Args:
+            module_name: 检测模块名。
+
+        Returns:
+            该模块对应的 ModuleWorker。
+        """
+        worker = self._workers.get(module_name)
+        if worker is None:
+            worker = ModuleWorker(module_name)
+            self._workers[module_name] = worker
+        return worker
+
+    @staticmethod
+    def _module_uses_worker_thread(module: Any) -> bool:
+        """判断检测模块的建模 + 分析是否在该模块独占的工作线程执行。
+
+        依据 module.yaml 解析结果 module.config["detection_execution"],
+        仅取值为 "worker_thread" 时返回 True(默认 event_loop 返回 False)。
+        该配置决定模块 notify 订阅的执行位置;auth 订阅不依赖该配置,
+        始终在工作线程执行(模块管理器保证含 auth 订阅的模块必须声明 worker_thread,
+        使 notify 与 auth 两条路径运行在同一工作线程,插件实例不会被并发调用)。
+
+        Args:
+            module: 检测模块实例。
+
+        Returns:
+            建模 + 分析是否提交到模块工作线程。
+        """
+        config = getattr(module, "config", None)
+        return (
+            isinstance(config, dict)
+            and config.get("detection_execution") == "worker_thread"
+        )
+
+    @staticmethod
+    def _routing_key(event_desc: dict[str, Any]) -> str:
+        """计算工作线程调度使用的会话路由键。
+
+        依次取 aux_ids.session_id、trace.trace_id、event_id 中第一个非空字符串,
+        使会话内 FIFO 的顺序保证按路由键生效;都没有时返回空字符串。
+
+        Args:
+            event_desc: 事件描述 json。
+
+        Returns:
+            路由键字符串。
+        """
+        aux_ids = event_desc.get("aux_ids")
+        if isinstance(aux_ids, dict):
+            session_id = aux_ids.get("session_id")
+            if isinstance(session_id, str) and session_id:
+                return session_id
+        trace = event_desc.get("trace")
+        if isinstance(trace, dict):
+            trace_id = trace.get("trace_id")
+            if isinstance(trace_id, str) and trace_id:
+                return trace_id
+        event_id = event_desc.get("event_id")
+        if isinstance(event_id, str) and event_id:
+            return event_id
+        return ""
+
+    @staticmethod
+    def _build_and_analyze(
+        module_name: str,
+        module: Any,
+        event_desc: dict[str, Any],
+    ) -> tuple[str, Any, Any]:
+        """同步执行建模 + 分析,绝不抛出异常。
+
+        可在事件循环线程或模块工作线程上调用。失败时记录日志并返回错误阶段,
+        不向外抛异常(工作线程的 Future 也不携带异常)。
+
+        Args:
+            module_name: 检测模块名。
+            module: 检测模块实例。
+            event_desc: 事件描述 json。
+
+        Returns:
+            (stage, model_data, report):stage 为 "ok" 时后两者有效;
+            为 "build_error" / "analyze_error" 时后两者为 None。
+        """
+        try:
+            model_data = module.modeler.build_model(event_desc)
+        except Exception:
+            logger.exception("数据建模失败,跳过该模块: module_name=%s", module_name)
+            return ("build_error", None, None)
+
+        try:
+            report = module.analyzer.analyze(model_data)
+        except Exception:
+            logger.exception("威胁分析失败,跳过该模块: module_name=%s", module_name)
+            return ("analyze_error", None, None)
+
+        return ("ok", model_data, report)
+
+    async def _analyze_on_worker(
+        self,
+        module_name: str,
+        module: Any,
+        event_desc: dict[str, Any],
+        priority: int,
+    ) -> tuple[str, Any, Any]:
+        """把建模 + 分析提交到模块独占的工作线程并等待结果。
+
+        Args:
+            module_name: 检测模块名。
+            module: 检测模块实例。
+            event_desc: 事件描述 json。
+            priority: 任务优先级(0=auth,1=notify)。
+
+        Returns:
+            与 _build_and_analyze 相同的 (stage, model_data, report);
+            等待失败或任务内部异常时返回 ("worker_error", None, None)。
+        """
+        cf = self._worker_for(module_name).submit(
+            self._routing_key(event_desc),
+            priority,
+            self._build_and_analyze,
+            module_name,
+            module,
+            event_desc,
+        )
+        try:
+            ok, value = await asyncio.wrap_future(cf)
+        except Exception:
+            logger.exception("工作线程分析失败: module_name=%s", module_name)
+            return ("worker_error", None, None)
+        if not ok:
+            # 工作线程不向 Future 抛异常,以 (False, exc) 返回
+            logger.error(
+                "工作线程分析失败: module_name=%s", module_name, exc_info=value
+            )
+            return ("worker_error", None, None)
+        return value
+
+    async def close(self) -> None:
+        """关闭所有模块工作线程(幂等,可重复调用)。
+
+        先取消并等待全部已登记的后台任务:尚未提交分析的 notify 后台任务不再
+        提交(关闭后不会懒创建新的工作线程),正在等待工作线程结果的任务就此结束;
+        正在事件循环线程上同步执行的分析跑完后任务才结束,close 随之返回。
+        随后关闭各模块工作线程:排队中的分析任务被取消(等待方收到
+        CancelledError),正在执行的分析允许跑完后线程退出,但其后续
+        存储/呈现不再执行,不会在存储关闭后写入。关闭后再次 run() 仍可
+        使用(懒创建新的工作线程)。
+        """
+        for task in list(self._background_tasks):
+            task.cancel()
+        await asyncio.gather(*self._background_tasks, return_exceptions=True)
+        workers = list(self._workers.values())
+        self._workers.clear()
+        for worker in workers:
+            worker.close()
 
     def track_background_task(self, task: asyncio.Task[Any]) -> None:
         """登记后台任务引用,防止被 GC 回收,完成后自动移除。
@@ -110,10 +306,17 @@ class ThreatAnalysisPipeline:
         从 unified 获取事件类型,查询订阅该事件的检测模块列表(含模式),
         分离 auth 和 notify 订阅者:
         - notify 订阅者:后台异步执行(不等待结果),后台任务完成后
-          有风险的报告统一写入主库 alerts 表。
+          有风险的报告统一写入主库 alerts 表。分析在事件循环线程还是
+          模块工作线程执行由模块的 detection_execution 决定,工作线程模式下
+          待处理数达到 max_pending 的模块本次跳过分析。
         - auth 订阅者:同步等待结果,聚合为 RiskAssessment 返回,
-          有风险的报告同样写入主库 alerts 表。
+          有风险的报告同样写入主库 alerts 表。分析始终在模块工作线程执行,
+          auth_timeout 始终生效(每个模块的等待上界 = 当前正在执行的一个分析 +
+          自身分析;各模块并行等待,不逐个累加);该模块 auth 待处理数达到
+          max_pending 时不再入队,立即按 auth_timeout_policy 返回默认报告。
         - 全 notify 时返回无风险 RiskAssessment(检测在后台异步进行)。
+
+        工作线程内同一会话(路由键)严格 FIFO,跨会话 auth 优先于 notify。
 
         Args:
             unified: 统一事件,包含 event_node、trace 等结构。
@@ -165,12 +368,18 @@ class ThreatAnalysisPipeline:
     ) -> None:
         """执行一组 notify 订阅模块的流水线,完成后统一告警落库。
 
+        notify 建模+分析的执行位置由各模块的 detection_execution 决定:
+        worker_thread 时提交到模块工作线程(按 max_pending 限流),
+        否则在事件循环线程上直接执行。
+
         Args:
             module_names: notify 模式检测模块名列表。
             event_desc: 事件描述 json。
             unified: 统一事件,用于构建告警记录的关联字段。
         """
-        reports = await self._run_subs_pipeline(module_names, event_desc)
+        reports = await self._run_subs_pipeline(
+            module_names, event_desc, execution=EXECUTION_NOTIFY
+        )
         # 有风险的报告统一写入主库 alerts 表
         # (后台任务无人 await,告警落库失败仅记日志,不影响其他流程)
         await self._write_alerts(reports, unified)
@@ -238,24 +447,35 @@ class ThreatAnalysisPipeline:
         self,
         module_names: list[str],
         event_desc: dict[str, Any],
+        *,
+        execution: str = EXECUTION_LOOP,
     ) -> list[dict[str, Any]]:
         """执行一组订阅模块的流水线,返回报告列表。
 
-        遍历每个模块执行建模→分析→存储→呈现,收集非 None 的报告。
+        各模块并发执行建模→分析→存储→呈现:子任务按 module_names 顺序调度,
+        首次挂起前即完成分析任务的提交(工作线程模式提交到各自模块线程),
+        因此同一事件内各模块按顺序提交、慢模块不推迟其他模块开始分析;
+        同一会话先后到达的事件,其后台任务也按到达顺序调度,各模块接收
+        分析任务的顺序与事件到达顺序一致(工作线程的会话内 FIFO 以此为前提)。
+        随后统一等待汇总,收集非 None 的报告。
+        execution 透传给 _run_module_pipeline,决定建模+分析的执行位置。
 
         Args:
             module_names: 检测模块名列表。
             event_desc: 事件描述 json。
+            execution: 执行方式,"loop"(事件循环线程)/"notify"/"auth"。
 
         Returns:
             威胁分析报告列表(跳过失败模块)。
         """
-        reports: list[dict[str, Any]] = []
-        for module_name in module_names:
-            report = await self._run_module_pipeline(module_name, event_desc)
-            if report is not None:
-                reports.append(report)
-        return reports
+        results = await asyncio.gather(
+            *(
+                self._run_module_pipeline(name, event_desc, execution=execution)
+                for name in module_names
+            ),
+            return_exceptions=True,
+        )
+        return [report for report in results if isinstance(report, dict)]
 
     async def _run_auth_subs_pipeline(
         self,
@@ -264,8 +484,14 @@ class ThreatAnalysisPipeline:
     ) -> list[dict[str, Any]]:
         """执行 auth 模式订阅模块的流水线(含超时控制),返回报告列表。
 
-        对每个 auth 模块使用 asyncio.wait_for 控制超时。
-        超时后按模块的 auth_timeout_policy(默认 allow)生成默认报告。
+        各 auth 模块并发提交并各自等待,对每个模块使用 asyncio.wait_for 控制
+        超时:模块之间不逐个累加等待,总等待上界为单个模块的上界。
+        分析始终提交到模块工作线程执行,事件循环不被阻塞,因此超时定时器
+        始终生效:每个模块的等待上界为该模块当前正在执行的一个分析 +
+        自身的分析。超时后按模块的 auth_timeout_policy(默认 allow)生成默认
+        报告,被取消的分析若仍在排队则不再执行,正在执行的则允许跑完(结果丢弃)。
+        该模块 auth 待处理数(排队 + 执行中)达到 max_pending 时不再入队,
+        直接按同一默认策略返回,不等待工作线程。
 
         Args:
             module_names: auth 模式检测模块名列表。
@@ -274,16 +500,16 @@ class ThreatAnalysisPipeline:
         Returns:
             威胁分析报告列表(含超时后生成的默认报告)。
         """
-        reports: list[dict[str, Any]] = []
         timeout = self._config.auth_timeout
-        for module_name in module_names:
+
+        async def _run_with_timeout(module_name: str) -> dict[str, Any] | None:
             try:
-                report = await asyncio.wait_for(
-                    self._run_module_pipeline(module_name, event_desc),
+                return await asyncio.wait_for(
+                    self._run_module_pipeline(
+                        module_name, event_desc, execution=EXECUTION_AUTH
+                    ),
                     timeout=timeout,
                 )
-                if report is not None:
-                    reports.append(report)
             except TimeoutError:
                 logger.warning(
                     "auth 模式检测超时,按默认策略返回: "
@@ -291,22 +517,24 @@ class ThreatAnalysisPipeline:
                     module_name,
                     timeout,
                 )
-                report = self._make_timeout_report(
-                    module_name, event_desc
-                )
-                if report is not None:
-                    reports.append(report)
-        return reports
+                return self._make_timeout_report(module_name, event_desc)
+
+        results = await asyncio.gather(
+            *(_run_with_timeout(module_name) for module_name in module_names),
+            return_exceptions=True,
+        )
+        return [report for report in results if isinstance(report, dict)]
 
     def _make_timeout_report(
         self,
         module_name: str,
         event_desc: dict[str, Any],
     ) -> dict[str, Any]:
-        """根据检测模块的 auth_timeout_policy 生成超时默认报告。
+        """根据检测模块的 auth_timeout_policy 生成默认报告。
 
         从 module.yaml 的 auth_timeout_policy 字段读取策略(默认 allow),
-        生成对应的威胁分析报告。
+        生成对应的威胁分析报告。auth 超时与 auth 待处理数达到 max_pending
+        两种情况均使用该默认报告。
 
         Args:
             module_name: 检测模块名。
@@ -361,9 +589,23 @@ class ThreatAnalysisPipeline:
         self,
         module_name: str,
         event_desc: dict[str, Any],
+        *,
+        execution: str = EXECUTION_LOOP,
     ) -> dict[str, Any] | None:
         """执行单个检测模块的流水线:建模→分析→存储→呈现。
 
+        建模 + 分析(纯 CPU 计算)的执行位置由 execution 决定:
+        - "loop":在事件循环线程上直接同步调用(默认,兼容直接调用方);
+        - "notify":notify 模式。模块 detection_execution 为 worker_thread 时
+          提交到该模块独占的工作线程(按会话路由键 FIFO、跨会话 auth 优先),
+          该模块 notify 待处理数(排队 + 执行中)达到 max_pending 时
+          跳过本次分析;否则与 "loop" 相同;
+        - "auth":auth 模式,始终提交到该模块独占的工作线程,
+          保证 asyncio.wait_for 的 auth_timeout 定时器能够触发;
+          该模块 auth 待处理数达到 max_pending 时不再入队,立即返回默认报告。
+        notify 与 auth 按模块各自计数、共用 max_pending 上限;名额在 finally
+        中释放,超时取消的 auth 任务同样释放(其已开始的分析在工作线程继续
+        跑完,结果丢弃)。
         任一步骤异常时记录日志并跳过该模块,不影响其他模块的执行。
         建模或分析失败时返回 None;存储或呈现失败时仍返回已产出的报告。
         模块启用 report_only_risks 时,无风险报告仍用于聚合,
@@ -372,31 +614,57 @@ class ThreatAnalysisPipeline:
         Args:
             module_name: 检测模块名。
             event_desc: 事件描述 json,包含 event_node、aux_ids、trace 等字段。
+            execution: 建模 + 分析的执行方式,取值 "loop" / "notify" / "auth"。
 
         Returns:
-            威胁分析报告(简化格式);建模或分析失败时返回 None。
+            威胁分析报告(简化格式);建模或分析失败时返回 None;
+            auth 待处理数达限时返回按 auth_timeout_policy 生成的默认报告。
         """
         module = self._module_manager.get_module(module_name)
         if module is None:
             logger.warning("未找到检测模块: module_name=%s", module_name)
             return None
 
-        # 数据建模:直接调用检测模块的建模插件
-        try:
-            model_data = await module.modeler.build_model(event_desc)
-        except Exception:
-            logger.exception(
-                "数据建模失败,跳过该模块: module_name=%s", module_name
-            )
-            return None
+        # 数据建模 + 威胁分析:按执行方式选择在事件循环线程直接调用,
+        # 或提交到模块独占的工作线程(auth 一律走工作线程,notify 由模块决定)
+        if execution == EXECUTION_AUTH or self._module_uses_worker_thread(module):
+            # execution 取值即订阅模式名(notify / auth),直接作为计数键
+            counters = self._pending.setdefault(module_name, {})
+            pending = counters.get(execution, 0)
+            max_pending = self._config.max_pending
+            if pending >= max_pending:
+                # notify 与 auth 各自计数、共用上限:notify 达限时跳过本次分析;
+                # auth 达限时不再入队,立即按 auth_timeout_policy 返回默认报告
+                if execution == EXECUTION_AUTH:
+                    logger.warning(
+                        "auth 待处理任务已达上限,按默认策略返回: "
+                        "module_name=%s pending=%s max=%s",
+                        module_name,
+                        pending,
+                        max_pending,
+                    )
+                    return self._make_timeout_report(module_name, event_desc)
+                logger.warning(
+                    "notify 待处理任务已达上限,跳过分析: module_name=%s pending=%s max=%s",
+                    module_name,
+                    pending,
+                    max_pending,
+                )
+                return None
+            counters[execution] = pending + 1
+            priority = PRIORITY_AUTH if execution == EXECUTION_AUTH else PRIORITY_NOTIFY
+            try:
+                outcome = await self._analyze_on_worker(
+                    module_name, module, event_desc, priority
+                )
+            finally:
+                counters[execution] -= 1
+        else:
+            outcome = self._build_and_analyze(module_name, module, event_desc)
 
-        # 威胁分析:直接调用检测模块的分析插件
-        try:
-            report = await module.analyzer.analyze(model_data)
-        except Exception:
-            logger.exception(
-                "威胁分析失败,跳过该模块: module_name=%s", module_name
-            )
+        stage, _model_data, report = outcome
+        if stage != "ok":
+            # 建模/分析失败或工作线程等待失败,日志已在对应位置记录
             return None
 
         # 校验报告类型

@@ -79,13 +79,13 @@ class TestSecurityRailDetection:
         """验证 SecurityRailAnalyzer 处理安全检测事件(策略 deny 场景),输出风险报告。"""
         analyzer = SecurityRailAnalyzer()
         event_desc = TestSecurityRailDetection._make_security_event_desc()
-        report = await analyzer.analyze(event_desc)
+        report = analyzer.analyze(event_desc)
         assert report["has_risk"] is True
         assert report["risk_level"] == "medium"
         assert report["risk_type"] == "tool_permission_denied"
-        assert report["risk_score"] == 50.0  # medium -> 50
+        assert report["risk_score"] == pytest.approx(50.0)  # medium -> 50
         # 拒绝场景分类确定性: policy_deny 前缀精确匹配,置信度 0.9(OCSF High/90)
-        assert report["confidence"] == 0.9
+        assert report["confidence"] == pytest.approx(0.9)
         assert report["detected_threats"] == ["tool_permission_denied"]
         assert report["module_name"] == "security_rail_detection"
         assert report["analytic_name"] == "Tool Permission Denied"
@@ -112,12 +112,12 @@ class TestSecurityRailDetection:
             risk_level="low",
             deny_reason="user_reject",
         )
-        report = await analyzer.analyze(event_desc)
+        report = analyzer.analyze(event_desc)
         assert report["has_risk"] is True
         assert report["risk_level"] == "low"
-        assert report["risk_score"] == 25.0  # low -> 25
+        assert report["risk_score"] == pytest.approx(25.0)  # low -> 25
         # 拒绝场景分类确定性: user_reject 由排除法推断,置信度 0.75(OCSF Medium/75)
-        assert report["confidence"] == 0.75
+        assert report["confidence"] == pytest.approx(0.75)
         assert report["analytic_name"] == "Tool Permission Rejected"
         assert report["description"] == "User rejected the tool call to bash"
         # 用户主动拒绝:仅记录,不告警
@@ -133,12 +133,12 @@ class TestSecurityRailDetection:
             risk_level="medium",
             deny_reason="unknown",
         )
-        report = await analyzer.analyze(event_desc)
+        report = analyzer.analyze(event_desc)
         assert report["has_risk"] is True
         assert report["risk_level"] == "medium"
-        assert report["risk_score"] == 50.0  # medium -> 50
+        assert report["risk_score"] == pytest.approx(50.0)  # medium -> 50
         # 拒绝场景分类确定性: unknown 决策缺失保守回退,置信度 0.6(OCSF Low/60)
-        assert report["confidence"] == 0.6
+        assert report["confidence"] == pytest.approx(0.6)
         assert report["analytic_name"] == "Tool Permission Denied"
         assert report["description"] == "PermissionInterruptRail denied the tool call to bash"
 
@@ -149,7 +149,7 @@ class TestSecurityRailDetection:
         """验证 SecurityRailAnalyzer 跳过非安全检测事件(lifecycle)。"""
         analyzer = SecurityRailAnalyzer()
         event_desc = TestSecurityRailDetection._make_lifecycle_event_desc()
-        report = await analyzer.analyze(event_desc)
+        report = analyzer.analyze(event_desc)
         assert report["has_risk"] is False
         assert report["risk_level"] == "safe"
         # 跳过报告保持 recommended_actions 为空列表
@@ -161,7 +161,7 @@ class TestSecurityRailDetection:
     async def test_analyzer_handles_non_dict_input() -> None:
         """验证传入非 dict 时返回无风险报告。"""
         analyzer = SecurityRailAnalyzer()
-        report = await analyzer.analyze("not a dict")  # type: ignore[arg-type]
+        report = analyzer.analyze("not a dict")  # type: ignore[arg-type]
         assert report["has_risk"] is False
 
     @staticmethod
@@ -173,7 +173,7 @@ class TestSecurityRailDetection:
         event_desc = TestSecurityRailDetection._make_security_event_desc(
             evidence={"detail": "tool not allowed"}
         )
-        report = await analyzer.analyze(event_desc)
+        report = analyzer.analyze(event_desc)
         # evidence 为自定义字段,包含 risk_source 和 decision(见 9.4.2 节)
         # decision 优先从 risk_assessment 中获取
         assert report["evidence"]["risk_source"] == "PermissionInterruptRail"

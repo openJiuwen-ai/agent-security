@@ -8,6 +8,8 @@ _resolve_ssas_home 环境变量优先级。
 
 from __future__ import annotations
 
+import dataclasses
+import logging
 from pathlib import Path
 
 import pytest
@@ -52,7 +54,6 @@ class TestAgentSSASConfig:
         storage_backend 为预留字段(v0.1 仅支持 sqlite,无其他后端实现),
         fail-open 风格:配置错误不阻断启动,行为透明(值保留原样)。
         """
-        import logging
 
         with caplog.at_level(logging.WARNING, logger="agent_ssas.core.framework.config.settings"):
             c = AgentSSASConfig.from_dict({"storage_backend": "postgres"})
@@ -172,6 +173,64 @@ class TestAgentSSASConfig:
         # 未提供时保留默认值
         c2 = AgentSSASConfig.from_dict({})
         assert c2.cleanup_interval_hours == 24
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    def test_max_pending_from_dict() -> None:
+        """验证 from_dict 识别 max_pending 字段(含默认值 256)。"""
+        c = AgentSSASConfig.from_dict({"max_pending": 1})
+        assert c.max_pending == 1
+        # 未提供时保留默认值
+        c2 = AgentSSASConfig.from_dict({})
+        assert c2.max_pending == 256
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    def test_max_pending_env_override(
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """验证 SSAS_MAX_PENDING 环境变量覆盖 max_pending。"""
+        monkeypatch.setenv("SSAS_MAX_PENDING", "2")
+        c = AgentSSASConfig.from_dict({})
+        assert c.max_pending == 2
+        # 非法值忽略,保留默认值
+        monkeypatch.setenv("SSAS_MAX_PENDING", "not-a-number")
+        c2 = AgentSSASConfig.from_dict({})
+        assert c2.max_pending == 256
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    def test_max_pending_below_one_clamped(
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """验证 max_pending 小于 1 时按 1 处理并记录 warning。"""
+        caplog.set_level(logging.WARNING, logger="agent_ssas.core.framework.config.settings")
+        c = AgentSSASConfig.from_dict({"max_pending": 0})
+        assert c.max_pending == 1
+        assert any("max_pending" in r.message for r in caplog.records)
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    def test_max_pending_below_one_clamped_on_direct_construct(
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """验证直接构造 AgentSSASConfig 时 max_pending 小于 1 同样按 1 处理。"""
+        caplog.set_level(logging.WARNING, logger="agent_ssas.core.framework.config.settings")
+        c = AgentSSASConfig(max_pending=0)
+        assert c.max_pending == 1
+        assert any("max_pending" in r.message for r in caplog.records)
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    def test_max_pending_below_one_clamped_on_replace() -> None:
+        """验证 dataclasses.replace 传入无效 max_pending 时同样按 1 处理。"""
+        c = dataclasses.replace(AgentSSASConfig(), max_pending=0)
+        assert c.max_pending == 1
 
     @staticmethod
     @pytest.mark.unit

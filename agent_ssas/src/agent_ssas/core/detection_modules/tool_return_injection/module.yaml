@@ -4,6 +4,8 @@ enabled: false  # 默认关闭：需经 config.yaml 的 ssas.modules.tool_return
 event_version: "1.0"
 subscribed_events:
   - "tool_output"        # notify 模式(默认),后台异步检测,不参与决策阻断
+# 分析器同步阻塞等待 agent_shield SDK 的协程结果,放到模块独占工作线程执行,避免占用事件循环
+detection_execution: worker_thread
 analytic_type_id: 1
 
 plugins:

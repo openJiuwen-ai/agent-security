@@ -65,7 +65,7 @@ class DataModeler:
             getattr(plugin, "name", type(plugin).__name__),
         )
 
-    async def build_model(self, module_name: str, event_desc: dict[str, Any]) -> Any:
+    def build_model(self, module_name: str, event_desc: dict[str, Any]) -> Any:
         """为指定检测模块构建建模数据。
 
         根据模块名查找已注册的数据建模插件,调用其 build_model 方法。
@@ -94,7 +94,7 @@ class DataModeler:
             return None
 
         try:
-            return await plugin.build_model(event_desc)
+            return plugin.build_model(event_desc)
         except Exception:
             logger.exception(
                 "数据建模插件执行失败: module_name=%s, plugin=%s",
