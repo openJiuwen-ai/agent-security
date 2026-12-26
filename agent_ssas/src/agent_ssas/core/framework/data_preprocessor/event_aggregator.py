@@ -166,9 +166,11 @@ class EventAggregator:
             aux_ids=self._build_aux_ids(end_event),
         )
 
-        # 从栈中移除已聚合的 llm_input 和其间的工具调用
-        if start_index >= 0:
-            del self._stack[start_index:]
+        # 不从栈中移除已聚合的 llm_input 和其间的工具调用。
+        # _aggregate_interaction 在 invoke_end 到达时会遍历栈中的
+        # llm_input/llm_output 进行配对收集,最后统一清理。
+        # 如果此处 del 掉,llm_output 将不在栈中,_aggregate_interaction
+        # 的 llm_calls 会永远为空列表。
 
         return [aggregated]
 
@@ -208,11 +210,31 @@ class EventAggregator:
         if start_index >= 0:
             for j in range(start_index + 1, len(self._stack)):
                 stack_node = self._stack[j].event_node
+                # 只收集同一 interaction 内的事件,避免交错会话串用
+                if (
+                    stack_node.interaction_seq != interaction_seq
+                    or stack_node.session_id != session_id
+                ):
+                    continue
                 if stack_node.event_type == "llm_output":
+                    # 向前查找同 llm_call_seq 且同 session 的 llm_input 事件,
+                    # 配对 input/output,而非硬编码空 input。
+                    llm_input_content = ""
+                    llm_start_time = stack_node.timestamp
+                    for k in range(j - 1, start_index, -1):
+                        prev_node = self._stack[k].event_node
+                        if (
+                            prev_node.event_type == "llm_input"
+                            and prev_node.llm_call_seq == stack_node.llm_call_seq
+                            and prev_node.session_id == session_id
+                        ):
+                            llm_input_content = prev_node.input_content
+                            llm_start_time = prev_node.timestamp
+                            break
                     llm_calls.append(self._build_llmcall_event(
                         node_id=stack_node.node_id,
-                        contents=("", stack_node.output_content),
-                        time_range=(stack_node.timestamp, stack_node.timestamp),
+                        contents=(llm_input_content, stack_node.output_content),
+                        time_range=(llm_start_time, stack_node.timestamp),
                         tool_calls=[],
                         aux_ids=self._build_aux_ids(self._stack[j]),
                     ))
@@ -224,9 +246,21 @@ class EventAggregator:
             aux_ids=self._build_aux_ids(end_event),
         )
 
-        # 从栈中移除已聚合的整个 interaction 的事件
+        # 从栈中移除已聚合的本次 interaction 的事件。
+        # 只移除同一 interaction_seq + session_id 的事件,
+        # 避免交错会话时误删其他会话的事件。
         if start_index >= 0:
-            del self._stack[start_index:]
+            keep: list[UnifiedEvent] = []
+            for i, ev in enumerate(self._stack):
+                if i < start_index:
+                    keep.append(ev)
+                    continue
+                if ev.event_node.interaction_seq != interaction_seq:
+                    keep.append(ev)
+                    continue
+                if ev.event_node.session_id != session_id:
+                    keep.append(ev)
+            self._stack[:] = keep
 
         return [aggregated]
 
