@@ -54,7 +54,10 @@ from jiuwenbox.server.runtime.base import (
 )
 from jiuwenbox.server.runtime.capabilities import RuntimeCapabilities
 from jiuwenbox.server.runtime.errors import LimitExceededError, RuntimeUnavailableError
-from jiuwenbox.server.runtime.windows.write_roots import windows_write_roots
+from jiuwenbox.server.runtime.windows.write_roots import (
+    windows_bounded_acl_roots,
+    windows_write_roots,
+)
 from jiuwenbox.server.workspace import WIN_SANDBOX_WORKSPACE_ROOT
 from jiuwenbox.supervisor.win_acl_ownership import AclOwner, WindowsAclOwnershipConflict
 from jiuwenbox.supervisor.win_dns_guard import DnsGuard, DnsGuardPolicy
@@ -119,18 +122,8 @@ class BackgroundJob:
 
 
 def _bounded_acl_roots(workspace, read_write, bind_mounts) -> list[str]:
-    """Collect non-empty ACL roots from the workspace and policy paths."""
-
-    candidates = [workspace]
-    if read_write:
-        candidates.extend(read_write)
-    for mount in bind_mounts or []:
-        candidates.append(mount.sandbox_path)
-    roots = []
-    for path in candidates:
-        if path:
-            roots.append(path)
-    return roots
+    """Collect validated Windows ACL roots without calling back into PolicyEngine."""
+    return windows_bounded_acl_roots(workspace, read_write, bind_mounts)
 
 
 def _summarize_command(command: list[str], max_length: int = 180) -> str:
