@@ -6,13 +6,79 @@ import asyncio
 import tempfile
 from pathlib import Path
 
+import pytest
+
 from agent_shield.tool_permission import PermissionLevel
 from agent_shield.tool_permission.engine import PermissionEngine
-from agent_shield.tool_permission.fileguard.file_guard import build_file_guard_checker
+from agent_shield.tool_permission.fileguard.file_guard import (
+    build_file_guard_checker,
+    normalize_path_guard_config,
+)
 
 
 def _run(awaitable):
     return asyncio.run(awaitable)
+
+
+@pytest.mark.parametrize("source_order", [["user", "cloud"], ["cloud"]])
+def test_composed_path_rule_without_layer_keeps_deny(tmp_path, caplog, source_order) -> None:
+    checker = build_file_guard_checker({
+        "composition": {"source_order": source_order},
+        "file_guard": {"enabled": True, "paths": [{"path": str(tmp_path), "read": "deny"}]},
+    })
+
+    assert checker is not None
+    result = checker.evaluate_accesses([(tmp_path / "fixture.txt", "read")])
+    assert result is not None
+    assert result.permission is PermissionLevel.DENY
+    assert "missing layer; using unscoped precedence" in caplog.text
+
+
+def test_composed_unscoped_allow_does_not_override_named_layer(tmp_path) -> None:
+    checker = build_file_guard_checker({
+        "composition": {"source_order": ["user", "cloud"]},
+        "file_guard": {
+            "enabled": True,
+            "paths": [
+                {"path": str(tmp_path), "read": "allow"},
+                {"path": str(tmp_path), "read": "ask", "layer": "cloud"},
+            ],
+        },
+    })
+
+    assert checker is not None
+    result = checker.evaluate_accesses([(tmp_path / "fixture.txt", "read")])
+    assert result is not None
+    assert result.permission is PermissionLevel.ASK
+    assert result.matched_rule is not None and "source:cloud" in result.matched_rule
+
+
+def test_composed_path_rule_warns_for_disabled_explicit_layer(tmp_path, caplog) -> None:
+    checker = build_file_guard_checker({
+        "composition": {"source_order": ["user"]},
+        "file_guard": {
+            "enabled": True,
+            "paths": [{"path": str(tmp_path), "read": "allow", "layer": "cloud"}],
+        },
+    })
+
+    assert checker is not None
+    result = checker.evaluate_accesses([(tmp_path / "fixture.txt", "read")])
+    assert result is not None
+    assert result.permission is PermissionLevel.ASK
+    assert "layer cloud is not enabled; skipping rule" in caplog.text
+
+
+@pytest.mark.parametrize("layer", ["unknown", False])
+def test_composed_path_rule_rejects_invalid_explicit_layer(tmp_path, layer) -> None:
+    with pytest.raises(ValueError, match=r"invalid file_guard\.paths layer"):
+        normalize_path_guard_config({
+            "composition": {"source_order": ["user"]},
+            "file_guard": {
+                "enabled": True,
+                "paths": [{"path": str(tmp_path), "read": "deny", "layer": layer}],
+            },
+        })
 
 
 def test_file_guard_denies_outside_workspace() -> None:
