@@ -18,7 +18,7 @@ from agent_shield.tool_permission.netguard.iptext import ipv4, ipv6
 from agent_shield.tool_permission.netguard.tool_policy import NetworkToolPolicy
 from agent_shield.tool_permission.routing import CandidateKind, is_network_tool
 
-FETCH_TOOLS = ("mcp_fetch_webpage", "fetch_webpage", "web_fetch_webpage")
+FETCH_TOOLS = ("fetch", "mcp_fetch_webpage", "fetch_webpage", "web_fetch_webpage")
 URL = "https://example.com/page"
 ARGS = {"url": URL}
 CONNECTION = {**ARGS, "resolved_addresses": [ipv4(8, 8, 8, 8)], "connect_address": ipv4(8, 8, 8, 8)}
@@ -96,14 +96,21 @@ def test_network_global_default_is_not_replaced_by_c_allow(level):
 
 
 @pytest.mark.parametrize("tool", ("fetch", "mcp_free_search", "mcp_paid_search"))
-def test_other_network_tools_get_a_baseline_without_inventing_url_support(tool):
+def test_other_network_tools_enforce_url_policy_and_keep_baseline_without_url(tool):
     cfg = config(action="deny")
     cfg["tools"][tool] = "allow"
-    result = check(PermissionEngine(cfg), tool)
-    assert result.permission is L.ALLOW
-    assert result.matched_rule == "tools." + tool
+    engine = PermissionEngine(cfg)
+    # With a URL argument, every canonical network tool enforces net_guard URL rules.
+    with_url = check(engine, tool)
+    assert with_url.permission is L.DENY
+    assert with_url.matched_rule == "net_guard:url:example.com"
+    # Search tools without a URL abstain from URL policy and fall back to tool baseline.
+    if tool != "fetch":
+        no_url = check(engine, tool, {"query": "openjiuwen"})
+        assert no_url.permission is L.ALLOW
+        assert no_url.matched_rule == "tools." + tool
     # Its actual HTTP target must separately pass network_connect.
-    assert check(PermissionEngine(cfg), "network_connect", CONNECTION).permission is L.DENY
+    assert check(engine, "network_connect", CONNECTION).permission is L.DENY
 
 
 def test_c_allow_does_not_replace_an_absent_a_policy_with_allow():

@@ -80,7 +80,7 @@ _FILE_TOOLS = frozenset(
         "save_file_to_file_manager",
     }
 )
-_NETWORK_TOOLS = frozenset(
+NETWORK_TOOLS = frozenset(
     {
         "fetch",
         "mcp_fetch_webpage",
@@ -91,12 +91,18 @@ _NETWORK_TOOLS = frozenset(
         "network_connect",
     }
 )
+_NETWORK_TOOLS = NETWORK_TOOLS
 
 
 def _tool_basename(value: object) -> str:
     if not isinstance(value, str):
         return ""
     return os.path.basename(value.strip().replace("\\", "/")).lower()
+
+
+def canonical_tool_name(value: object) -> str:
+    """Return the lowercased basename used to match canonical tool sets."""
+    return _tool_basename(value)
 
 
 def _dialect_from_args(tool_args: Mapping[str, Any]) -> CommandDialect | None:
@@ -247,9 +253,11 @@ def route_matches(route: RouteContext, interests: object) -> bool:
 __all__ = [
     "CandidateKind",
     "CommandDialect",
+    "NETWORK_TOOLS",
     "RouteContext",
     "RouteInterest",
     "SecurityTarget",
+    "canonical_tool_name",
     "is_file_tool",
     "is_network_tool",
     "is_shell_tool",
