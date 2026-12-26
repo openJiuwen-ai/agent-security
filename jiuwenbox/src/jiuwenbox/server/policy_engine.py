@@ -11,7 +11,12 @@ from pathlib import Path, PurePosixPath
 
 import yaml
 from jiuwenbox.server.runtime.errors import PolicyValidationError
-from jiuwenbox.server.runtime.windows.write_roots import windows_write_roots
+from jiuwenbox.server.runtime.windows.write_roots import (
+    is_sensitive_host_path,
+    is_standard_read_only_mount,
+    is_windows_host_path,
+    windows_write_roots,
+)
 from jiuwenbox.server.conch_policy import ConchRunAsError, resolve_conch_run_as
 
 from jiuwenbox.logging_config import configure_logging
@@ -41,27 +46,6 @@ class PolicyEngine:
     # tiny on purpose - a single dedicated namespace - so users have no
     # legitimate reason to ever name it.
     _RESERVED_SANDBOX_PATHS: tuple[str, ...] = ("/jiuwenbox",)
-    _SENSITIVE_HOST_POSIX_PATHS: tuple[str, ...] = (
-        "/etc",
-        "/proc",
-        "/sys",
-        "/dev",
-        "/boot",
-        "/root",
-        "/var/run/docker.sock",
-        "/run/docker.sock",
-        "/var/run/containerd",
-    )
-    _STANDARD_READ_ONLY_MOUNTS = frozenset({
-        "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/host.conf",
-        "/etc/ssl/certs", "/etc/ssl/openssl.cnf", "/etc/pki",
-    })
-    _SENSITIVE_HOST_WIN_SUBPATHS: tuple[str, ...] = (
-        "windows",
-        "programdata",
-        "program files",
-        "program files (x86)",
-    )
 
     def __init__(self, policies_dir: Path | None = None) -> None:
         self.policies_dir = policies_dir or JIUWENBOX_HOME / "policies"
@@ -137,42 +121,7 @@ class PolicyEngine:
     @classmethod
     def is_sensitive_host_path(cls, path: str) -> bool:
         """Return True iff ``path`` targets a sensitive host system path or contains traversal."""
-        if not path:
-            return False
-        from pathlib import PureWindowsPath
-
-        raw = path.strip()
-        if "\x00" in raw:
-            return True
-        if PurePosixPath(raw).parts and ".." in PurePosixPath(raw).parts:
-            return True
-        if PureWindowsPath(raw).parts and ".." in PureWindowsPath(raw).parts:
-            return True
-
-        win = PureWindowsPath(raw)
-        if (win.drive and not raw.startswith("/")) or raw.startswith("\\\\"):
-            # Reject bare drive roots like C:\ or C:/
-            parts_lower = [p.lower() for p in win.parts]
-            if len(parts_lower) <= 1:
-                return True
-            first_rel = parts_lower[1]
-            if first_rel in cls._SENSITIVE_HOST_WIN_SUBPATHS:
-                return True
-            if first_rel == "users" and len(parts_lower) == 2:
-                return True
-            return False
-
-        posix_text = raw.replace("\\", "/")
-        if posix_text.startswith("/"):
-            posix_text = "/" + posix_text.lstrip("/")
-        posix = PurePosixPath(posix_text)
-        if posix == PurePosixPath("/"):
-            return True
-        for sensitive in cls._SENSITIVE_HOST_POSIX_PATHS:
-            sens_path = PurePosixPath(sensitive)
-            if posix == sens_path or posix.is_relative_to(sens_path):
-                return True
-        return False
+        return is_sensitive_host_path(path)
 
     @staticmethod
     def _sensitive_host_path_error(path: str) -> PolicyValidationError:
@@ -304,13 +253,14 @@ class PolicyEngine:
                 raise PolicyValidationError(
                     "Filesystem bind mount paths must be absolute paths"
                 )
-            standard_read_only_mount = (
-                mount.mode == "ro"
-                and mount.host_path == mount.sandbox_path
-                and mount.host_path in cls._STANDARD_READ_ONLY_MOUNTS
-            )
-            if cls.is_sensitive_host_path(mount.host_path) and not standard_read_only_mount:
+            if cls.is_sensitive_host_path(mount.host_path) and not is_standard_read_only_mount(
+                mount
+            ):
                 raise cls._sensitive_host_path_error(mount.host_path)
+            if is_windows_host_path(mount.sandbox_path) and cls.is_sensitive_host_path(
+                mount.sandbox_path
+            ):
+                raise cls._sensitive_host_path_error(mount.sandbox_path)
             if (
                 cls._is_reserved_workspace_path(mount.host_path, workspace_root)
                 or cls._is_reserved_workspace_path(
