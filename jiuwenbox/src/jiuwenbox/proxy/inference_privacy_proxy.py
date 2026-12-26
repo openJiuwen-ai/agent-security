@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hmac
 import logging
 import re
 import ssl
@@ -119,6 +120,7 @@ class InferencePrivacyProxyConfig:
     listen_port: int = 0
     listen_host: str = "127.0.0.1"
     routes: list[ProxyRoute] = field(default_factory=list)
+    auth_token: str = field(default="", repr=False)
 
 
 class InferencePrivacyProxy:
@@ -279,7 +281,7 @@ class InferencePrivacyProxy:
         injected = False
 
         for pattern, replacement in patterns:
-            new_result = re.sub(pattern, replacement, result)
+            new_result = re.sub(pattern, replacement, result, flags=re.IGNORECASE)
             if new_result != result:
                 injected = True
                 result = new_result
@@ -315,6 +317,87 @@ class InferencePrivacyProxy:
     def inject_api_key(self, headers: bytes, route: ProxyRoute) -> bytes:
         """Public wrapper for API key header injection."""
         return self._inject_api_key(headers, route)
+
+    @staticmethod
+    def _extract_proxy_auth_token(header_block: bytes) -> bytes:
+        """Extract caller proxy credentials from X-Proxy-Auth or Authorization Bearer."""
+        supplied = b""
+        for line in header_block.split(b"\r\n")[1:]:
+            name, sep, value = line.partition(b":")
+            if not sep:
+                continue
+            header_name = name.strip().lower()
+            header_value = value.strip()
+            if header_name == b"x-proxy-auth":
+                return header_value
+            if header_name == b"authorization" and header_value.lower().startswith(b"bearer "):
+                supplied = header_value[7:].strip()
+        return supplied
+
+    @staticmethod
+    def _build_upstream_headers(
+        header_lines: list[str],
+        route: ProxyRoute,
+        new_request_line: str,
+        proxy_token: bytes,
+    ) -> list[str]:
+        """Rewrite Host, strip consumed proxy credentials, and inject route API key if needed."""
+        new_headers = [new_request_line]
+        consumed_bearer_proxy_token = False
+        has_upstream_api_auth = False
+
+        for line in header_lines[1:]:
+            header_name, _, value = line.partition(":")
+            header_name = header_name.strip().lower()
+            if header_name == "host":
+                new_headers.append(f"Host: {route.target_host}")
+                continue
+            if proxy_token and header_name == "x-proxy-auth":
+                continue
+            if proxy_token and header_name == "authorization":
+                scheme, _, token = value.strip().partition(" ")
+                if scheme.lower() == "bearer" and hmac.compare_digest(
+                    token.strip().encode("utf-8"),
+                    proxy_token,
+                ):
+                    consumed_bearer_proxy_token = True
+                    continue
+            if header_name in ("authorization", "x-api-key"):
+                has_upstream_api_auth = True
+            new_headers.append(line)
+
+        if (
+            consumed_bearer_proxy_token
+            and route.api_key
+            and not route.basic_username
+            and not has_upstream_api_auth
+        ):
+            new_headers.append(f"Authorization: Bearer {route.api_key}")
+        return new_headers
+
+    async def _authenticate_proxy_request(
+        self,
+        header_block: bytes,
+        client_writer: asyncio.StreamWriter,
+    ) -> bytes | None:
+        """Verify optional proxy auth token; write 401 and return None on failure."""
+        if not self.config.auth_token:
+            return b""
+        proxy_token = self.config.auth_token.encode("utf-8")
+        supplied = self._extract_proxy_auth_token(header_block)
+        if supplied and hmac.compare_digest(supplied, proxy_token):
+            return proxy_token
+        body = b"Unauthorized"
+        resp = (
+            b"HTTP/1.1 401 Unauthorized\r\n"
+            b"Content-Type: text/plain\r\n"
+            + f"Content-Length: {len(body)}\r\n".encode("ascii")
+            + b"Connection: close\r\n\r\n"
+            + body
+        )
+        client_writer.write(resp)
+        await client_writer.drain()
+        return None
 
     async def _handle_connection(
         self,
@@ -357,6 +440,13 @@ class InferencePrivacyProxy:
                 await client_writer.drain()
                 return
 
+            proxy_token = await self._authenticate_proxy_request(
+                request_data[:headers_end],
+                client_writer,
+            )
+            if proxy_token is None:
+                return
+
             headers_raw = request_data[:headers_end].decode(errors="replace")
             body_bytes = request_data[headers_end + len(header_sep):]
             header_lines = headers_raw.split("\r\n")
@@ -397,16 +487,14 @@ class InferencePrivacyProxy:
 
             new_path = self._rewrite_path(original_path, route)
             new_request_line = f"{method} {new_path} {version}"
-            
-            new_headers = []
-            for i, line in enumerate(header_lines):
-                if i == 0:
-                    new_headers.append(new_request_line)
-                elif line.lower().startswith("host:"):
-                    new_headers.append(f"Host: {route.target_host}")
-                else:
-                    new_headers.append(line)
-            
+
+            new_headers = self._build_upstream_headers(
+                header_lines,
+                route,
+                new_request_line,
+                proxy_token,
+            )
+
             new_headers_raw = "\r\n".join(new_headers)
             new_headers_bytes = self._inject_api_key(new_headers_raw.encode(), route)
             
