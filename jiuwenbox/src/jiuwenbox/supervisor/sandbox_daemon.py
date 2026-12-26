@@ -144,11 +144,15 @@ def _send_frame(sock: socket.socket, payload: bytes) -> None:
         sock.sendall(payload)
 
 
+class _FrameTooLargeError(ValueError):
+    """Received IPC frame exceeds the caller-provided limit."""
+
+
 def _recv_frame(sock: socket.socket, max_size: int) -> bytes:
     header = _recv_exact(sock, 4)
     (size,) = struct.unpack(">I", header)
     if size > max_size:
-        raise ValueError(
+        raise _FrameTooLargeError(
             f"incoming frame size {size} exceeds limit {max_size}",
         )
     return _recv_exact(sock, size)
@@ -166,6 +170,7 @@ def _exec_response(
     stderr: str = "",
     started: bool = True,
     error: str | None = None,
+    timed_out: bool = False,
 ) -> dict[str, Any]:
     response: dict[str, Any] = {
         "v": PROTOCOL_VERSION,
@@ -176,6 +181,8 @@ def _exec_response(
     }
     if error:
         response["error"] = error
+    if timed_out:
+        response["timed_out"] = True
     return response
 
 
@@ -401,6 +408,7 @@ def _handle_exec(conn: socket.socket, header: dict[str, Any], state: DaemonState
                 stdout=stdout_bytes.decode("utf-8", errors="replace"),
                 stderr=stderr_text,
                 error="timeout",
+                timed_out=True,
             )
 
         _send_response(conn, response)
@@ -1118,7 +1126,7 @@ def apply_env_overrides(environ, overrides):
 
 def _run_child(code, stdin_bytes, workdir, env_overrides, timeout, control_fd,
                plan=None):
-    """Fork a child that runs ``code`` (or a script); return (rc, out, err).
+    """Fork a child that runs ``code`` (or a script); return (rc, out, err, timed_out).
 
     Matches the daemon's sync-exec semantics: child runs in its own session
     (setsid), output is captured separately, and timeout yields exit 124.
@@ -1289,12 +1297,12 @@ def _run_child(code, stdin_bytes, workdir, env_overrides, timeout, control_fd,
                 # rather than from a script that chose to exit(124) itself.
                 marker = b"Command timed out"
                 err = err + b"\n" + marker if err else marker
-                return 124, out, err
+                return 124, out, err, True
             if child_status is None:
-                return 0, out, err
+                return 0, out, err, False
             if os.WIFEXITED(child_status):
-                return os.WEXITSTATUS(child_status), out, err
-            return -os.WTERMSIG(child_status), out, err
+                return os.WEXITSTATUS(child_status), out, err, False
+            return -os.WTERMSIG(child_status), out, err, False
         if not fds and not child_done:
             # No pipe activity and child still running; let the loop re-check
             # the deadline without busy-spinning.
@@ -1320,7 +1328,7 @@ def _worker_main(fd_str):
         # stays aligned across requests.
         stdin_bytes = _recv_frame(sock, 64 * 1024 * 1024)
         try:
-            exit_code, out, err = _run_child(
+            exit_code, out, err, timed_out = _run_child(
                 code,
                 stdin_bytes,
                 header.get("workdir"),
@@ -1329,11 +1337,15 @@ def _worker_main(fd_str):
                 fd,
                 plan,
             )
-            _send_response(sock, {
+            response = {
                 "exit_code": exit_code,
                 "stdout": out.decode("utf-8", errors="replace"),
                 "stderr": err.decode("utf-8", errors="replace"),
-            })
+            }
+            if timed_out:
+                response["error"] = "timeout"
+                response["timed_out"] = True
+            _send_response(sock, response)
         except Exception as exc:  # defensive
             _send_response(sock, {"error": f"worker error: {exc}"})
 
@@ -1880,7 +1892,12 @@ class ForkServerPool:
             if dispatched:
                 # Post-dispatch: the code may have run. Report an explicit
                 # execution-uncertain failure; the caller must NOT Popen.
-                raise FastPathExecUncertain("post_dispatch_failure") from exc
+                reason = (
+                    "frame_too_large"
+                    if isinstance(exc, _FrameTooLargeError)
+                    else "post_dispatch_failure"
+                )
+                raise FastPathExecUncertain(reason) from exc
             # Pre-dispatch: the worker never received a complete header, so a
             # Popen fallback cannot double-execute.
             raise FastPathUnavailable("worker_unavailable") from exc
@@ -1977,13 +1994,25 @@ def _try_fastpath_exec(
         # ``subprocess.Popen`` cannot double-execute the command.
         _FORK_POOL.stats.record_fallback(exc.reason)
         return False
-    except FastPathExecUncertain:
+    except FastPathExecUncertain as exc:
         # The request was dispatched -- the code may already have
         # run in the forked child. Replaying via ``subprocess.Popen`` would
         # risk duplicate side effects, so report an explicit execution-uncertain
         # failure and tell the caller a response was sent (it must NOT Popen).
         # ``FastPathExecUncertain`` is a sibling of ``FastPathUnavailable`` (not
         # a subclass), so this handler is reached independently of the one above.
+        if exc.reason == "frame_too_large":
+            _FORK_POOL.stats.record_fallback("frame_too_large")
+            _send_response(
+                conn,
+                _exec_response(
+                    exit_code=1,
+                    stderr="fastpath response exceeds output limit; command not re-run",
+                    started=False,
+                    error="output_too_large",
+                ),
+            )
+            return True
         _FORK_POOL.stats.record_fallback("exec_uncertain")
         _send_response(
             conn,
@@ -1995,7 +2024,10 @@ def _try_fastpath_exec(
             ),
         )
         return True
-    if "error" in response:
+    worker_timed_out = (
+        response.get("timed_out") is True or response.get("error") == "timeout"
+    )
+    if "error" in response and not worker_timed_out:
         # The worker responded but hit an internal error (``_run_child``
         # defensive except) -- fastpath attempted and failed to run the code,
         # so this is a fallback, not a hit.
@@ -2017,6 +2049,8 @@ def _try_fastpath_exec(
             exit_code=int(response.get("exit_code", 1)),
             stdout=response.get("stdout", ""),
             stderr=response.get("stderr", ""),
+            error="timeout" if worker_timed_out else response.get("error"),
+            timed_out=worker_timed_out,
         ),
     )
     return True

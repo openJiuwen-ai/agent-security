@@ -528,10 +528,16 @@ class TestLifecycle:
 # run status to exec result mapping
 class TestResultCollapse:
 
+    @staticmethod
+    def test_timed_out_collapses_to_structured_exec_result():
+        result = to_exec_result(RunResult("r", "timed_out"))
+        assert result.exit_code == 124
+        assert result.error == "timeout"
+        assert result.timed_out is True
+
     @pytest.mark.parametrize(
         "result,exc",
         [
-            (RunResult("r", "timed_out"), TimeoutError),
             (RunResult("r", "cancelled"), SandboxStateError),
             (RunResult("r", "resource_limit", limit_reason="oom"), SandboxStateError),
             (RunResult("r", "cleanup_error", initial_status="exited"), SandboxStateError),
@@ -1200,3 +1206,22 @@ class TestConcurrency:
         assert rt._policies == {}  # noqa
         assert rt._engines == {}  # noqa
         assert rt._pending == {}  # noqa
+
+
+@pytest.mark.asyncio
+async def test_read_file_output_too_large_with_zero_exit_and_decodable_truncation():
+    payload = base64.b64encode(b"x" * 3)
+
+    async def fake_read(policy, command, cancel):
+        return RunResult(
+            "r", "resource_limit", exit_code=0, stdout=payload,
+            limit_reason="output", cleanup_complete=True,
+        )
+
+    dep = rv_dep()
+    rt = LiteRuntime(dep, engine=RvFakeEngine(dep, script=fake_read))
+    with TemporaryDirectory() as td:
+        await rt.create("s3", rv_policy_file(Path(td)))
+        result = await rt.read_file("s3", "/tmp/a.bin")
+    assert result.ok is False
+    assert result.error == "too_large"

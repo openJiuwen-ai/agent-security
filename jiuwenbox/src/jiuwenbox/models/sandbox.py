@@ -13,6 +13,17 @@ from pydantic import AliasChoices, BaseModel, Field, field_serializer, field_val
 from jiuwenbox.server.runtime.errors import InvalidJobIdError, InvalidSandboxIdError
 from jiuwenbox.supervisor.daemon_ipc import SANDBOX_IP_ENV
 
+EXEC_ERROR_TIMEOUT = "timeout"
+EXEC_ERROR_SPAWN_FAILED = "spawn_failed"
+EXEC_ERROR_IPC_UNAVAILABLE = "ipc_unavailable"
+EXEC_ERROR_IPC_TIMEOUT = "ipc_timeout"
+EXEC_ERROR_IPC_TRANSPORT = "ipc_transport_error"
+EXEC_ERROR_OOM_KILLED = "oom_killed"
+EXEC_ERROR_BAD_REQUEST = "bad_request"
+EXEC_ERROR_FASTPATH_INTERNAL = "fastpath_internal"
+EXEC_ERROR_FASTPATH_UNCERTAIN = "fastpath_exec_uncertain"
+EXEC_ERROR_OUTPUT_TOO_LARGE = "output_too_large"
+
 SANDBOX_ID_MIN_LEN = 4
 SANDBOX_ID_MAX_LEN = 40
 CUSTOM_SANDBOX_ID_RE = re.compile(
@@ -139,6 +150,10 @@ class ExecResult(BaseModel):
     exit_code: int
     stdout: str = ""
     stderr: str = ""
+    # Structured failure category for sandbox infrastructure errors; None means
+    # the command itself ran to completion (regardless of its exit code).
+    error: str | None = None
+    timed_out: bool = False
 
 
 class BackgroundExecRequest(BaseModel):

@@ -559,9 +559,13 @@ print(resp.json())
 {
   "exit_code": 0,
   "stdout": "hello\n",
-  "stderr": ""
+  "stderr": "",
+  "error": null,
+  "timed_out": false
 }
 ```
+
+`error` 为可选结构化错误分类（如 `timeout`、`ipc_unavailable`、`ipc_timeout`、`ipc_transport_error`、`output_too_large`、`spawn_failed`、`bad_request`），命令自身正常执行完成（无论退出码）时为 `null`；`timed_out=true` 表示命令因超时被终止。
 
 ### 启动后台命令
 
