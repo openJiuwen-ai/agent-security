@@ -1286,8 +1286,9 @@ print(resp.json())
 | --- | --- | --- | --- |
 | `path_prefix` | string | 是 | 路由前缀，如 `/openai` |
 | `target_endpoint` | string | 是 | 目标服务地址 |
-| `api_key` | string | 否 | 注入到上游的 API Key（Bearer / X-Api-Key）。与 `basic_auth` 互斥 |
-| `basic_auth` | object | 否 | HTTP Basic 凭据。与 `api_key` 互斥。见下 |
+| `api_key` | string | 否 | 注入到上游的 API Key（Bearer / X-Api-Key）。与 `api_key_file`、`basic_auth` 互斥 |
+| `api_key_file` | string | 否 | 服务端可读的 API Key 文件路径；运行时读取，权限建议 `0600`。与 `api_key`、`basic_auth` 互斥；空文件或含控制字符会被拒绝，读取时仅去除结尾换行 |
+| `basic_auth` | object | 否 | HTTP Basic 凭据。与 `api_key` / `api_key_file` 互斥。见下 |
 | `skip_cert_verify` | boolean | 否 | 是否跳过证书校验 |
 
 `basic_auth` 对象字段：
@@ -1298,7 +1299,7 @@ print(resp.json())
 | `password` | string | 否 | 内联密码，**仅用于开发测试**（明文存储于策略/请求中）。与 `password_file` 二选一 |
 | `password_file` | string | 否 | 服务端可读的密码文件路径（推荐 K8s Secret / Docker Secret / `0600` 文件）。与 `password` 二选一。读取时仅去除结尾换行 |
 
-约束：`api_key` 与 `basic_auth` 互斥；`password` 与 `password_file` 必须二选一；`password_file` 必须存在、为普通文件且当前进程可读（`0640`/`0644` 不阻断，仅告警）；空文件或仅换行的文件会被拒绝（`password_file is empty`）。仅支持 HTTP Basic，不支持 Digest/OAuth/Neo4j Bolt。任何接口都不返回明文密码（仅返回 `username` / `password_configured` / `password_file`）。完整部署示例（Linux / Docker / K8s Secret）与 CLI / 沙箱脚本用法见下文「Basic 认证部署与使用」。
+约束：`api_key` / `api_key_file` 与 `basic_auth` 互斥，`api_key` 与 `api_key_file` 互斥；`password` 与 `password_file` 必须二选一；`password_file` 必须存在、为普通文件且当前进程可读（`0640`/`0644` 不阻断，仅告警）；空文件或仅换行的文件会被拒绝（`password_file is empty`）。仅支持 HTTP Basic，不支持 Digest/OAuth/Neo4j Bolt。任何接口都不返回明文密码（仅返回 `username` / `password_configured` / `password_file`）。完整部署示例（Linux / Docker / K8s Secret）与 CLI / 沙箱脚本用法见下文「Basic 认证部署与使用」。
 
 Python 请求示例：
 

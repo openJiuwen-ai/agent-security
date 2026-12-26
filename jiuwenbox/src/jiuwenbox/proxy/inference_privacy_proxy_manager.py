@@ -117,17 +117,69 @@ def _resolve_basic_credentials(basic_auth) -> tuple[str, str, str]:
     return username, password, password_file
 
 
+def _resolve_api_key(route_data) -> tuple[str, str]:
+    """Resolve and validate the upstream API key from inline or file input.
+
+    Performs structural checks here so rejection messages never include the
+    secret value. Returns ``(api_key, api_key_file)``.
+    """
+    api_key = getattr(route_data, "api_key", "") or ""
+    api_key_file = getattr(route_data, "api_key_file", "") or ""
+    if api_key and api_key_file:
+        raise ValueError("api_key and api_key_file are mutually exclusive")
+    if (api_key or api_key_file) and getattr(route_data, "basic_auth", None) is not None:
+        raise ValueError("api_key/api_key_file and basic_auth are mutually exclusive")
+    if not api_key_file:
+        return api_key, ""
+
+    path = Path(api_key_file)
+    try:
+        is_file = path.is_file()
+    except OSError as exc:
+        raise ValueError("api_key_file not found or not a regular file") from exc
+    if not is_file:
+        raise ValueError("api_key_file not found or not a regular file")
+    try:
+        readable = os.access(path, os.R_OK)
+    except OSError as exc:
+        raise ValueError("api_key_file is not readable") from exc
+    if not readable:
+        raise ValueError("api_key_file is not readable")
+    try:
+        content = path.read_text(encoding="utf-8")
+    except UnicodeError as exc:
+        raise ValueError("api_key_file is not valid UTF-8") from exc
+    except OSError as exc:
+        raise ValueError("api_key_file is not readable") from exc
+    resolved = _strip_trailing_newline(content)
+    if not resolved:
+        raise ValueError("api_key_file is empty")
+    if _contains_crlf_or_null(resolved) or _contains_control_chars(resolved):
+        raise ValueError("api_key contains invalid characters")
+    try:
+        mode = path.stat().st_mode & 0o777
+        if mode & 0o077:
+            logger.warning(
+                "api_key_file '%s' is group/other accessible (mode=%o); recommend 0600",
+                api_key_file,
+                mode,
+            )
+    except OSError:
+        pass
+    return resolved, api_key_file
+
+
 def build_proxy_route(route_data) -> ProxyRoute:
     """Build a runtime ``ProxyRoute`` from a ``ProxyRouteEntry``.
 
-    Resolves Basic credentials (reading ``password_file``) so both the YAML
-    startup path (``load_from_policy``) and the REST create/update path share
-    one runtime model. The resolved password lives only in memory. Raises
-    ``ValueError`` (generic, no secret) on auth-scheme conflicts, unreadable
-    file, or invalid content.
+    Resolves Basic credentials (reading ``password_file``) and API key
+    material (reading ``api_key_file``) so both the YAML startup path
+    (``load_from_policy``) and the REST create/update path share one runtime
+    model. Resolved secrets live only in memory. Raises ``ValueError``
+    (generic, no secret) on auth-scheme conflicts, unreadable file, or
+    invalid content.
     """
-    if route_data.api_key and route_data.basic_auth is not None:
-        raise ValueError("api_key and basic_auth are mutually exclusive")
+    api_key, api_key_file = _resolve_api_key(route_data)
 
     basic_username = ""
     basic_password = ""
@@ -139,7 +191,8 @@ def build_proxy_route(route_data) -> ProxyRoute:
     return ProxyRoute(
         path_prefix=route_data.path_prefix,
         target_endpoint=route_data.target_endpoint,
-        api_key=route_data.api_key,
+        api_key=api_key,
+        api_key_file=api_key_file,
         skip_cert_verify=route_data.skip_cert_verify,
         basic_username=basic_username,
         basic_password=basic_password,
@@ -249,7 +302,8 @@ class InferencePrivacyProxyManager:
                     "route": {
                         "path_prefix": route.path_prefix,
                         "target_endpoint": route.target_endpoint,
-                        "api_key": mask_api_key(route.api_key),
+                        "api_key": "" if route.api_key_file else mask_api_key(route.api_key),
+                        "api_key_file": route.api_key_file,
                         "auth_type": _auth_type(route),
                         "basic_auth": _redact_basic(route),
                     },
@@ -278,7 +332,8 @@ class InferencePrivacyProxyManager:
                         "route": {
                             "path_prefix": route.path_prefix,
                             "target_endpoint": route.target_endpoint,
-                            "api_key": mask_api_key(route.api_key),
+                            "api_key": "" if route.api_key_file else mask_api_key(route.api_key),
+                            "api_key_file": route.api_key_file,
                             "skip_cert_verify": route.skip_cert_verify,
                             "target_host": route.target_host,
                             "target_port": route.target_port,
@@ -507,14 +562,17 @@ class InferencePrivacyProxyManager:
             if config.routes:
                 new_route = config.routes[0]
                 submitted_key = new_route.api_key
+                api_key_file = new_route.api_key_file
                 # GET returns mask_api_key(), which always ends with "***".
                 # Putting that placeholder back keeps the stored credential.
-                if submitted_key.endswith("***") and old_route is not None:
+                if not api_key_file and submitted_key.endswith("***") and old_route is not None:
                     submitted_key = old_route.api_key
+                    api_key_file = old_route.api_key_file
                 updated_route = ProxyRoute(
                     path_prefix=old_path_prefix,
                     target_endpoint=new_route.target_endpoint,
                     api_key=submitted_key,
+                    api_key_file=api_key_file,
                     skip_cert_verify=new_route.skip_cert_verify,
                     basic_username=new_route.basic_username,
                     basic_password=new_route.basic_password,
