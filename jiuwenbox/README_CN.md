@@ -343,7 +343,7 @@ curl -H "Authorization: Bearer $JIUWENBOX_API_TOKEN" http://127.0.0.1:8321/healt
 
 | 变量 / 参数 | 说明 |
 | --- | --- |
-| `JIUWENBOX_API_TOKEN` | 服务端与 CLI 共用。Windows 可通过此变量或启动参数配置。 |
+| `JIUWENBOX_API_TOKEN` | 服务端与 CLI 共用。TCP 监听必须通过此变量或启动参数配置。 |
 | `JIUWENBOX_CORS_ORIGINS` | Windows 上允许的浏览器跨源 HTTP(S) Origin，以逗号分隔。 |
 | `jiuwenbox-server --api-token` | 启动参数，优先级高于 env |
 | `jiuwenbox --api-token` | CLI 参数，优先级高于 env |

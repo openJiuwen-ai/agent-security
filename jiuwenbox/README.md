@@ -364,7 +364,7 @@ curl -H "Authorization: Bearer $JIUWENBOX_API_TOKEN" http://<HTTP_IP_ADDRESS>:<P
 
 | Variable / flag | Notes |
 | --- | --- |
-| `JIUWENBOX_API_TOKEN` | Shared by server and CLI. Required on Windows unless set with the launch flag. |
+| `JIUWENBOX_API_TOKEN` | Shared by server and CLI. Required for TCP listeners unless set with the launch flag. |
 | `JIUWENBOX_CORS_ORIGINS` | Comma-separated exact HTTP(S) origins for cross-origin browser access on Windows. |
 | `jiuwenbox-server --api-token` | Launch flag; overrides env |
 | `jiuwenbox --api-token` | CLI flag; overrides env |
