@@ -6,7 +6,7 @@ Manager keeps ``user_key → full config``.  Each publish compares the previous
 full config with the new one at print-unit granularity (top-level key, or
 ``approval_overrides.<id>``).  Within a unit, recurse to leaves and stop at
 the first difference; emit at most one line for that unit. Compare full
-approval records, but log only tool names and the permission action.
+approval records, but log only safe metadata and opaque target references.
 """
 
 from __future__ import annotations
@@ -16,7 +16,9 @@ import logging
 from collections.abc import Mapping
 from typing import Any, Literal
 
+from ._log_resources import identifier, reference, target_summary
 from .models import PermissionLevel
+from .runtime.grants import GRANT_MATCH_TYPE, SHELL_GRANT_MATCH_TYPE, grant_target
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +56,10 @@ def _approval_override_units(value: Any) -> dict[str, Any]:
         item_id = item.get("id")
         if not isinstance(item_id, str) or not item_id.strip():
             return {"approval_overrides": _deepcopy(value)}
-        by_id[f"approval_overrides.{item_id.strip()}"] = _deepcopy(dict(item))
+        field = f"approval_overrides.{item_id.strip()}"
+        if field in by_id:
+            return {"approval_overrides": _deepcopy(value)}
+        by_id[field] = _deepcopy(dict(item))
     return by_id
 
 
@@ -98,10 +103,29 @@ def _approval_summary_for_log(value: Any) -> dict[str, Any] | str:
         return "***"
     if not isinstance(action, str) or action not in tuple(PermissionLevel):
         return "***"
-    return {"tools": tools, "action": action}
+    if not 0 < len(tools) <= 16 or any(identifier(t) != t for t in tools):
+        return "***"
+    match = value.get("match_type") or "command"
+    pattern = value.get("pattern")
+    if not isinstance(pattern, str) or not pattern or len(pattern) > 16384:
+        return "***"
+    summary = {"tools": tools, "action": action, "match_type": match}
+    if match == "command":
+        return {**summary, "rule_ref": reference("command_rule", pattern)}
+    if match not in (GRANT_MATCH_TYPE, SHELL_GRANT_MATCH_TYPE):
+        return "***"
+    try:
+        subject, scope = grant_target(value)
+        if match == SHELL_GRANT_MATCH_TYPE and (scope != "exact" or subject["kind"] != "command"):
+            return "***"
+        return {**summary, **target_summary(subject, scope)}
+    except (AttributeError, KeyError, TypeError, ValueError, IndexError, RecursionError):
+        return "***"
 
 
 def _emit_field(*, key: str, op: FieldOp, field: str, value: Any = None) -> None:
+    if field.startswith("approval_overrides."):
+        field = "approval_overrides." + identifier(field.split(".", 1)[1])
     if op == "remove":
         logger.info("permission.config key=%s op=remove field=%s", key, field)
         return

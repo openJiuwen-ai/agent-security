@@ -124,10 +124,10 @@ def test_manager_logs_only_approval_metadata(caplog) -> None:
     lines = [r.getMessage() for r in caplog.records if field in r.getMessage()]
     assert len(lines) == 2
     assert config == original
-    assert lines[0] == (
-        f"permission.config key=demo op=create {field} value="
-        "{'tools': ['bash'], 'action': 'allow'}"
-    )
+    assert f"op=create {field}" in lines[0]
+    assert "'match_type': 'exact_operation'" in lines[0]
+    assert "'resource_kind': 'command'" in lines[0]
+    assert "'resource_ref':" in lines[0]
     assert "op=remove" in lines[1]
     assert "sk_fake_key" not in caplog.text
     assert "private_path" not in caplog.text
@@ -160,3 +160,34 @@ def test_invalid_approval_metadata_hides_summary(caplog, override) -> None:
 
     assert "field=approval_overrides.demo value=***" in caplog.text
     assert "fake_" not in caplog.text
+
+
+def test_approval_target_changes_and_duplicate_ids(caplog, tmp_path):
+    args = {"file_path": str(tmp_path / "private_target")}
+    exact = build_operation_grant("read_file", args, {})
+    parent = build_operation_grant("read_file", args, {}, mode="allow_with_scope", scope="parent")
+    exact["id"] = parent["id"] = "demo"
+    duplicate = dict(parent, id=" demo ")
+    caplog.set_level(logging.INFO, logger="agent_shield.tool_permission.config_log")
+    snapshot = None
+    for rules in ([exact], [parent], [exact, duplicate], [parent, duplicate]):
+        snapshot = log_config_diff(
+            key="test", previous=snapshot, config={"approval_overrides": rules}
+        )
+    assert "'scope': 'exact'" in caplog.text
+    assert "'scope': 'parent'" in caplog.text
+    assert "op=update field=approval_overrides value=***" in caplog.text
+    assert "private_target" not in repr([r.args for r in caplog.records])
+    assert snapshot["approval_overrides"][0] == parent
+
+
+@pytest.mark.parametrize("pattern", ["{", "null", '{"subject": {}, "scope": "bad"}'])
+def test_malformed_object_grants_hide_payload_and_unsafe_id(caplog, pattern):
+    rule = {
+        "id": "sk-fake_secret", "match_type": "exact_operation", "pattern": pattern,
+        "action": "allow", "tools": ["bash"],
+    }
+    with caplog.at_level(logging.INFO, logger="agent_shield.tool_permission.config_log"):
+        log_config_diff(key="test", previous=None, config={"approval_overrides": [rule]})
+    assert "value=***" in caplog.text
+    assert "fake_secret" not in caplog.text

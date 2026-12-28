@@ -3,18 +3,14 @@
 from __future__ import annotations
 
 import json
-import re
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
+from agent_shield._log_secrets import redact_secrets
 from agent_shield.policy_engine.matchers.paths import event_os, glob_any
 from agent_shield.policy_engine.builtin.policy import Policy
 
-_SECRET = re.compile(
-    r"(AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_\-]{8,}|api_key\s*=\s*\S+|BEGIN (?:RSA |OPENSSH )?PRIVATE KEY)",
-    re.IGNORECASE,
-)
 _LOCK = threading.Lock()
 
 
@@ -64,7 +60,7 @@ def _redact(record: dict, event: dict, policy: Policy | None) -> dict:
 
     def walk(value):
         if isinstance(value, str):
-            text = _SECRET.sub("***", value)
+            text = redact_secrets(value)
             if patterns and glob_any(text, patterns, os_name=os_name):
                 return "<redacted-path>"
             return text

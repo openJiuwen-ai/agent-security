@@ -465,13 +465,17 @@ def matches_operation_grant(grant: dict, tool: str, subject: dict) -> bool:
     return matches_subject(grant, subject)
 
 
+def grant_target(grant: Mapping[str, Any]) -> tuple[dict, str]:
+    payload = json.loads(grant["pattern"])
+    return payload["subject"], payload["scope"]
+
+
 def matches_subject(grant: Mapping[str, Any], subject: dict) -> bool:
     """Match resource scope only; the caller validates the grant's source."""
     if grant.get("match_type") != GRANT_MATCH_TYPE or grant.get("action") != "allow":
         return False
     try:
-        payload = json.loads(grant["pattern"])
-        approved, scope = payload["subject"], payload["scope"]
+        approved, scope = grant_target(grant)
         if approved["kind"] != subject["kind"]:
             return False
         if subject["kind"] == "file" and approved.get(LINKED_FILE_IDENTITIES) != subject.get(LINKED_FILE_IDENTITIES):
