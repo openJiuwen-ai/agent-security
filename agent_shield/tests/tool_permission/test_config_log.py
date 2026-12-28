@@ -244,10 +244,22 @@ def test_config_paths_only_redacted_in_log(caplog, tmp_path):
 
 def test_legacy_external_directory_paths_redacted(caplog):
     config = {
-        "external_directory": {"C:/fake_private": "deny", "*": "ask"},
+        "external_directory": {"C:/fake_private": "deny", "fake_private_dir": "allow", "*": "ask"},
+        "file_guard": {"enabled": True, "defaults": {"read": "ask"}},
         "runtime": {"workspace_root": "C:/fake_private"},
     }
-    with caplog.at_level(logging.INFO, logger="agent_shield.tool_permission.config_log"):
-        log_config_diff(key="k", previous=None, config=config)
+    original = deepcopy(config)
+    with caplog.at_level(logging.INFO):
+        new_permission_manager().update_config(config, "demo")
+    assert config == original
+    assert "fake_private" not in repr([r.args for r in caplog.records])
     assert "fake_private" not in caplog.text
     assert "'*': 'ask'" in caplog.text
+
+
+@pytest.mark.parametrize("value", ["fake_private", {42: "deny"}, {"dir": ["fake_private"]}])
+def test_invalid_external_directory_hidden(caplog, value):
+    config = {"external_directory": value}
+    with caplog.at_level(logging.INFO):
+        assert log_config_diff(key="k", previous=None, config=config) == config
+    assert "field=external_directory value=***" in caplog.text

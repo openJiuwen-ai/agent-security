@@ -130,10 +130,14 @@ def rule_for_log(rule: str | None) -> str | None:
         # matcher can identify the actual grants. Their IDs travel separately.
         return "tiered_policy:approval_overrides"
     if "rules[" in rule or "builtin[" in rule:
-        # A plain-rule label cannot prove its ID is delimiter-free: an ID
-        # containing "]+rules[" launders into a plausible multi-rule label.
-        # Safe IDs travel in the structured audit field instead.
-        return rule[: rule.index("[") + 1] + "***]"
+        # Multiple labels are indistinguishable from a single ID containing "]+rules[".
+        match = re.fullmatch(
+            r"(tiered_policy:(?:full_command:)?(?:builtin|rules)(?::deny)?:(?:builtin|rules))"
+            r"\[([^\[\]]+)\]", rule,
+        )
+        if match:
+            return f"{match[1]}[{identifier(match[2].strip())}]"
+        return "tiered_policy:rules[***]"
     return redact_secrets(rule).replace("\r", " ").replace("\n", " ")
 
 

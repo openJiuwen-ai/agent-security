@@ -525,8 +525,7 @@ def _normalize_native(
                     rule = replace(rule, source=SOURCE_USER, explicit_axes=frozenset({"read", "write", "exec"}))
                 rules.append(rule)
                 logger.warning(
-                    "[file_guard] migrate.external_directory key=%s action=%s → file_guard.paths",
-                    key,
+                    "[file_guard] migrate.external_directory action=%s → file_guard.paths",
                     action,
                 )
 
