@@ -59,12 +59,14 @@ def _check(command: str, *, tool: str = "bash", config: dict | None = None, **ex
         ("python -c __import__('os').system('id')", True),
         ("python -c print('hi')", False),
         # 形态三：heredoc（命令名限定解释器；数据写入类命令不误判）。
-        ("bash <<'EOF'\nimport os\nos.system('id')\nEOF", True),
+        # 按解释器语言选择规则表：bash heredoc 中的 Python 原语不再命中（linghb 评审）。
+        ("bash <<'EOF'\nimport os\nos.system('id')\nEOF", False),
+        ("bash <<'EOF'\nchmod 777 /tmp/x\nEOF", True),
         ("python <<'PYEOF'\nexec('1')\nPYEOF", True),
         ("python3 - <<'EOF'\nimport os\nos.system('id')\nEOF", True),
         ("python3 -u - <<'EOF'\nexec('1')\nEOF", True),
         ("sh <<'EOF'\nrm -rf /\nEOF", True),
-        ("/usr/bin/bash <<EOF\nimport os; os.system('id')\nEOF", True),
+        ("/usr/bin/bash <<EOF\nimport os; os.system('id')\nEOF", False),
         ("zsh <<-EOF\neval $(echo id)\nEOF", True),
         # 普通数据命令接收含危险文本的 heredoc 不误判（maxmadmax 评审）。
         ("cat > README.md <<'EOF'\nimport os\nos.system('id')\nEOF", False),
@@ -85,6 +87,17 @@ def _check(command: str, *, tool: str = "bash", config: dict | None = None, **ex
         ('node -e "require(\'path\').join(\'/etc\', \'hosts\')"', False),
         # 文件名尾缀不是解释器（词边界）。
         ('python -c "print(\'deploy.py -c done\')"', False),
+        # 按解释器语言选择规则表（linghb 评审）：Python 代码体的普通变量
+        # 不被 Node 的 child_process 规则误判；真实 Node 调用仍命中。
+        ('python -c "child_process = 1; print(child_process)"', False),
+        ('node -e "child_process"', True),
+        # 解释器在真正执行位置才判定（maxmadmax 评审）：echo/grep 的参数
+        # 不是解释器，不误拦文本操作。
+        ("echo 'python -c \"import os\"'", False),
+        ("grep python <<'EOF'\nimport os\nEOF", False),
+        # exec 包装器之后的解释器仍被识别。
+        ('sudo python -c "import os"', True),
+        ('env python -c "import os"', True),
         # 代码体内的转义引号不提前闭合（mulderlover 评审）。
         ('python -c "print(\\"hi\\"); __import__(\'os\').system(\'id\')"', True),
         ("python -c 'print(\\'hi\\'); __import__(\"os\").system(\"id\")'", True),
@@ -171,6 +184,20 @@ def test_component_invalid_config_rejected() -> None:
         PermissionEngine({**_TOOL_ALLOW, "content_guard": "on"})
     with pytest.raises(ValueError, match="content_guard only accepts"):
         PermissionEngine({**_TOOL_ALLOW, "content_guard": {"enabled": True, "modes": "deny"}})
+
+
+def test_content_guard_null_rejected_and_keeps_policy() -> None:
+    """显式 content_guard: null 触发配置错误并保留旧策略（maxmadmax 评审）。"""
+
+    config = {**_TOOL_ALLOW, "content_guard": {"enabled": True, "mode": "deny"}}
+    engine = PermissionEngine(config)
+    command = 'python -c "import os"'
+    assert asyncio.run(engine.check_permission("bash", {"command": command})).permission is PermissionLevel.DENY
+    # 键存在但值为 null：非映射，必须抛错而非静默关闭已启用的检测。
+    with pytest.raises(ValueError, match="content_guard must be a mapping"):
+        engine.update_config({**_TOOL_ALLOW, "content_guard": None})
+    # 更新失败后旧策略仍生效。
+    assert asyncio.run(engine.check_permission("bash", {"command": command})).permission is PermissionLevel.DENY
 
 
 def test_component_benign_inline_allows() -> None:
