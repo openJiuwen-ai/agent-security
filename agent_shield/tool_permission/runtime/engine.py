@@ -81,7 +81,7 @@ class _NativeToolPolicy(TieredPolicyComponent):
 
         return None if is_bound_native_command(tool) else super()._approval(tool, command)
 
-    async def evaluate(self, tool, args, *, route=None):
+    async def evaluate(self, tool, args, *, route=None, _audit=None):
         result = await super().evaluate(tool, args, route=route)
         from .command_identity import (
             bound_native_context,
@@ -105,7 +105,7 @@ class _NativeToolPolicy(TieredPolicyComponent):
         if native_command_approved(tool, args):
             return PermissionResult(PermissionLevel.ALLOW, "runtime:approved_command")
         if result.permission == PermissionLevel.ASK:
-            from .grants import has_operation_grant
+            from .grants import find_operation_grant
 
             workspace = self.runtime_config.get("runtime", {}).get("workspace_root")
             legacy = (
@@ -113,9 +113,12 @@ class _NativeToolPolicy(TieredPolicyComponent):
                 if native
                 else None
             )
-            if legacy is not None or has_operation_grant(
-                self.runtime_config, tool, args, workspace
-            ):
+            grant = None
+            if legacy is None:
+                grant = find_operation_grant(self.runtime_config, tool, args, workspace)
+            if legacy is not None or grant is not None:
+                if _audit is not None and grant is not None:
+                    _audit["approval_id"] = grant.get("id")
                 return PermissionResult(PermissionLevel.ALLOW, "runtime:operation_grant")
         if self.runtime_config.get("defer_unmatched") is True and result.matched_rule in {
             "tiered_policy:fallback(no_config)",

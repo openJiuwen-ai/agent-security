@@ -53,3 +53,21 @@ def target_summary(subject: dict, scope: str) -> dict:
     else:
         raise ValueError("Unknown authorization target")
     return {**summary, "resource_ref": reference(kind, target)}
+
+
+def decision_details(evidence: list[dict]) -> list[dict]:
+    """Project only selected fields. Never pass the candidate evidence to logging."""
+    details = []
+    for item in evidence:
+        entry = {"candidate": item["candidate"]}
+        grant_id = item.get("approval_id")
+        if isinstance(grant_id, str) and grant_id.strip():
+            entry["approval_id"] = identifier(grant_id.strip())
+        try:
+            if "accesses" in item:
+                entry["resources"] = file_refs(item["accesses"])
+        except (TypeError, ValueError, OSError):
+            entry["resources"] = "***"
+        if len(entry) > 1:
+            details.append(entry)
+    return details

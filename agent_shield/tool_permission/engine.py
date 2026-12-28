@@ -10,9 +10,11 @@ import logging
 from collections.abc import Mapping
 from typing import Any
 
+from ._log_resources import decision_details
 from .component import PermissionComponent
 from .delguard.component import DeletionGuardComponent
 from .fileguard.component import FileGuardComponent, ImmutableControlPlaneComponent
+from .fileguard.file_tool_specs import lookup_file_tool_specs
 from .fileguard.git_control_plane import check_git_tool
 from .fileguard.tool_categories import shell_tools_from_config
 from .hostguard import HostGuardComponent
@@ -627,8 +629,11 @@ class PermissionEngine:
         candidate_verdicts: list[PermissionResult] = []
         all_subscribed: list[tuple[str, PermissionResult | None]] = []
         last_route = candidates[0][0]
+        evidence = []
+        collect = logger.isEnabledFor(logging.INFO)
 
-        for route, cand_args in candidates:
+        for index, (route, cand_args) in enumerate(candidates):
+            audit = {} if collect else None
             last_route = route
             # Subcommand approval: that candidate alone is ALLOW (highest).
             if (
@@ -652,7 +657,7 @@ class PermissionEngine:
                     continue
                 try:
                     result = await self._evaluate_component(
-                        component, tool_name, cand_args, route
+                        component, tool_name, cand_args, route, _audit=audit
                     )
                 except Exception:
                     logger.exception(
@@ -666,6 +671,8 @@ class PermissionEngine:
                 subscribed.append((name, result))
                 all_subscribed.append((name, result))
 
+            if audit:
+                evidence.append({"candidate": index, **audit})
             verdicts = [result for _, result in subscribed if result is not None]
             if components is not None:
                 # ALLOW floor per candidate so sidecar-only marks do not become ASK.
@@ -711,6 +718,7 @@ class PermissionEngine:
             all_subscribed,
             final_verdicts,
             tool_args,
+            details=decision_details(evidence),
         )
         return merged
 
@@ -722,6 +730,8 @@ class PermissionEngine:
         subscribed: list[tuple[str, PermissionResult | None]],
         verdicts: list[tuple[str, PermissionResult]],
         tool_args: Mapping[str, Any] | None = None,
+        *,
+        details: list[dict] | None = None,
     ) -> None:
         """Log one line per decision: redacted check_permission inputs + who won."""
 
@@ -743,10 +753,14 @@ class PermissionEngine:
             f"{name}={'none' if result is None else _level_text(result)}"
             for name, result in subscribed
         )
-        args_for_log = _redact_args_for_log(dict(tool_args) if tool_args is not None else {})
+        args = dict(tool_args or {})
+        for spec in lookup_file_tool_specs(tool_name) or ():
+            if spec.arg_name in args:
+                args[spec.arg_name] = "***"
+        args_for_log = _redact_args_for_log(args)
         logger.info(
             "permission.engine.decision key=%s tool_name=%s tool_args=%r kind=%s shell=%s "
-            "decision=%s matched_rule=%s winner=%s basis=%s components=[%s]",
+            "decision=%s matched_rule=%s winner=%s basis=%s components=[%s]%s",
             self._label,
             tool_name,
             args_for_log,
@@ -757,6 +771,7 @@ class PermissionEngine:
             winner,
             basis,
             components,
+            f" audit={details!r}" if details else "",
         )
 
     @staticmethod
@@ -765,6 +780,8 @@ class PermissionEngine:
         tool_name: str,
         tool_args: Mapping[str, Any],
         route: RouteContext,
+        *,
+        _audit=None,
     ) -> PermissionResult | None:
         """Call new route-aware components and retain old two-argument ones."""
 
@@ -773,6 +790,11 @@ class PermissionEngine:
         accepts_route = "route" in parameters or any(
             parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
         )
+        if (
+            _audit is not None and "_audit" in parameters and accepts_route
+            and isinstance(component, (FileGuardComponent, TieredPolicyComponent))
+        ):
+            return await evaluate(tool_name, tool_args, route=route, _audit=_audit)
         if accepts_route:
             return await evaluate(tool_name, tool_args, route=route)
         return await evaluate(tool_name, tool_args)

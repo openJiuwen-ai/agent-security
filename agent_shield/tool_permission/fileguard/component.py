@@ -146,12 +146,17 @@ class FileGuardComponent:
         tool_args: Mapping[str, object],
         *,
         route: RouteContext | None = None,
+        _audit=None,
     ) -> PermissionResult | None:
         accesses = native_accesses()
         if accesses is not None:
             if route is not None and route.kind is not CandidateKind.ORIGINAL:
                 return None
-            return self._checker.evaluate_accesses(accesses) if self._checker is not None else None
+            if self._checker is None:
+                return None
+            if _audit is not None and accesses:
+                _audit["accesses"] = accesses
+            return self._checker.evaluate_accesses(accesses)
         # Standard extraction follows nested shell scopes itself. An unwrapped
         # permission view flattens those scopes and can invent resource paths.
         # Keep the legacy read_deny_only dispatch contract unchanged.
@@ -161,7 +166,7 @@ class FileGuardComponent:
             return None
         if self._checker is None:
             return None
-        return self._checker.evaluate(tool_name, tool_args)
+        return self._checker.evaluate(tool_name, tool_args, _audit=_audit)
 
 
 class ImmutableControlPlaneComponent:

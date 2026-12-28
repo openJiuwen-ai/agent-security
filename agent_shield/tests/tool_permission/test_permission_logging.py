@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from copy import deepcopy
 
@@ -9,6 +10,8 @@ import pytest
 
 from agent_shield.tool_permission import new_permission_manager
 from agent_shield.tool_permission.engine import PermissionEngine, _redact_args_for_log
+from agent_shield.tool_permission.runtime import grants
+from agent_shield.tool_permission.runtime.engine import PermissionEngine as RuntimeEngine
 from agent_shield.tool_permission.toolguard.tiered import TieredPolicyComponent
 
 ENGINE_LOGGER = "agent_shield.tool_permission.engine"
@@ -67,7 +70,7 @@ async def test_file_tool_logs_tiered_and_file_guard(caplog) -> None:
 
     (line,) = _decisions(caplog)
     assert "tool_name=read_file" in line
-    assert "tool_args={'path': 'a.txt'}" in line
+    assert "tool_args={'path': '***'}" in line
     assert "kind=original shell=False" in line
     assert "TieredPolicyComponent=deny(tools.read_file)" in line
     assert "FileGuardComponent=none" in line
@@ -215,3 +218,61 @@ async def test_unregistered_key_logs_a_warning(caplog) -> None:
         await manager.check_permission("bash", {"command": "ls"}, "nobody")
 
     assert any("unregistered_key key=nobody" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("level", ["allow", "ask", "deny"])
+@pytest.mark.parametrize("order", ["", "ep", "pe"])
+async def test_file_audit_reuses_actual_access_and_first_grant(
+    caplog, tmp_path, monkeypatch, level, order,
+):
+    from agent_shield.tool_permission.config_log import log_config_diff
+
+    args = [{"file_path": str(tmp_path / name / "report.txt")} for name in ("reports", "exports")]
+    exact = grants.build_operation_grant("read_file", args[0], {})
+    parent = grants.build_operation_grant(
+        "read_file", args[0], {}, mode="allow_with_scope", scope="parent"
+    )
+    rules = {"e": dict(exact, id="e"), "p": dict(parent, id="p")}
+    config = {
+        "tools": {"read_file": "ask" if order else "allow"},
+        "runtime": {"workspace_root": str(tmp_path / "workspace")},
+        "file_guard": {"enabled": True, "defaults": {"read": level}},
+        "package_builtin_rules": False,
+        "approval_overrides": [rules[k] for k in order],
+    }
+    engine = RuntimeEngine(config, workspace_root=tmp_path / "workspace") if order else (
+        PermissionEngine(config)
+    )
+    calls = []
+    match = grants.matches_operation_grant
+
+    def tracked(grant, tool, subject):
+        calls.append(grant["id"])
+        return match(grant, tool, subject)
+
+    monkeypatch.setattr(grants, "matches_operation_grant", tracked)
+    with caplog.at_level(logging.WARNING, logger=ENGINE_LOGGER):
+        baseline = await engine.check_permission("read_file", args[0])
+    assert calls == list(order[:1])
+    calls.clear()
+    with caplog.at_level(logging.INFO, logger=ENGINE_LOGGER):
+        result = await engine.check_permission("read_file", args[0])
+        assert calls == list(order[:1])
+        await asyncio.gather(*(engine.check_permission("read_file", a) for a in args[::-1]))
+    assert result == baseline
+    assert result.permission.value == level
+    records = [r for r in caplog.records if "permission.engine.decision" in r.msg]
+    first, other, repeated = [r.getMessage().split(" audit=")[1] for r in records]
+    assert first == repeated
+    assert first != other
+    assert "approval_id" not in other
+    if order:
+        assert f"'approval_id': '{order[0]}'" in first
+    else:
+        assert "approval_id" not in first
+    assert "report.txt" not in repr([r.args for r in records])
+    with caplog.at_level(logging.INFO, logger="agent_shield.tool_permission.config_log"):
+        log_config_diff(key="k", previous=None, config={"approval_overrides": [exact]})
+    ref = caplog.records[-1].args[-1]["resources"][0]["ref"]
+    assert ref in first and ref not in other

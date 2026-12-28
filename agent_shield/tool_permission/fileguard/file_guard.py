@@ -720,6 +720,8 @@ class FileGuardChecker:
         self,
         tool_name: str,
         tool_args: Mapping[str, Any],
+        *,
+        _audit=None,
     ) -> PermissionResult | None:
         """评估路径层；无意见或全部 ALLOW 时返回 ``None``（不抬升 Pipeline A）。"""
         if not self._effective.enabled:
@@ -768,6 +770,8 @@ class FileGuardChecker:
                 reason=str(exc),
             )
 
+        if _audit is not None and accesses:
+            _audit["accesses"] = accesses
         return self.evaluate_accesses(accesses)
 
     def evaluate_accesses(self, accesses: Sequence[tuple[Path, FileGuardAction]]) -> PermissionResult | None:
