@@ -371,13 +371,18 @@ class TieredPolicyComponent:
         fresh.configure({**self._config, "approval_overrides": []})
         return fresh
 
-    def match_approval(self, tool_name: str, command: str) -> PermissionResult | None:
+    def match_approval(
+        self, tool_name: str, command: str, *, _audit: dict | None = None
+    ) -> PermissionResult | None:
         """Return ALLOW when ``command`` hits an approval override; else ``None``.
 
         Used by the engine for whole-call / per-candidate short-circuits.
         """
 
-        hit = self._approval(tool_name, command)
+        if _audit is None:
+            hit = self._approval(tool_name, command)
+        else:
+            hit = self._approval(tool_name, command, _audit=_audit)
         if hit is None:
             return None
         return self._result(*hit)
@@ -484,16 +489,23 @@ class TieredPolicyComponent:
             if level is not PermissionLevel.ALLOW:
                 explicit = False
         decisions: list[tuple[str, PermissionLevel, str]] = []
+        receipts = []
         for call in plan.commands:
-            permission, matched = self._literal_single_invocation(tool_name, call.text, baseline)
+            receipt = {} if _audit is not None else None
+            receipts.append(receipt)
+            permission, matched = self._literal_single_invocation(
+                tool_name, call.text, baseline, _audit=receipt
+            )
             decisions.append((call.text, permission, matched))
             explicit = explicit and self._literal_explicit_allow(tool_name, call)
         permission, matched = self._aggregate_literal(decisions)
         if permission is PermissionLevel.DENY or explicit:
-            if _audit is not None and len(decisions) > 1:
+            if _audit is not None:
                 for index, (_, level, label) in enumerate(decisions):
-                    if level == permission and label.startswith(f"{_PREFIX}:approval_overrides:"):
-                        _audit.append({"subcommand": index, "legacy_rule": label})
+                    if level == permission and (len(decisions) > 1 or receipts[index]):
+                        _audit.append({
+                            "subcommand": index, "legacy_rule": label, **receipts[index],
+                        })
             return self._result(permission, matched)
         return None
 
@@ -519,6 +531,7 @@ class TieredPolicyComponent:
         tool_name: str,
         command: str,
         rules: list[dict[str, Any]] | None = None,
+        *, _audit: dict | None = None,
     ) -> list[str]:
         labels: list[str] = []
         for rule in (self._approval_overrides if rules is None else rules):
@@ -529,6 +542,8 @@ class TieredPolicyComponent:
             if not _literal_rule_matches(rule, command):
                 continue
             labels.append(_rule_label("approval_overrides", rule))
+            if _audit is not None:
+                _audit.setdefault("approval_ids", []).append(rule.get("id"))
         return labels
 
     @staticmethod
@@ -547,6 +562,7 @@ class TieredPolicyComponent:
         tool_name: str,
         command: str,
         baseline: tuple[PermissionLevel, str] | None,
+        *, _audit: dict | None = None,
     ) -> tuple[PermissionLevel, str]:
         """develop ordering: builtin deny → user deny → overrides → hits → baseline."""
         builtin_hits = self._literal_param_hits(self._builtin_rules, "builtin", tool_name, command)
@@ -555,7 +571,7 @@ class TieredPolicyComponent:
         user_hits = self._literal_param_hits(self._user_rules, "rules", tool_name, command)
         if any(level is PermissionLevel.DENY for level, _ in user_hits):
             return self._finalize_literal(user_hits, "rules")
-        override_labels = self._literal_override_hits(tool_name, command)
+        override_labels = self._literal_override_hits(tool_name, command, _audit=_audit)
         if override_labels:
             return (
                 PermissionLevel.ALLOW,
@@ -633,7 +649,9 @@ class TieredPolicyComponent:
             return PermissionLevel.ASK, f"{_PREFIX}:fallback(no_config)"
         return None
 
-    def _approval(self, tool_name: str, command: str) -> tuple[PermissionLevel, str] | None:
+    def _approval(
+        self, tool_name: str, command: str, *, _audit: dict | None = None
+    ) -> tuple[PermissionLevel, str] | None:
         labels = []
         for rule in self._approval_overrides:
             if rule["_explicit_action"] is not PermissionLevel.ALLOW:
@@ -643,6 +661,8 @@ class TieredPolicyComponent:
             if not _rule_matches(rule, command):
                 continue
             labels.append(_rule_label("approval_overrides", rule))
+            if _audit is not None:
+                _audit.setdefault("approval_ids", []).append(rule.get("id"))
         labels = sorted(set(labels))
         if not labels:
             return None

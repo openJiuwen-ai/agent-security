@@ -618,12 +618,23 @@ class PermissionEngine:
             else:
                 literal = tiered.match_literal_policy(tool_name, tool_args)
 
+        # Only opt in components that explicitly support both private hooks.
+        capture_ids = (
+            collect and tiered is not None
+            and "_audit" in inspect.signature(tiered.match_approval).parameters
+            and "_audit" in inspect.signature(tiered._approval).parameters
+        )
+
         # Whole-call short-circuit: original or unwrapped hits approval.
         if literal is None and tiered is not None:
-            for route, cand_args in candidates:
+            for index, (route, cand_args) in enumerate(candidates):
                 if route.kind not in (CandidateKind.ORIGINAL, CandidateKind.UNWRAPPED):
                     continue
-                approval = tiered.match_approval(tool_name, _command_text(cand_args))
+                receipt = {"candidate": index}
+                approval = tiered.match_approval(
+                    tool_name, _command_text(cand_args),
+                    **({"_audit": receipt} if capture_ids else {}),
+                )
                 if approval is not None:
                     self._log_decision(
                         tool_name,
@@ -632,6 +643,7 @@ class PermissionEngine:
                         [(type(tiered).__name__, approval)],
                         [(type(tiered).__name__, approval)],
                         tool_args,
+                        details=decision_details([receipt]) if capture_ids else None,
                     )
                     return approval
 
@@ -648,8 +660,13 @@ class PermissionEngine:
                 and tiered is not None
                 and route.kind is CandidateKind.SUBCOMMAND
             ):
-                approval = tiered.match_approval(tool_name, _command_text(cand_args))
+                approval = tiered.match_approval(
+                    tool_name, _command_text(cand_args),
+                    **({"_audit": audit} if capture_ids else {}),
+                )
                 if approval is not None:
+                    if audit:
+                        evidence.append({"candidate": index, **audit})
                     candidate_verdicts.append(approval)
                     all_subscribed.append((type(tiered).__name__, approval))
                     continue

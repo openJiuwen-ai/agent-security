@@ -99,6 +99,12 @@ def decision_details(evidence: list[dict]) -> list[dict]:
         entry = {index: item[index]}
         if "legacy_rule" in item:
             entry["legacy_rule"] = rule_for_log(item["legacy_rule"])
+        ids = [
+            identifier(value.strip()) for value in item.get("approval_ids", ())
+            if _text(value)
+        ]
+        if ids:
+            entry["approval_ids"] = ids
         grant_id = item.get("approval_id")
         if isinstance(grant_id, str) and grant_id.strip():
             entry["approval_id"] = identifier(grant_id.strip())
@@ -122,10 +128,9 @@ def rule_for_log(rule: str | None) -> str | None:
     ):
         if prefix in rule:
             return prefix.rstrip(":")
-    if "approval_overrides[" in rule and not re.fullmatch(
-        r"tiered_policy:approval_overrides:approval_overrides\[[\w.?:-]+\]"
-        r"(?:\+approval_overrides\[[\w.?:-]+\])*", rule
-    ):
+    if "approval_overrides[" in rule:
+        # A single ID can contain the delimiter between two labels. Only the
+        # matcher can identify the actual grants. Their IDs travel separately.
         return "tiered_policy:approval_overrides"
     return redact_secrets(rule).replace("\r", " ").replace("\n", " ")
 

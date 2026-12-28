@@ -314,7 +314,7 @@ async def test_legacy_approval_keeps_id_and_hides_command_and_invalid_regex(capl
         engine = PermissionEngine({"approval_overrides": rules})
         result = await engine.check_permission("bash", {"command": command})
     assert "approval_overrides[approved]" in result.matched_rule
-    assert "approval_overrides[approved]" in _decisions(caplog)[0]
+    assert _audit_details(_decisions(caplog)[0])[0]["approval_ids"] == ["approved"]
     assert "Invalid command rule regex" in caplog.text
     assert "sk_fake_key" not in repr([r.args for r in caplog.records])
 
@@ -341,7 +341,7 @@ async def test_dynamic_labels_hidden_in_winner_and_component_votes(caplog, monke
     (line,) = _decisions(caplog)
     assert "sk_fake_key" in result.matched_rule
     assert line.count("tiered_policy:shell_subcommands") == 2
-    assert "approval_overrides[first]" in line and "approval_overrides[second]" in line
+    assert [item["approval_ids"] for item in _audit_details(line)] == [["first"], ["second"]]
     assert "sk_fake_key" not in repr([r.args for r in caplog.records])
 
 
@@ -386,3 +386,52 @@ async def test_nested_file_and_meta_envelope_hide_raw_values(monkeypatch, caplog
     assert calls == ["doc", "bash", "fetch_webpage"]
     assert len(_decisions(caplog)) == 6
     assert "fake_private" not in repr([r.args for r in caplog.records])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rule_id", ["approved demo", "sk-fake_secret", "a]+approval_overrides[b"])
+async def test_legacy_id_links_config_and_decision(caplog, rule_id):
+    from agent_shield.tool_permission._log_resources import identifier
+    from agent_shield.tool_permission.config_log import log_config_diff
+
+    rule = {"id": rule_id, "tools": ["bash"], "action": "allow", "pattern": "echo test"}
+    config = {"approval_overrides": [rule]}
+    with caplog.at_level(logging.INFO):
+        log_config_diff(key="demo", previous=None, config=config)
+        result = await PermissionEngine(config).check_permission("bash", {"command": "echo test"})
+    assert rule_id in result.matched_rule
+    assert rule_id not in caplog.text
+    assert "field=approval_overrides." + identifier(rule_id) in caplog.text
+    assert identifier(rule_id) in _decisions(caplog)[0]
+
+
+@pytest.mark.asyncio
+async def test_literal_denial_retains_winning_id(caplog, monkeypatch):
+    from agent_shield.tool_permission.fileguard import unix_bash_literal
+
+    monkeypatch.setattr(unix_bash_literal, "_ON_NT", False)
+    engine = PermissionEngine({
+        "skill_authorization": {"enabled": True}, "package_builtin_rules": False,
+        "tools": {"bash": "ask"}, "shell_allowlist": None,
+        "rules": [{"id": "stop", "tools": ["bash"], "action": "deny", "pattern": "pwd"}],
+    })
+    with caplog.at_level(logging.INFO, logger=ENGINE_LOGGER):
+        await engine.check_permission("bash", {"command": "echo fake_private && pwd"})
+    (line,) = _decisions(caplog)
+    assert "rules[stop]" in line and "fake_private" not in line
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine_type", [PermissionEngine, RuntimeEngine])
+async def test_multiple_actual_approvals_are_structured(caplog, engine_type):
+    rules = [
+        {"id": name, "tools": ["bash"], "action": "allow", "pattern": pattern}
+        for name, pattern in [("one", "echo *"), ("two", "echo test"), ("three", "pwd")]
+    ]
+    engine = engine_type({"approval_overrides": rules})
+    with caplog.at_level(logging.INFO, logger=ENGINE_LOGGER):
+        result = await engine.check_permission("bash", {"command": "echo test"})
+    assert result.permission.value == "allow"
+    (line,) = _decisions(caplog)
+    assert _audit_details(line)[0]["approval_ids"] == ["one", "two"]
+    assert "echo test" not in line

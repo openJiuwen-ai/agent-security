@@ -72,15 +72,19 @@ class _NativeToolPolicy(TieredPolicyComponent):
         super().configure(config)
         self.runtime_config = config
 
-    def match_approval(self, tool, command):
+    def match_approval(self, tool, command, *, _audit=None):
         from .command_identity import is_bound_native_command
 
-        return None if is_bound_native_command(tool) else super().match_approval(tool, command)
+        if is_bound_native_command(tool):
+            return None
+        return super().match_approval(tool, command, _audit=_audit)
 
-    def _approval(self, tool, command):
+    def _approval(self, tool, command, *, _audit=None):
         from .command_identity import is_bound_native_command
 
-        return None if is_bound_native_command(tool) else super()._approval(tool, command)
+        if is_bound_native_command(tool):
+            return None
+        return super()._approval(tool, command, _audit=_audit)
 
     async def evaluate(self, tool, args, *, route=None, _audit: dict | None = None):
         result = await super().evaluate(tool, args, route=route)
@@ -110,7 +114,9 @@ class _NativeToolPolicy(TieredPolicyComponent):
 
             workspace = self.runtime_config.get("runtime", {}).get("workspace_root")
             legacy = (
-                super().match_approval(tool, args.get("command") or args.get("cmd") or "")
+                super().match_approval(
+                    tool, args.get("command") or args.get("cmd") or "", _audit=_audit
+                )
                 if native
                 else None
             )
