@@ -16,7 +16,7 @@ import logging
 from collections.abc import Mapping
 from typing import Any, Literal
 
-from ._log_resources import identifier, reference, target_summary
+from ._log_resources import identifier, input_summary, reference, target_summary
 from .models import PermissionLevel
 
 logger = logging.getLogger(__name__)
@@ -109,7 +109,8 @@ def _approval_summary_for_log(value: Any) -> dict[str, Any] | str:
     match = value.get("match_type", "command")
     if not isinstance(match, str):
         return "***"
-    match = match.strip().lower()
+    if match.strip().lower() == "command":
+        match = "command"
     pattern = value.get("pattern")
     if not isinstance(pattern, str) or not pattern or len(pattern) > 16384:
         return "***"
@@ -150,7 +151,20 @@ def _emit_field(*, key: str, op: FieldOp, field: str, value: Any = None) -> None
     if op == "remove":
         logger.info("permission.config key=%s op=remove field=%s", key, field)
         return
-    if field == "rules":
+    if field == "runtime" and isinstance(value, Mapping) and "workspace_root" in value:
+        value = {**value, "workspace_root": input_summary(value["workspace_root"])}
+    elif field == "file_guard" and isinstance(value, Mapping) and "paths" in value:
+        paths = value["paths"]
+        if isinstance(paths, list):
+            paths = [
+                {**rule, "path": input_summary(rule["path"])}
+                if isinstance(rule, Mapping) and "path" in rule else "***"
+                for rule in paths
+            ]
+        else:
+            paths = "***"
+        value = {**value, "paths": paths}
+    elif field == "rules":
         value = _rule_summaries(value)
     elif field == "approval_overrides":
         value = "***"

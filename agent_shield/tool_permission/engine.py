@@ -619,18 +619,14 @@ class PermissionEngine:
                 literal = tiered.match_literal_policy(tool_name, tool_args)
 
         # Only opt in components that explicitly support both private hooks.
-        capture_ids = (
-            collect and tiered is not None
-            and "_audit" in inspect.signature(tiered.match_approval).parameters
-            and "_audit" in inspect.signature(tiered._approval).parameters
-        )
+        capture_ids = collect and tiered is not None and tiered._supports_approval_audit
 
         # Whole-call short-circuit: original or unwrapped hits approval.
         if literal is None and tiered is not None:
             for index, (route, cand_args) in enumerate(candidates):
                 if route.kind not in (CandidateKind.ORIGINAL, CandidateKind.UNWRAPPED):
                     continue
-                receipt = {"candidate": index}
+                receipt = {"candidate": index} if capture_ids else None
                 approval = tiered.match_approval(
                     tool_name, _command_text(cand_args),
                     **({"_audit": receipt} if capture_ids else {}),
@@ -643,7 +639,7 @@ class PermissionEngine:
                         [(type(tiered).__name__, approval)],
                         [(type(tiered).__name__, approval)],
                         tool_args,
-                        details=decision_details([receipt]) if capture_ids else None,
+                        details=decision_details([receipt]) if receipt else None,
                     )
                     return approval
 

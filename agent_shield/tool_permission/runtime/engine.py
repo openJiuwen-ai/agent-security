@@ -125,7 +125,7 @@ class _NativeToolPolicy(TieredPolicyComponent):
                 grant = find_operation_grant(self.runtime_config, tool, args, workspace)
             if legacy is not None or grant is not None:
                 if _audit is not None and grant is not None:
-                    _audit["approval_id"] = grant.get("id")
+                    _audit["approval_ids"] = [grant.get("id")]
                 elif _audit is not None and legacy is not None:
                     _audit["legacy_rule"] = legacy.matched_rule
                 return PermissionResult(PermissionLevel.ALLOW, "runtime:operation_grant")

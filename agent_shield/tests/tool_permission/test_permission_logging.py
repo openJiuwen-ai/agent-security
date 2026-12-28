@@ -275,11 +275,11 @@ async def test_file_audit_reuses_actual_access_and_first_grant(
     concurrent.remove(first)
     (other,) = concurrent
     assert first != other
-    assert "approval_id" not in other
+    assert "approval_ids" not in other
     if order:
-        assert first["approval_id"] == order[0]
+        assert first["approval_ids"] == [order[0]]
     else:
-        assert "approval_id" not in first
+        assert "approval_ids" not in first
     assert "report.txt" not in repr([r.args for r in records])
     with caplog.at_level(logging.INFO, logger="agent_shield.tool_permission.config_log"):
         log_config_diff(key="k", previous=None, config={"approval_overrides": [exact]})
@@ -435,3 +435,34 @@ async def test_multiple_actual_approvals_are_structured(caplog, engine_type):
     (line,) = _decisions(caplog)
     assert _audit_details(line)[0]["approval_ids"] == ["one", "two"]
     assert "echo test" not in line
+
+
+@pytest.mark.asyncio
+async def test_shared_file_argument_container_preserves_both_refs(monkeypatch, caplog):
+    from agent_shield.tool_permission.fileguard import file_tool_specs as specs
+
+    monkeypatch.setattr(specs, "_FILE_TOOL_REGISTRY", {})
+    for name in ("payload.src", "payload.dst"):
+        specs.register_file_tool(specs.FileToolSpec("copy_doc", name, "read"))
+    engine = PermissionEngine(CONFIG)
+    with caplog.at_level(logging.INFO, logger=ENGINE_LOGGER):
+        for src in ("private_a", "private_b"):
+            args = {"payload": {"src": src, "dst": "private_c"}}
+            await engine.check_permission("copy_doc", args)
+    first, second = _decisions(caplog)
+    assert first != second and first.count("input_ref") == 2
+    assert "private_" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_legacy_approval_hook_without_audit_parameter(monkeypatch, caplog):
+    calls = []
+
+    def legacy(self, tool, command):
+        calls.append(tool)
+
+    monkeypatch.setattr(TieredPolicyComponent, "_approval", legacy)
+    engine = PermissionEngine(CONFIG)
+    with caplog.at_level(logging.INFO, logger=ENGINE_LOGGER):
+        await engine.check_permission("bash", {"command": "echo demo"})
+    assert calls

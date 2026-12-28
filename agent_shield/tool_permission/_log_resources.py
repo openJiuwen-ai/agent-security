@@ -105,9 +105,6 @@ def decision_details(evidence: list[dict]) -> list[dict]:
         ]
         if ids:
             entry["approval_ids"] = ids
-        grant_id = item.get("approval_id")
-        if isinstance(grant_id, str) and grant_id.strip():
-            entry["approval_id"] = identifier(grant_id.strip())
         try:
             if "accesses" in item:
                 entry["resources"] = file_refs(item["accesses"])
@@ -135,7 +132,7 @@ def rule_for_log(rule: str | None) -> str | None:
     return redact_secrets(rule).replace("\r", " ").replace("\n", " ")
 
 
-def _input(value: object):
+def input_summary(value: object):
     """Identify supplied text without implying it is a resolved policy target."""
     return {"input_ref": reference("input", value)} if isinstance(value, str) else "***"
 
@@ -155,15 +152,16 @@ def prepare_args_for_log(tool_name, tool_args, route, details):
             value = _lookup_spec_arg(tool_args, name)
         except ValueError:
             value = None
-        for key in (root, name):
-            if key in args:
-                args[key] = "***" if resolved else _input(value)
+        # Keep sibling references distinct while hiding the entire raw container.
+        if root != name and root in args:
+            args[root] = "***"
+        args[name] = "***" if resolved else input_summary(value)
     if tool_name == "send_file_to_user" and "abs_file_path_list" in args:
         args["abs_file_path_list"] = "***"
     if route.is_shell or "command" in args or "cmd" in args:
         for key in ("command", "cmd", "workdir", "cwd", "argv"):
             if key in args:
-                args[key] = _input(args[key])
+                args[key] = input_summary(args[key])
     if is_network_tool(tool_name) or tool_name in {
         "save_media_to_gallery", "save_file_to_file_manager"
     }:
@@ -175,6 +173,6 @@ def prepare_args_for_log(tool_name, tool_args, route, details):
             try:
                 target = target_summary({"kind": "url", "url": url}, "exact")
             except ValueError:
-                target = _input(url)
+                target = input_summary(url)
             details = [*(details or []), target]
     return args, details

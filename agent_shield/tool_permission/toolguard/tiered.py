@@ -24,11 +24,13 @@ surface):
 
 from __future__ import annotations
 
+import inspect
 import logging
 import re
 import sys
 from collections.abc import Mapping
 from fnmatch import translate
+from functools import cached_property
 from typing import Any
 
 from ..fileguard.tool_categories import shell_tools_from_config
@@ -364,6 +366,13 @@ class TieredPolicyComponent:
         self._user_rules = configured_users
         self._approval_overrides = prepared_overrides
 
+    @cached_property
+    def _supports_approval_audit(self) -> bool:
+        return all(
+            "_audit" in inspect.signature(hook).parameters
+            for hook in (self.match_approval, self._approval)
+        )
+
     def without_approvals(self):
         if not self._approval_overrides:
             return self
@@ -489,10 +498,9 @@ class TieredPolicyComponent:
             if level is not PermissionLevel.ALLOW:
                 explicit = False
         decisions: list[tuple[str, PermissionLevel, str]] = []
-        receipts = []
-        for call in plan.commands:
-            receipt = {} if _audit is not None else None
-            receipts.append(receipt)
+        receipts = [{} for _ in plan.commands] if _audit is not None else None
+        for index, call in enumerate(plan.commands):
+            receipt = receipts[index] if receipts is not None else None
             permission, matched = self._literal_single_invocation(
                 tool_name, call.text, baseline, _audit=receipt
             )
@@ -500,7 +508,7 @@ class TieredPolicyComponent:
             explicit = explicit and self._literal_explicit_allow(tool_name, call)
         permission, matched = self._aggregate_literal(decisions)
         if permission is PermissionLevel.DENY or explicit:
-            if _audit is not None:
+            if _audit is not None and receipts is not None:
                 for index, (_, level, label) in enumerate(decisions):
                     if level == permission and (len(decisions) > 1 or receipts[index]):
                         _audit.append({

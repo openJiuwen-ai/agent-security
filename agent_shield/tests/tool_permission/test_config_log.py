@@ -216,3 +216,27 @@ def test_invalid_targets_fail_closed(subject, caplog):
     with caplog.at_level(logging.INFO):
         log_config_diff(key="k", previous=None, config={"approval_overrides": [rule]})
     assert "field=approval_overrides.bad value=***" in caplog.text
+
+
+@pytest.mark.parametrize("match", ["EXACT_OPERATION", " exact_operation ", "SHELL_SUBCOMMAND"])
+def test_object_match_type_requires_exact_spelling(caplog, match):
+    grant = build_operation_grant("bash", {"command": "echo demo"}, {})
+    grant["match_type"] = match
+    with caplog.at_level(logging.INFO):
+        log_config_diff(key="k", previous=None, config={"approval_overrides": [grant]})
+    assert "value=***" in caplog.text
+
+
+def test_config_paths_only_redacted_in_log(caplog, tmp_path):
+    snapshot = None
+    with caplog.at_level(logging.INFO):
+        for name in ("private_one", "private_two", "private_two"):
+            path = str(tmp_path / name)
+            rule = {"path": path, "match": "prefix", "read": "deny"}
+            config = {"runtime": {"workspace_root": path}, "file_guard": {"paths": [rule]}}
+            original = deepcopy(config)
+            snapshot = log_config_diff(key="k", previous=snapshot, config=config)
+            assert snapshot == config == original
+    assert "private_" not in repr([record.args for record in caplog.records])
+    assert caplog.text.count("op=update") == 2
+    assert "'read': 'deny'" in caplog.text
