@@ -146,7 +146,13 @@ def _drain_soft_trace() -> None:
     if not _log_subscribers:
         return
     from jiuwenbox.supervisor.win_softdelete import collect_win_soft_delete_results
-    for record in collect_win_soft_delete_results():
+
+    try:
+        records = collect_win_soft_delete_results()
+    except OSError:
+        # Retry on the next poll while still forwarding trace lines below.
+        records = []
+    for record in records:
         _push_log("INFO", "softdelete-result: " + json.dumps(record, ensure_ascii=False),
                   soft_delete_result=record)
     path = os.environ.get("JIUWENBOX_SOFT_DELETE_TRACE")

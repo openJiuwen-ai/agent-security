@@ -11,14 +11,17 @@ Flow:
    - parse_failed — kind != ok → ASK (fail-closed)
    - complex — scans command for heredoc / here-string → ASK
    - interpreter_sink — pipe/|& RHS stdin-as-commands (D1–D3) → ASK
+   - encoded_command — PowerShell encoded startup option → ASK
 3. Strictest hit wins
 """
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 
 from .models import PermissionLevel, PermissionResult, ShellSummary
 from .routing import CommandDialect, coerce_command_dialect, supports_ast_subcommand_split
@@ -45,6 +48,7 @@ _GUARD_IDS = (
     "parse_failed",
     "complex",
     "interpreter_sink",
+    "encoded_command",
 )
 _SHELL_STDIN_INTERPRETERS = frozenset({
     "bash", "sh", "zsh", "dash", "ash", "fish", "ksh", "csh", "tcsh",
@@ -69,10 +73,6 @@ _OTHER_STDIN_INTERPRETERS = frozenset({
 _PS_EXPR_SINKS = frozenset({
     "iex", "invoke-expression",
     "icm", "invoke-command",  # can take piped scriptblocks / remote exec
-})
-_PS_CODE_FROM_ARG_FLAGS = frozenset({
-    "-command", "-c", "-encodedcommand", "-ec", "-enc", "-e",
-    "-file", "-f",
 })
 _CMD_CODE_FROM_ARG_FLAGS = frozenset({"/c", "/k", "/r"})
 
@@ -374,41 +374,6 @@ def _node_reads_stdin_as_commands(argv: tuple[str, ...]) -> bool:
     return False
 
 
-def _ps_shell_reads_stdin_as_commands(argv: tuple[str, ...]) -> bool:
-    """Bare pwsh/powershell reads stdin; -Command/-File/-EncodedCommand do not."""
-    if not argv:
-        return False
-    tokens = list(argv[1:])
-    i = 0
-    while i < len(tokens):
-        tok = tokens[i]
-        low = tok.lower()
-        if low in _PS_CODE_FROM_ARG_FLAGS or low.lstrip("-") in {
-            "command", "c", "encodedcommand", "ec", "enc", "e", "file", "f",
-        }:
-            # -Command/-c/-EncodedCommand/-File: code/path from following arg
-            return False
-        if tok == "-" or low in {"/dev/stdin", "stdin"}:
-            return True
-        if tok.startswith("-") or tok.startswith("/"):
-            # switch that may take a value (-WorkingDirectory, -NoProfile, …)
-            if "=" not in tok and i + 1 < len(tokens) and not tokens[i + 1].startswith(("-", "/")):
-                nxt = tokens[i + 1].lower()
-                # Don't skip a following -Command disguised as value.
-                if nxt.lstrip("-") in {
-                    "command", "c", "encodedcommand", "ec", "enc", "e", "file", "f",
-                } or nxt in _PS_CODE_FROM_ARG_FLAGS:
-                    i += 1
-                    continue
-                i += 2
-                continue
-            i += 1
-            continue
-        # Positional script path → not stdin sink.
-        return False
-    return True  # D1 bare / only switches
-
-
 def _cmd_reads_stdin_as_commands(argv: tuple[str, ...]) -> bool:
     """Bare ``cmd`` can take piped input; ``/c`` ``/k`` take the command line arg."""
     if not argv:
@@ -560,7 +525,7 @@ def is_stdin_command_sink(argv: tuple[str, ...]) -> bool:
     if base in _SHELL_STDIN_INTERPRETERS:
         return _shell_reads_stdin_as_commands(argv)
     if base in _PS_SHELL_STDIN_INTERPRETERS:
-        return _ps_shell_reads_stdin_as_commands(argv)
+        return _ps_shell_reads_stdin_as_commands(base, argv)
     if base in _CMD_STDIN_INTERPRETERS:
         return _cmd_reads_stdin_as_commands(argv)
     if base in _PYTHON_STDIN_INTERPRETERS:
@@ -613,6 +578,113 @@ def analyze_interpreter_sink(
             continue
         if is_stdin_command_sink(_leaf_argv(sub)):
             return level, "shell_structure:shell_guard:interpreter_sink"
+    return None
+
+
+def _option_prefixes(**minimum_lengths: int) -> frozenset[str]:
+    """Minimum prefix lengths follow PowerShell ConsoleHost CommandLineParameterParser."""
+    return frozenset(
+        "-" + name[:length]
+        for name, minimum in minimum_lengths.items()
+        for length in range(minimum, len(name) + 1)
+    )
+
+
+_PS_VALUE_OPTIONS = _option_prefixes(
+    executionpolicy=2, windowstyle=1, inputformat=3, outputformat=1,
+    configurationname=6, encodedarguments=8,
+) | {"-ep", "-if", "-of", "-ea"}
+_WINDOWS_PS_INITIAL_OPTIONS = _option_prefixes(psconsolefile=1, version=1)
+_WINDOWS_PS_VALUE_OPTIONS = _PS_VALUE_OPTIONS | {"-i", "-in"}
+_PWSH_VALUE_OPTIONS = _PS_VALUE_OPTIONS | _option_prefixes(
+    workingdirectory=2, custompipename=3, settingsfile=8, token=2, utctimestamp=3,
+) | {"-wd", "-configurationfile"}
+_PS_SWITCHES = _option_prefixes(noprofile=3, nologo=3, noninteractive=4, noexit=3, sta=3, mta=3)
+_PWSH_SWITCHES = _PS_SWITCHES | _option_prefixes(
+    interactive=1, login=1, servermode=1, socketservermode=2,
+    namedpipeservermode=3, sshservermode=4, v2socketservermode=4,
+) | {"-noprofileloadtime", "-removeworkingdirectorytrailingcharacter"}
+_PS_ENCODED_OPTIONS = _option_prefixes(encodedcommand=1) | {"-ec"}
+_ARG_QUOTES = {CommandDialect.CMD: '"', CommandDialect.POWERSHELL: "\"'"}
+
+
+def _ps_argument(token: str, quotes: str) -> str:
+    if len(token) >= 2 and token[0] in quotes and token[0] == token[-1]:
+        return token[1:-1]
+    return token
+
+
+def _ps_startup_boundary(
+    host: str, argv: tuple[str, ...], index: int, quotes: str,
+) -> tuple[str | None, str]:
+    """Return the first non-startup argument and its operand, or None at end."""
+    if (
+        host == "powershell" and index < len(argv)
+        and _ps_argument(argv[index], quotes).lower() in _WINDOWS_PS_INITIAL_OPTIONS
+    ):
+        index += 2
+    values = _WINDOWS_PS_VALUE_OPTIONS if host == "powershell" else _PWSH_VALUE_OPTIONS
+    switches = _PS_SWITCHES if host == "powershell" else _PWSH_SWITCHES
+    while index < len(argv):
+        token = _ps_argument(argv[index], quotes).lower()
+        option = "-" + token[1:] if token.startswith("/") else token
+        if option in values:
+            index += 2
+        elif option in switches:
+            index += 1
+        else:
+            operand = _ps_argument(argv[index + 1], quotes) if index + 1 < len(argv) else ""
+            # Preserve absolute script paths such as /tmp/report.ps1.
+            return (option if option in _PS_ENCODED_OPTIONS else token), operand
+    return None, ""
+
+
+def _ps_shell_reads_stdin_as_commands(host: str, argv: tuple[str, ...]) -> bool:
+    token, operand = _ps_startup_boundary(host, argv, 1, "\"'")
+    if token is None or token in {"-", "stdin", "/dev/stdin"}:
+        return True
+    if token.lstrip("-/") in {"command", "c", "file", "f"}:
+        return operand == "-"
+    # Keep unknown switches conservative, but exclude encoded code and script paths.
+    return token.startswith("-") and token not in _PS_ENCODED_OPTIONS
+
+
+def _is_encoded_powershell_launch(argv: tuple[str, ...], dialect: CommandDialect) -> bool:
+    """Read only the startup options of a directly invoked PowerShell host."""
+    if len(argv) < 3:
+        return False
+
+    quotes = _ARG_QUOTES.get(dialect, "\"'" if os.name == "nt" else "")
+
+    # The PowerShell parser can retain & as a token or attach it to the host.
+    program = argv[0]
+    index = 1
+    if dialect is CommandDialect.POWERSHELL and program.startswith("&"):
+        index = 2 if program == "&" else 1
+        program = program[1:] or argv[1]
+    program = _ps_argument(program, quotes)
+    if program.startswith(("'", '"')) or program.endswith(("'", '"')):
+        return False
+    host = _basename(program)
+    if host not in _PS_SHELL_STDIN_INTERPRETERS:
+        return False
+    token, operand = _ps_startup_boundary(host, argv, index, quotes)
+    return token in _PS_ENCODED_OPTIONS and bool(operand)
+
+
+def analyze_encoded_command(
+    _command: str,
+    parse: ShellAstParseResult,
+    actions: Mapping[str, PermissionLevel],
+    *,
+    dialect: CommandDialect,
+) -> tuple[PermissionLevel, str] | None:
+    """Report an encoded startup request without inspecting its payload."""
+    level = actions.get("encoded_command", PermissionLevel.ASK)
+    if level is PermissionLevel.ALLOW or parse.kind != "ok":
+        return None
+    if any(_is_encoded_powershell_launch(sub.argv, dialect) for sub in parse.subcommands):
+        return level, "shell_structure:shell_guard:encoded_command"
     return None
 
 
@@ -673,7 +745,8 @@ def analyze_shell_for_permission(
         return ShellStructureOutcome(leaf_texts=leaves, verdict=None)
 
     hits: list[tuple[PermissionLevel, str]] = []
-    for analyzer in (analyze_parse_failed, analyze_complex, analyze_interpreter_sink):
+    encoded = partial(analyze_encoded_command, dialect=dialect)
+    for analyzer in (analyze_parse_failed, analyze_complex, analyze_interpreter_sink, encoded):
         hit = analyzer(text, parse, guard_actions)
         if hit is not None:
             hits.append(hit)
@@ -682,10 +755,11 @@ def analyze_shell_for_permission(
 
 __all__ = [
     "ShellStructureOutcome",
-    "analyze_shell_for_permission",
-    "analyze_parse_failed",
     "analyze_complex",
+    "analyze_encoded_command",
     "analyze_interpreter_sink",
+    "analyze_parse_failed",
+    "analyze_shell_for_permission",
     "guard_actions_from_config",
     "is_stdin_command_sink",
     "parse_shell_for_permission",

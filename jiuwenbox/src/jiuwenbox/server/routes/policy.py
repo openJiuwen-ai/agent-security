@@ -59,6 +59,19 @@ async def get_default_policy():
     return _mask_policy_secrets(_mgr().policy.model_dump(mode="json"))
 
 
+class PolicyWarningsResponse(BaseModel):
+    name: str
+    warnings: list[str] = Field(default_factory=list)
+
+
+@router.get("/policies/warnings", response_model=PolicyWarningsResponse)
+async def get_default_policy_warnings():
+    """Return validation warnings for the default policy."""
+    mgr = _mgr()
+    warnings = mgr.policy_engine.validate_policy(mgr.policy)
+    return PolicyWarningsResponse(name=mgr.policy.name, warnings=warnings)
+
+
 @router.get("/policies/{sandbox_id}")
 async def get_policy(sandbox_id: str):
     """Get the policy currently applied to a sandbox."""
@@ -70,6 +83,20 @@ async def get_policy(sandbox_id: str):
             content={"error": f"No policy found for sandbox '{sandbox_id}'"},
         )
     return _mask_policy_secrets(policy.model_dump(mode="json"))
+
+
+@router.get("/policies/{sandbox_id}/warnings", response_model=PolicyWarningsResponse)
+async def get_policy_warnings(sandbox_id: str):
+    """Return validation warnings for a sandbox's applied policy."""
+    mgr = _mgr()
+    policy = await mgr.get_policy(sandbox_id)
+    if policy is None:
+        return JSONResponse(
+            status_code=404,
+            content={"error": f"No policy found for sandbox '{sandbox_id}'"},
+        )
+    warnings = mgr.policy_engine.validate_policy(policy)
+    return PolicyWarningsResponse(name=policy.name, warnings=warnings)
 
 
 class UpdatePolicyRequest(BaseModel):

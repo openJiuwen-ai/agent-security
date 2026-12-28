@@ -176,7 +176,7 @@ def test_pid_kill_blocks_a_discovered_runtime_pid(monkeypatch) -> None:
     assert other.matched_rule != "host_guard:safety"
 
 
-def test_enabled_guard_blocks_product_python_and_shell_mismatch() -> None:
+def test_enabled_guard_blocks_product_python() -> None:
     engine = _engine({"enabled": True})
     kill_claw = _run(engine.check_permission("bash", {"command": "kill jiuwenclaw"}))
     assert kill_claw.permission is PermissionLevel.DENY
@@ -184,11 +184,26 @@ def test_enabled_guard_blocks_product_python_and_shell_mismatch() -> None:
     plain_python = _run(engine.check_permission("bash", {"command": "kill python"}))
     assert plain_python.permission is PermissionLevel.DENY
     assert plain_python.matched_rule == "host_guard:safety"
-    mismatch = _run(engine.check_permission("bash", {"command": "Get-ChildItem"}))
-    assert mismatch.permission is PermissionLevel.DENY
-    assert mismatch.matched_rule == "host_guard:shell_mismatch"
+    powershell_in_bash = _run(engine.check_permission("bash", {"command": "Get-ChildItem"}))
+    assert powershell_in_bash.permission is PermissionLevel.ALLOW
     destructive = _run(engine.check_permission("bash", {"command": "rm -rf /tmp/example"}))
     assert destructive.matched_rule != "host_guard:safety"
+
+
+def test_bash_shell_type_continuations_are_normalized_before_matching() -> None:
+    engine = _engine({"enabled": True})
+    powershell = _run(engine.check_permission(
+        "bash",
+        {"command": "Get-ChildItem; pkill `\n-f jiuwenswarm", "shell_type": "powershell"},
+    ))
+    assert powershell.permission is PermissionLevel.DENY
+    assert powershell.matched_rule == "host_guard:safety"
+    cmd = _run(engine.check_permission(
+        "bash",
+        {"command": "dir & pkill ^\n-f jiuwenswarm", "shell_type": "cmd"},
+    ))
+    assert cmd.permission is PermissionLevel.DENY
+    assert cmd.matched_rule == "host_guard:safety"
 
 
 def test_continuations_are_joined_before_matching() -> None:

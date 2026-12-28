@@ -18,7 +18,6 @@ from ..config_access import (
 from ..models import PermissionLevel, PermissionResult
 from ..routing import RouteContext, resolve_route
 from .safety import compile_name_patterns, evaluate_host_guard
-from .shell_mismatch import shell_mismatch
 
 # Original hooks are the bash tool, the powershell tool, and mcp_exec_command.
 # core.powershell is the engine name of that powershell tool. sh, zsh, cmd and
@@ -58,20 +57,24 @@ def _command_text(tool_args: Mapping[str, object]) -> str | None:
     return None
 
 
-def _continuation_shell(tool_name: str, tool_args: Mapping[str, object]) -> str:
-    """Shell whose line-continuation form the original guard joined."""
-
-    if tool_name == "bash":
-        return "bash"
-    if tool_name in {"powershell", "core.powershell"}:
-        return "powershell"
-    if tool_name != "mcp_exec_command":
-        return ""
+def _requested_continuation_shell(tool_args: Mapping[str, object]) -> str:
     raw = tool_args.get("shell_type")
     if not isinstance(raw, str):
         return ""
     shell = raw.strip().lower()
     return shell if shell in _CONTINUATION_SHELLS else ""
+
+
+def _continuation_shell(tool_name: str, tool_args: Mapping[str, object]) -> str:
+    """Shell whose line-continuation form the original guard joined."""
+
+    if tool_name == "bash":
+        return _requested_continuation_shell(tool_args) or "bash"
+    if tool_name in {"powershell", "core.powershell"}:
+        return "powershell"
+    if tool_name != "mcp_exec_command":
+        return ""
+    return _requested_continuation_shell(tool_args)
 
 
 def _tool_basename(tool_name: str) -> str:
@@ -150,14 +153,6 @@ class HostGuardComponent:
         command = _command_text(tool_args)
         if command is None:
             return None
-        if name == "bash":
-            mismatch = shell_mismatch(name, command)
-            if mismatch is not None:
-                return PermissionResult(
-                    permission=PermissionLevel.DENY,
-                    matched_rule="host_guard:shell_mismatch",
-                    reason=mismatch,
-                )
         block = evaluate_host_guard(
             command,
             project_root=state.project_root,

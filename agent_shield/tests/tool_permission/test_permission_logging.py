@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import logging
+from copy import deepcopy
 
 import pytest
 
 from agent_shield.tool_permission import new_permission_manager
-from agent_shield.tool_permission.engine import PermissionEngine
+from agent_shield.tool_permission.engine import PermissionEngine, _redact_args_for_log
 from agent_shield.tool_permission.toolguard.tiered import TieredPolicyComponent
 
 ENGINE_LOGGER = "agent_shield.tool_permission.engine"
@@ -77,7 +78,7 @@ async def test_decision_logs_short_args_plain_and_masks_long_strings(caplog) -> 
     """Short arg strings stay plain; longer ones are length-masked in the log."""
     engine = PermissionEngine(CONFIG)
     secret = "S" * 40
-    args = {"command": "echo hi", "token": secret, "description": "keep me"}
+    args = {"command": "echo hi", "output": secret, "description": "keep me"}
     with caplog.at_level(logging.INFO, logger=ENGINE_LOGGER):
         await engine.check_permission("bash", args)
 
@@ -87,6 +88,53 @@ async def test_decision_logs_short_args_plain_and_masks_long_strings(caplog) -> 
     assert "keep me" in line
     assert secret not in line
     assert "SSSS…SSSS(len=40)" in line
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "api_token", "auth_token", "session_token", "bearer_token", "access_key", "key_secret",
+        "passwd", "credential", "credentials", "jwt", "bearer", "Api Key", "authToken",
+        "access_token", "apiKey", " Authorization ", "client_secret", "Cookie", "cookies",
+        "idToken", "PASSWORD", "private_key", "Proxy-Authorization", "refreshToken",
+        "secret", "secretKey", "Set-Cookie", "ToKeN", "X-API-Key",
+    ],
+)
+def test_credential_fields_are_fully_masked(key) -> None:
+    assert _redact_args_for_log({key: "fake"}) == {key: "***"}
+
+
+@pytest.mark.parametrize("value", [123, ["fake"], {"session": "fake"}])
+def test_credential_field_masks_the_entire_value(value) -> None:
+    assert _redact_args_for_log({"cookies": value}) == {"cookies": "***"}
+
+
+@pytest.mark.parametrize(
+    "key", ["max_tokens", "token_count", "tokenizer", "secret_path", "sort_key"]
+)
+def test_other_fields_keep_length_based_masking(key) -> None:
+    assert _redact_args_for_log({key: "x" * 32}) == {key: "x" * 32}
+    assert _redact_args_for_log({key: "x" * 33}) == {key: "xxxx…xxxx(len=33)"}
+
+
+@pytest.mark.asyncio
+async def test_decision_masks_nested_credentials_without_changing_args(caplog) -> None:
+    engine = PermissionEngine(CONFIG)
+    headers = {"Authorization": "Bearer sk_fake_key", "X-API-Key": "fake_key"}
+    args = {"requests": [headers], "token": "S" * 40, "max_tokens": 128}
+    args["api_token"] = "fake_key"
+    original = deepcopy(args)
+    with caplog.at_level(logging.INFO, logger=ENGINE_LOGGER):
+        await engine.check_permission("web_search", args)
+
+    (line,) = _decisions(caplog)
+    assert args == original
+    assert "decision=deny matched_rule=tools.web_search" in line
+    assert "'max_tokens': 128" in line
+    for key in ("Authorization", "X-API-Key", "token", "api_token"):
+        assert f"'{key}': '***'" in line
+    assert "fake_key" not in line
+    assert "SSSS" not in line
 
 
 @pytest.mark.asyncio

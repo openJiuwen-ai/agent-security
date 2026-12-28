@@ -207,7 +207,10 @@ def _default_conch_block() -> dict:
             "egress": {
                 "default": "allow",
                 "allowed_ips": [],
-                "blocked_ips": [],
+                "blocked_ips": [
+                    f"{_doc_ip(169, 254, 0, 0)}/16",
+                    f"{_doc_ip(169, 254, 169, 254)}/32",
+                ],
             },
             "ingress": {
                 "default": "allow",

@@ -284,7 +284,7 @@ print(resp.json())
 | `stderr` | string | 否 | Supervisor stderr 宿主绝对路径，默认空；后台进程写入该文件 |
 | `policy` | object/null | 否 | 覆盖或追加的 policy 数据 |
 | `policy_mode` | string | 否 | `override` 或 `append`，默认 `override` |
-| `sandbox_id` | string/null | 否 | 可选，指定沙箱 ID。长度 4~40，仅允许小写字母、数字、减号（`-`）和下划线（`_`）。省略或空字符串时服务端取 `uuid4` 前 12 个字符（形如 `6011f5ca-76a`）。格式非法返回 400；与已有 ID 冲突返回 409 |
+| `sandbox_id` | string/null | 否 | 可选，指定沙箱 ID。长度 4~40，仅允许小写字母、数字、减号（`-`）和下划线（`_`）；`warnings` 为接口保留字，不可作为沙箱 ID。省略或空字符串时服务端取 `uuid4` 前 12 个字符（形如 `6011f5ca-76a`）。格式非法返回 400；与已有 ID 冲突返回 409 |
 | `sandbox_runtime` | string/null | 否 | 省略、空字符串或 `bwrap` 时响应 `runtime` 为 `process`；`conch` 时为 `conch`。其它值返回 `400` |
 
 Python 请求示例：
@@ -968,6 +968,23 @@ print(resp.json())
 ```
 
 响应是完整策略对象，主要字段包括 `version`、`name`、`environment`、`filesystem_policy`、`process`、`namespace`、`capabilities`、`landlock`、`syscall`、`network`、`cgroup`、`timeout`、`conch`、`inference_privacy_proxies`。`network.mode` 默认 `isolated`。`timeout.idle_timeout` 为 `null` 时不回收空闲沙箱。
+
+### 查询策略校验告警
+
+接口：
+- `GET /api/v1/policies/warnings`：返回默认策略的安全校验告警
+- `GET /api/v1/policies/{sandbox_id}/warnings`：返回指定沙箱当前生效策略的校验告警
+
+响应示例：
+
+```json
+{
+  "name": "server-enterprise",
+  "warnings": [
+    "Network is isolated with deny-by-default but no allowed domains, IPs, or ports; sandbox will have no outbound connectivity"
+  ]
+}
+```
 
 ### 查询沙箱策略
 

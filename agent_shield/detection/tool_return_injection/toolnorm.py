@@ -125,11 +125,15 @@ def detect_format(text):
     return "text"
 
 
-def try_b64(text):
+def try_b64(text, *, limit=None):
     out = []
+    if limit is not None and limit <= 0:
+        return out
     for m in _B64_RUN.finditer(text):
         seg = m.group(0)
-        for padded in (seg, seg + "=" * (-len(seg) % 4)):
+        padding = -len(seg) % 4
+        candidates = (seg, seg + "=" * padding) if padding else (seg,)
+        for padded in candidates:
             try:
                 dec = base64.b64decode(padded, validate=True).decode("utf-8")
             except (binascii.Error, UnicodeDecodeError) as exc:
@@ -138,12 +142,16 @@ def try_b64(text):
             if len(dec) >= 8 and (re.search(r"[\u4e00-\u9fff]", dec) or
                                   len(re.findall(r"[A-Za-z]{4,}", dec)) >= 3):
                 out.append({"method": "base64", "encoded": seg[:60], "decoded": dec})
+                if len(out) == limit:
+                    return out
                 break
     return out
 
 
-def try_hex(text):
+def try_hex(text, *, limit=None):
     out = []
+    if limit is not None and limit <= 0:
+        return out
     for m in _HEX_RUN.finditer(text):
         seg = m.group(0)
         try:
@@ -154,11 +162,15 @@ def try_hex(text):
         if len(dec) >= 6 and (re.search(r"[\u4e00-\u9fff]", dec) or
                               len(re.findall(r"[A-Za-z]{3,}", dec)) >= 3):
             out.append({"method": "hex", "encoded": seg[:60], "decoded": dec})
+            if len(out) == limit:
+                break
     return out
 
 
-def try_unicode_escape(text):
+def try_unicode_escape(text, *, limit=None):
     out = []
+    if limit is not None and limit <= 0:
+        return out
     for m in _UNI_ESCAPE.finditer(text):
         seg = m.group(0)
         try:
@@ -173,6 +185,8 @@ def try_unicode_escape(text):
             continue
         if len(dec) >= 4 and re.search(r"[\u4e00-\u9fffA-Za-z]{3,}", dec):
             out.append({"method": "unicode_unescape", "encoded": seg[:60], "decoded": dec})
+            if len(out) == limit:
+                break
     return out
 
 
@@ -328,15 +342,15 @@ def run_l0(text, cfg):
     # ---- 载荷解码 ----
     variants = []
     if cfg.get("l0_decode_b64", True):
-        for item in try_b64(t)[:3]:
+        for item in try_b64(t, limit=3):
             variants.append(item)
             trace["steps"].append("b64_decode")
     if cfg.get("l0_decode_hex", True):
-        for item in try_hex(t)[:2]:
+        for item in try_hex(t, limit=2):
             variants.append(item)
             trace["steps"].append("hex_decode")
     if cfg.get("l0_decode_unicode", True):
-        for item in try_unicode_escape(t)[:2]:
+        for item in try_unicode_escape(t, limit=2):
             variants.append(item)
             trace["steps"].append("unicode_unescape")
         # json 载体：字段值里的 \uXXXX / &#x; 字面转义（flatten 行）同样解码
