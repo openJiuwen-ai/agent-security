@@ -73,5 +73,21 @@ def test_non_string_and_duplicate_entries() -> None:
     assert once  # 有效串仍生成变体
 
 
+def test_unencodable_value_keeps_other_variants() -> None:
+    good_a = "sk-fake-aaaaaaaa"
+    good_b = "sk-fake-bbbbbbbb"
+    bad = b"sk_fake_\xff".decode("utf-8", "surrogateescape")
+    variants = build_secret_patterns([good_a, bad, good_b])
+    b64_a = base64.b64encode(good_a.encode("utf-8")).decode("ascii")
+    b64_b = base64.b64encode(good_b.encode("utf-8")).decode("ascii")
+    masked = mask_complete(f"{good_a} {b64_a} {bad} {good_b} {b64_b}", [_KEY] + variants)
+    assert good_a not in masked
+    assert good_b not in masked
+    assert b64_a not in masked
+    assert b64_b not in masked
+    # 不可编码值只保留明文形态，不影响其他值的变体生成。
+    assert bad in variants
+
+
 def test_switch_off_is_empty_pattern_list() -> None:
     assert mask_complete("sk-abcdef999", []) == "sk-abcdef999"

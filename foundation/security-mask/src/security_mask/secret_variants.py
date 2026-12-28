@@ -48,7 +48,12 @@ def _encoded_forms(secret: str) -> list[str]:
     base64/base64url；这些等价形态与规范形态同样命中脱敏。
     """
 
-    raw = secret.encode("utf-8")
+    try:
+        raw = secret.encode("utf-8")
+    except UnicodeEncodeError:
+        # 含不可编码字符（如 surrogateescape 还原出的孤立代理项）的值：只保留
+        # 其明文形态，编码形态无法生成，也不影响其他值的变体生成。
+        return [secret]
     b64 = base64.b64encode(raw).decode("ascii")
     b64url = base64.urlsafe_b64encode(raw).decode("ascii")
     forms = [
