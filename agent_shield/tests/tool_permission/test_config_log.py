@@ -191,3 +191,28 @@ def test_malformed_object_grants_hide_payload_and_unsafe_id(caplog, pattern):
         log_config_diff(key="test", previous=None, config={"approval_overrides": [rule]})
     assert "value=***" in caplog.text
     assert "fake_secret" not in caplog.text
+
+
+def test_ordinary_rule_patterns_hidden_even_after_compile_warning(caplog):
+    rule = {"id": "r", "tools": ["bash"], "action": "deny", "pattern": "re:[fake_private"}
+    with caplog.at_level(logging.INFO):
+        new_permission_manager().update_config({"rules": [rule]}, "demo")
+    assert "field=rules" in caplog.text and "rule_ref" in caplog.text
+    assert "fake_private" not in repr([r.args for r in caplog.records])
+
+
+@pytest.mark.parametrize("subject", [
+    {"kind": "program"}, {"kind": "command", "command": ""},
+    {"kind": "url", "url": "invalid"}, {"kind": "file", "accesses": [["", "read"]]},
+    {"kind": "arguments", "arguments": []},
+])
+def test_invalid_targets_fail_closed(subject, caplog):
+    import json
+
+    rule = {
+        "id": "bad", "action": "allow", "tools": ["bash"], "match_type": "exact_operation",
+        "pattern": json.dumps({"subject": subject, "scope": "exact"}),
+    }
+    with caplog.at_level(logging.INFO):
+        log_config_diff(key="k", previous=None, config={"approval_overrides": [rule]})
+    assert "field=approval_overrides.bad value=***" in caplog.text

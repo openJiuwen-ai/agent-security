@@ -12,23 +12,20 @@ from typing import Any
 
 from agent_shield._log_secrets import redact_secrets
 
-from ._log_resources import decision_details, reference, rule_for_log, target_summary
+from ._log_resources import decision_details, prepare_args_for_log, rule_for_log
 from .component import PermissionComponent
 from .delguard.component import DeletionGuardComponent
 from .fileguard.component import FileGuardComponent, ImmutableControlPlaneComponent
-from .fileguard.file_tool_specs import lookup_file_tool_specs
 from .fileguard.git_control_plane import check_git_tool
 from .fileguard.tool_categories import shell_tools_from_config
 from .hostguard import HostGuardComponent
 from .meta_tools import META_TOOL_MAX_DEPTH, resolve_meta_tool_expansion
 from .models import PermissionLevel, PermissionResult, PathHit, RiskLevel
 from .netguard import NetGuardComponent
-from .netguard.component import _URL_ARG_KEYS, extract_fetch_url
 from .routing import (
     CandidateKind,
     CommandDialect,
     RouteContext,
-    is_network_tool,
     is_shell_tool,
     resolve_dialect,
     supports_ast_subcommand_split,
@@ -765,30 +762,7 @@ class PermissionEngine:
             f"{name}={'none' if result is None else _level_text(result)}"
             for name, result in subscribed
         )
-        args = dict(tool_args or {})
-        for spec in lookup_file_tool_specs(tool_name) or ():
-            if spec.arg_name in args:
-                args[spec.arg_name] = "***"
-        if tool_name == "send_file_to_user" and "abs_file_path_list" in args:
-            args["abs_file_path_list"] = "***"
-        if route.is_shell or "command" in args or "cmd" in args:
-            for key in ("command", "cmd", "workdir", "cwd", "argv"):
-                if key in args:
-                    value = args[key]
-                    args[key] = {"ref": reference(key, value)} if isinstance(value, str) else "***"
-        if is_network_tool(tool_name) or tool_name in {
-            "save_media_to_gallery", "save_file_to_file_manager"
-        }:
-            url = extract_fetch_url(args)
-            for key in _URL_ARG_KEYS:
-                if key in args:
-                    args[key] = "***"
-            if url:
-                try:
-                    target = target_summary({"kind": "url", "url": url}, "exact")
-                    details = [*(details or []), target]
-                except ValueError:
-                    pass  # Malformed URL already masked.
+        args, details = prepare_args_for_log(tool_name, tool_args, route, details)
         args_for_log = _redact_args_for_log(args)
         logger.info(
             "permission.engine.decision key=%s tool_name=%s tool_args=%r kind=%s shell=%s "

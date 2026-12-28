@@ -18,7 +18,6 @@ from typing import Any, Literal
 
 from ._log_resources import identifier, reference, target_summary
 from .models import PermissionLevel
-from .runtime.grants import GRANT_MATCH_TYPE, SHELL_GRANT_MATCH_TYPE, grant_target
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +94,8 @@ def _subtree_differs(left: Any, right: Any) -> bool:
 
 def _approval_summary_for_log(value: Any) -> dict[str, Any] | str:
     """Hide the whole payload if approval metadata has an unexpected shape."""
+    from .runtime.grants import GRANT_MATCH_TYPE, SHELL_GRANT_MATCH_TYPE, grant_target
+
     if not isinstance(value, Mapping):
         return "***"
     tools = value.get("tools")
@@ -126,13 +127,32 @@ def _approval_summary_for_log(value: Any) -> dict[str, Any] | str:
         return "***"
 
 
+def _rule_summaries(value: Any) -> list | str:
+    if not isinstance(value, list):
+        return "***"
+    summaries = []
+    for rule in value:
+        if not isinstance(rule, Mapping) or not isinstance(rule.get("pattern"), str):
+            summaries.append("***")
+            continue
+        summary = {"rule_ref": reference("command_rule", rule["pattern"])}
+        if isinstance(rule.get("id"), str):
+            summary["id"] = identifier(rule["id"].strip())
+        if rule.get("action") in tuple(PermissionLevel):
+            summary["action"] = rule["action"]
+        summaries.append(summary)
+    return summaries
+
+
 def _emit_field(*, key: str, op: FieldOp, field: str, value: Any = None) -> None:
     if field.startswith("approval_overrides."):
         field = "approval_overrides." + identifier(field.split(".", 1)[1])
     if op == "remove":
         logger.info("permission.config key=%s op=remove field=%s", key, field)
         return
-    if field == "approval_overrides":
+    if field == "rules":
+        value = _rule_summaries(value)
+    elif field == "approval_overrides":
         value = "***"
     elif field.startswith("approval_overrides."):
         value = _approval_summary_for_log(value)

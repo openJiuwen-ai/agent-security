@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import logging
 from copy import deepcopy
@@ -24,6 +25,12 @@ CONFIG = {
 }
 
 
+def _audit_details(line: str) -> list[dict]:
+    _, marker, payload = line.rpartition(" audit=")
+    assert marker, line
+    return ast.literal_eval(payload)
+
+
 def _decisions(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [
         r.getMessage()
@@ -41,7 +48,7 @@ async def test_decision_line_names_winner_and_every_subscribed_component(caplog)
     (line,) = _decisions(caplog)
     assert "key=k1" in line
     assert "tool_name=bash" in line
-    assert "'command': {'ref':" in line
+    assert "'command': {'input_ref':" in line
     assert "kind=original shell=True decision=deny matched_rule=tools.bash" in line
     assert "winner=TieredPolicyComponent basis=component" in line
     assert "TieredPolicyComponent=deny(tools.bash)" in line
@@ -70,15 +77,15 @@ async def test_file_tool_logs_tiered_and_file_guard(caplog) -> None:
 
     (line,) = _decisions(caplog)
     assert "tool_name=read_file" in line
-    assert "tool_args={'path': '***'}" in line
+    assert "tool_args={'path': {'input_ref':" in line
     assert "kind=original shell=False" in line
     assert "TieredPolicyComponent=deny(tools.read_file)" in line
     assert "FileGuardComponent=none" in line
 
 
 @pytest.mark.asyncio
-async def test_decision_logs_short_args_plain_and_masks_long_strings(caplog) -> None:
-    """Short arg strings stay plain; longer ones are length-masked in the log."""
+async def test_decision_protects_commands_and_shortens_long_strings(caplog) -> None:
+    """Hide the command while preserving ordinary short descriptions."""
     engine = PermissionEngine(CONFIG)
     secret = "S" * 40
     args = {"command": "echo hi", "output": secret, "description": "keep me"}
@@ -263,21 +270,25 @@ async def test_file_audit_reuses_actual_access_and_first_grant(
         await asyncio.gather(*(engine.check_permission("read_file", a) for a in args[::-1]))
     assert result == baseline
     assert result.permission.value == level
-    records = [r for r in caplog.records if "permission.engine.decision" in r.msg]
-    first, *concurrent = [r.getMessage().split(" audit=")[1] for r in records]
+    records = [r for r in caplog.records if r.name == ENGINE_LOGGER]
+    first, *concurrent = [_audit_details(line)[0] for line in _decisions(caplog)]
     concurrent.remove(first)
     (other,) = concurrent
     assert first != other
     assert "approval_id" not in other
     if order:
-        assert f"'approval_id': '{order[0]}'" in first
+        assert first["approval_id"] == order[0]
     else:
         assert "approval_id" not in first
     assert "report.txt" not in repr([r.args for r in records])
     with caplog.at_level(logging.INFO, logger="agent_shield.tool_permission.config_log"):
         log_config_diff(key="k", previous=None, config={"approval_overrides": [exact]})
-    ref = caplog.records[-1].args[-1]["resources"][0]["ref"]
-    assert ref in first and ref not in other
+    ref = first["resources"][0]["ref"]
+    assert ref != other["resources"][0]["ref"]
+    assert any(
+        ref in record.getMessage() for record in caplog.records
+        if record.name == "agent_shield.tool_permission.config_log"
+    )
 
 
 @pytest.mark.asyncio
@@ -332,3 +343,46 @@ async def test_dynamic_labels_hidden_in_winner_and_component_votes(caplog, monke
     assert line.count("tiered_policy:shell_subcommands") == 2
     assert "approval_overrides[first]" in line and "approval_overrides[second]" in line
     assert "sk_fake_key" not in repr([r.args for r in caplog.records])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guard", [{}, {"file_guard": {"enabled": False}}])
+async def test_file_input_reference_without_resolved_access(caplog, guard):
+    engine = PermissionEngine({"defaults": {"*": "allow"}, **guard})
+    with caplog.at_level(logging.INFO, logger=ENGINE_LOGGER):
+        for path in ("reports.txt", "exports.txt", "reports.txt"):
+            await engine.check_permission("read_file", {"file_path": path})
+    first, second, again = _decisions(caplog)
+    assert first == again and first != second
+    assert "input_ref" in first and "reports.txt" not in first
+
+
+@pytest.mark.asyncio
+async def test_nested_file_and_meta_envelope_hide_raw_values(monkeypatch, caplog):
+    from agent_shield.tool_permission import meta_tools
+    from agent_shield.tool_permission.fileguard import file_tool_specs as specs
+
+    monkeypatch.setattr(specs, "_FILE_TOOL_REGISTRY", dict(specs._FILE_TOOL_REGISTRY))
+    specs.register_file_tool(specs.FileToolSpec("doc", "payload.file", "read"))
+    monkeypatch.setattr(meta_tools, "_extractors", {})
+    calls = []
+
+    def expand(args):
+        calls.append(args["name"])
+        return args["name"], args["params"]
+
+    meta_tools.register_meta_tool("invoke", expand)
+    engine = PermissionEngine(CONFIG)
+    cases = [
+        ("doc", {"payload": {"file": "fake_private.txt"}, "payload.file": "fake_private.txt"}),
+        ("bash", {"command": "echo fake_private"}),
+        ("fetch_webpage", {"url": "https://example.org/?t=fake_private"}),
+    ]
+    with caplog.at_level(logging.INFO, logger=ENGINE_LOGGER):
+        for name, params in cases:
+            original = deepcopy(params)
+            await engine.check_permission("invoke", {"name": name, "params": params})
+            assert params == original
+    assert calls == ["doc", "bash", "fetch_webpage"]
+    assert len(_decisions(caplog)) == 6
+    assert "fake_private" not in repr([r.args for r in caplog.records])

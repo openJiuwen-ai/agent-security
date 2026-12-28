@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Process-local references for already resolved permission targets."""
+"""Opaque references compare within one key lifetime (shared by forked workers)."""
 
 import hmac
 import re
@@ -8,12 +8,19 @@ import secrets
 
 from agent_shield._log_secrets import redact_secrets
 
-from .runtime.grants import _exact_subject, _json
+from .fileguard.file_tool_specs import lookup_file_tool_specs
+from .fileguard.path_extract import _lookup_spec_arg
+from .meta_tools import registered_meta_tools
+from .netguard.component import _URL_ARG_KEYS, extract_fetch_url
+from .netguard.url_safety import normalize_host, parse_url
+from .routing import is_network_tool
 
 _KEY = secrets.token_bytes(32)
 
 
 def reference(kind: str, value: object) -> str:
+    from .runtime.grants import _json
+
     data = _json([kind, value]).encode("utf-8", "surrogatepass")
     return hmac.digest(_KEY, data, "sha256")[:16].hex()
 
@@ -25,17 +32,25 @@ def identifier(value: str) -> str:
 
 
 def file_refs(accesses) -> list[dict[str, str]]:
+    from .runtime.grants import _exact_subject
+
     if not 0 < len(accesses) <= 16:
         raise ValueError("Invalid access count")
     refs = []
     for path, action in _exact_subject({"kind": "file", "accesses": accesses})["accesses"]:
-        if not path or action not in ("read", "write", "exec", "delete"):
+        if not _text(path) or action not in ("read", "write", "exec", "delete"):
             raise ValueError("Invalid file access")
         refs.append({"action": action, "ref": reference("file", path)})
     return refs
 
 
+def _text(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
 def target_summary(subject: dict, scope: str) -> dict:
+    from .runtime.grants import _exact_subject
+
     kind = subject["kind"]
     summary = {"scope": scope, "resource_kind": kind}
     if kind == "file" and scope in ("exact", "parent"):
@@ -48,10 +63,26 @@ def target_summary(subject: dict, scope: str) -> dict:
     if kind == "url" and scope == "domain":
         if not isinstance(subject["domain"], str) or not subject["domain"]:
             raise ValueError("Invalid domain")
-        target = [subject["scheme"], subject["domain"], subject["port"]]
+        normalize_host(subject["domain"])
+        port = subject["port"]
+        if subject["scheme"] not in ("http", "https") or (
+            port is not None and (type(port) is not int or not 0 < port <= 65535)
+        ):
+            raise ValueError("Invalid domain scope")
+        target = [subject["scheme"], subject["domain"], port]
     elif scope == "exact" and kind in ("command", "program", "url", "arguments"):
-        if kind in ("command", "url") and not isinstance(subject[kind], str):
-            raise ValueError("Invalid target")
+        if kind == "url":
+            parse_url(subject["url"])
+        if kind == "command" and not _text(subject.get("command")):
+            raise ValueError("Invalid command")
+        if kind == "program":
+            if not _text(subject.get("cwd")):
+                raise ValueError("Missing program directory")
+            if subject.get("command_identity", {}).get("version") != 2 and not (
+                _text(subject.get("exe")) and isinstance(subject.get("argv"), list)
+                and all(isinstance(arg, str) for arg in subject["argv"])
+            ):
+                raise ValueError("Invalid program")
         if kind == "arguments" and not isinstance(subject[kind], dict):
             raise ValueError("Invalid arguments")
         target = _exact_subject(subject)
@@ -97,3 +128,48 @@ def rule_for_log(rule: str | None) -> str | None:
     ):
         return "tiered_policy:approval_overrides"
     return redact_secrets(rule).replace("\r", " ").replace("\n", " ")
+
+
+def _input(value: object):
+    """Identify supplied text without implying it is a resolved policy target."""
+    return {"input_ref": reference("input", value)} if isinstance(value, str) else "***"
+
+
+def prepare_args_for_log(tool_name, tool_args, route, details):
+    """Mask resource arguments before credential redaction. Never expand a tool twice."""
+    if tool_name in registered_meta_tools():
+        return "***", details
+    args = dict(tool_args or {})
+    resolved = any(isinstance(d.get("resources"), list) for d in details or ())
+    for spec in lookup_file_tool_specs(tool_name) or ():
+        name = spec.arg_name
+        root = name.partition(".")[0]
+        if root not in args and name not in args:
+            continue
+        try:
+            value = _lookup_spec_arg(tool_args, name)
+        except ValueError:
+            value = None
+        for key in (root, name):
+            if key in args:
+                args[key] = "***" if resolved else _input(value)
+    if tool_name == "send_file_to_user" and "abs_file_path_list" in args:
+        args["abs_file_path_list"] = "***"
+    if route.is_shell or "command" in args or "cmd" in args:
+        for key in ("command", "cmd", "workdir", "cwd", "argv"):
+            if key in args:
+                args[key] = _input(args[key])
+    if is_network_tool(tool_name) or tool_name in {
+        "save_media_to_gallery", "save_file_to_file_manager"
+    }:
+        url = extract_fetch_url(args)
+        for key in _URL_ARG_KEYS:
+            if key in args:
+                args[key] = "***"
+        if url:
+            try:
+                target = target_summary({"kind": "url", "url": url}, "exact")
+            except ValueError:
+                target = _input(url)
+            details = [*(details or []), target]
+    return args, details
