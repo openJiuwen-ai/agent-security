@@ -411,3 +411,38 @@ async def test_raw_approval_event_resumes_original_check(tmp_path, approved):
     expected = execution.engine().check_file_accesses([(target, "read")])
     assert await execution.check_access(123, str(target), 1) is approved
     await execution.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["demo.exe", "sk-fake_secret.exe"])
+async def test_program_decision_log_protects_host_details(tmp_path, caplog, monkeypatch, name):
+    from agent_shield.intercepts.native_call.dll_guard import bridge
+    from agent_shield.tool_permission._log_resources import reference
+    from agent_shield.tool_permission.runtime.models import PermissionLevel, PermissionResult
+
+    local = PermissionResult(PermissionLevel.UNDETERMINED, "file_guard:prefix:fake_private")
+    monkeypatch.setattr(bridge, "evaluate_resource", AsyncMock(return_value=local))
+    host = PermissionResult(PermissionLevel.DENY, reason="fake_private host reason")
+    execution = WindowsGuardExecution(
+        session_id="demo", tool_call_id="call", dll=tmp_path / "guard.dll",
+        approvals=RuntimeApprovalRequests(), engine=PermissionEngine({}, workspace_root=tmp_path),
+        emit=AsyncMock(), program_decision=AsyncMock(return_value=host),
+    )
+    exe = str(tmp_path / "fake_private" / name)
+    subject = {"kind": "program", "exe": exe, "argv": [], "cwd": str(tmp_path)}
+    try:
+        engine, _ = execution._policy()
+        with caplog.at_level("INFO", logger=bridge.__name__):
+            result = await execution._evaluate_resource(engine, subject)
+        assert result is host and result.reason == "fake_private host reason"
+        record, = [r for r in caplog.records if r.msg.startswith("DLL Guard program decision")]
+        line = record.getMessage()
+        assert "fake_private" not in repr(record.args) and "sk-fake_secret" not in line
+        assert "session=demo tool_call=call execution=" + execution.context.execution_id in line
+        assert "exe_ref=" + reference("file", os.path.normcase(exe)) in line
+        assert "matched_rule=file_guard:prefix decision=deny" in line
+        assert "reason_ref=" + reference("reason", host.reason) in line
+        if name == "demo.exe":
+            assert "exe=demo.exe " in line
+    finally:
+        await execution.close()

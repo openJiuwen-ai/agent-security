@@ -16,9 +16,10 @@ from contextlib import ExitStack
 from copy import deepcopy
 from ctypes import wintypes as wt
 from dataclasses import is_dataclass, replace
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Any
 
+from agent_shield.tool_permission._log_resources import identifier, reference, rule_for_log
 from agent_shield.tool_permission.fileguard.outbound_paths import is_unc_path, resolve_policy_path
 from agent_shield.tool_permission.runtime.command_identity import (
     bind_native_command,
@@ -756,15 +757,16 @@ class WindowsGuardExecution:
         if subject["kind"] == "program" and local.is_undetermined:
             logging.getLogger(__name__).info(
                 "DLL Guard program decision session=%s tool_call=%s execution=%s exe=%s "
-                "local=%s matched_rule=%s decision=%s reason=%s",
+                "exe_ref=%s local=%s matched_rule=%s decision=%s reason_ref=%s",
                 self.context.session_id,
                 self.context.tool_call_id,
                 self.context.execution_id,
-                subject["exe"],
+                identifier(PureWindowsPath(subject["exe"]).name),
+                reference("file", os.path.normcase(subject["exe"])),
                 local.permission.value,
-                local.matched_rule,
+                rule_for_log(local.matched_rule),
                 result.permission.value,
-                (result.reason or "")[:256],
+                reference("reason", result.reason) if result.reason else "-",
             )
         return result
 
