@@ -105,7 +105,10 @@ def _approval_summary_for_log(value: Any) -> dict[str, Any] | str:
         return "***"
     if not 0 < len(tools) <= 16 or any(identifier(t) != t for t in tools):
         return "***"
-    match = value.get("match_type") or "command"
+    match = value.get("match_type", "command")
+    if not isinstance(match, str):
+        return "***"
+    match = match.strip().lower()
     pattern = value.get("pattern")
     if not isinstance(pattern, str) or not pattern or len(pattern) > 16384:
         return "***"

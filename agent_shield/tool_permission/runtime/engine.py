@@ -9,6 +9,7 @@ from pathlib import Path
 from threading import RLock
 from weakref import WeakSet
 
+from .._log_resources import rule_for_log
 from ..delguard.component import DeletionGuardComponent
 from ..engine import PermissionEngine as SDKEngine
 from ..engine import _parse_always_on_components
@@ -81,7 +82,7 @@ class _NativeToolPolicy(TieredPolicyComponent):
 
         return None if is_bound_native_command(tool) else super()._approval(tool, command)
 
-    async def evaluate(self, tool, args, *, route=None, _audit=None):
+    async def evaluate(self, tool, args, *, route=None, _audit: dict | None = None):
         result = await super().evaluate(tool, args, route=route)
         from .command_identity import (
             bound_native_context,
@@ -119,6 +120,8 @@ class _NativeToolPolicy(TieredPolicyComponent):
             if legacy is not None or grant is not None:
                 if _audit is not None and grant is not None:
                     _audit["approval_id"] = grant.get("id")
+                elif _audit is not None and legacy is not None:
+                    _audit["legacy_rule"] = legacy.matched_rule
                 return PermissionResult(PermissionLevel.ALLOW, "runtime:operation_grant")
         if self.runtime_config.get("defer_unmatched") is True and result.matched_rule in {
             "tiered_policy:fallback(no_config)",
@@ -405,7 +408,7 @@ class PermissionEngine:
             result = _runtime_result(await self._engine.check_permission(tool, args))
         if result.is_denied:
             logging.getLogger(__name__).warning(
-                "Native command denied tool=%s rule=%s", tool, result.matched_rule
+                "Native command denied tool=%s rule=%s", tool, rule_for_log(result.matched_rule)
             )
         matched = result.matched_rule or ""
         if result.is_denied and "immutable_control_plane" in matched:

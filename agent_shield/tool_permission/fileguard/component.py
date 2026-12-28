@@ -146,7 +146,7 @@ class FileGuardComponent:
         tool_args: Mapping[str, object],
         *,
         route: RouteContext | None = None,
-        _audit=None,
+        _audit: dict | None = None,
     ) -> PermissionResult | None:
         accesses = native_accesses()
         if accesses is not None:

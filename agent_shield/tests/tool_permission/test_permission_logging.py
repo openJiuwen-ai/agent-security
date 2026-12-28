@@ -41,7 +41,7 @@ async def test_decision_line_names_winner_and_every_subscribed_component(caplog)
     (line,) = _decisions(caplog)
     assert "key=k1" in line
     assert "tool_name=bash" in line
-    assert "tool_args={'command': 'ls'}" in line
+    assert "'command': {'ref':" in line
     assert "kind=original shell=True decision=deny matched_rule=tools.bash" in line
     assert "winner=TieredPolicyComponent basis=component" in line
     assert "TieredPolicyComponent=deny(tools.bash)" in line
@@ -87,7 +87,7 @@ async def test_decision_logs_short_args_plain_and_masks_long_strings(caplog) -> 
 
     (line,) = _decisions(caplog)
     assert "tool_name=bash" in line
-    assert "echo hi" in line
+    assert "echo hi" not in line
     assert "keep me" in line
     assert secret not in line
     assert "SSSS…SSSS(len=40)" in line
@@ -241,9 +241,10 @@ async def test_file_audit_reuses_actual_access_and_first_grant(
         "package_builtin_rules": False,
         "approval_overrides": [rules[k] for k in order],
     }
-    engine = RuntimeEngine(config, workspace_root=tmp_path / "workspace") if order else (
-        PermissionEngine(config)
-    )
+    if order:
+        engine = RuntimeEngine(config, workspace_root=tmp_path / "workspace")
+    else:
+        engine = PermissionEngine(config)
     calls = []
     match = grants.matches_operation_grant
 
@@ -263,8 +264,9 @@ async def test_file_audit_reuses_actual_access_and_first_grant(
     assert result == baseline
     assert result.permission.value == level
     records = [r for r in caplog.records if "permission.engine.decision" in r.msg]
-    first, other, repeated = [r.getMessage().split(" audit=")[1] for r in records]
-    assert first == repeated
+    first, *concurrent = [r.getMessage().split(" audit=")[1] for r in records]
+    concurrent.remove(first)
+    (other,) = concurrent
     assert first != other
     assert "approval_id" not in other
     if order:
@@ -276,3 +278,57 @@ async def test_file_audit_reuses_actual_access_and_first_grant(
         log_config_diff(key="k", previous=None, config={"approval_overrides": [exact]})
     ref = caplog.records[-1].args[-1]["resources"][0]["ref"]
     assert ref in first and ref not in other
+
+
+@pytest.mark.asyncio
+async def test_fetch_query_distinguishes_targets_without_exposing_values(caplog):
+    engine = PermissionEngine({"defaults": {"*": "allow"}})
+    with caplog.at_level(logging.INFO, logger=ENGINE_LOGGER):
+        for token in ["fake_a", "fake_b", "fake_a"]:
+            await engine.check_permission("fetch_webpage", {"url": f"https://example.org/?t={token}"})
+    first, second, repeated = _decisions(caplog)
+    assert "resource_ref" in first
+    assert first == repeated and first != second
+    assert "fake_" not in repr([r.args for r in caplog.records if r.name == ENGINE_LOGGER])
+
+
+@pytest.mark.asyncio
+async def test_legacy_approval_keeps_id_and_hides_command_and_invalid_regex(caplog):
+    command = "echo sk_fake_key"
+    rules = [
+        {"id": "approved", "tools": ["bash"], "action": "allow", "pattern": command},
+        {"id": "invalid", "tools": ["bash"], "action": "allow", "pattern": "re:[sk_fake_key"},
+    ]
+    with caplog.at_level(logging.INFO, logger=ENGINE_LOGGER):
+        engine = PermissionEngine({"approval_overrides": rules})
+        result = await engine.check_permission("bash", {"command": command})
+    assert "approval_overrides[approved]" in result.matched_rule
+    assert "approval_overrides[approved]" in _decisions(caplog)[0]
+    assert "Invalid command rule regex" in caplog.text
+    assert "sk_fake_key" not in repr([r.args for r in caplog.records])
+
+
+@pytest.mark.asyncio
+async def test_dynamic_labels_hidden_in_winner_and_component_votes(caplog, monkeypatch):
+    from agent_shield.tool_permission.fileguard import unix_bash_literal
+
+    monkeypatch.setattr(unix_bash_literal, "_ON_NT", False)
+    config = {
+        "skill_authorization": {"enabled": True},
+        "package_builtin_rules": False,
+        "shell_allowlist": None,
+        "tools": {"bash": "ask"},
+        "approval_overrides": [
+            {"id": "first", "tools": ["bash"], "action": "allow", "pattern": "echo *"},
+            {"id": "second", "tools": ["bash"], "action": "allow", "pattern": "pwd"},
+        ],
+    }
+    with caplog.at_level(logging.INFO, logger=ENGINE_LOGGER):
+        result = await PermissionEngine(config).check_permission(
+            "bash", {"command": "echo sk_fake_key && pwd", "shell_type": "bash"}
+        )
+    (line,) = _decisions(caplog)
+    assert "sk_fake_key" in result.matched_rule
+    assert line.count("tiered_policy:shell_subcommands") == 2
+    assert "approval_overrides[first]" in line and "approval_overrides[second]" in line
+    assert "sk_fake_key" not in repr([r.args for r in caplog.records])

@@ -721,7 +721,7 @@ class FileGuardChecker:
         tool_name: str,
         tool_args: Mapping[str, Any],
         *,
-        _audit=None,
+        _audit: dict | None = None,
     ) -> PermissionResult | None:
         """评估路径层；无意见或全部 ALLOW 时返回 ``None``（不抬升 Pipeline A）。"""
         if not self._effective.enabled:

@@ -449,6 +449,8 @@ class TieredPolicyComponent:
         self,
         tool_name: str,
         tool_args: Mapping[str, object],
+        *,
+        _audit: list[dict] | None = None,
     ) -> PermissionResult | None:
         """M3 literal fast path: explicit allow, inherited deny, or hand back.
 
@@ -488,6 +490,10 @@ class TieredPolicyComponent:
             explicit = explicit and self._literal_explicit_allow(tool_name, call)
         permission, matched = self._aggregate_literal(decisions)
         if permission is PermissionLevel.DENY or explicit:
+            if _audit is not None and len(decisions) > 1:
+                for index, (_, level, label) in enumerate(decisions):
+                    if level == permission and label.startswith(f"{_PREFIX}:approval_overrides:"):
+                        _audit.append({"subcommand": index, "legacy_rule": label})
             return self._result(permission, matched)
         return None
 
@@ -693,7 +699,7 @@ class TieredPolicyComponent:
                             patterns.append(re.compile(part.strip(), flags))
                         except re.error:
                             continue
-                logger.warning("Invalid command rule regex: %r", pattern)
+                logger.warning("Invalid command rule regex")
             rule["_patterns"] = tuple(patterns)
         elif any(char in pattern for char in "*?["):
             rule["_kind"] = "wildcard"

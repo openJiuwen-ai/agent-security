@@ -10,7 +10,9 @@ import logging
 from collections.abc import Mapping
 from typing import Any
 
-from ._log_resources import decision_details
+from agent_shield._log_secrets import redact_secrets
+
+from ._log_resources import decision_details, reference, rule_for_log, target_summary
 from .component import PermissionComponent
 from .delguard.component import DeletionGuardComponent
 from .fileguard.component import FileGuardComponent, ImmutableControlPlaneComponent
@@ -21,10 +23,12 @@ from .hostguard import HostGuardComponent
 from .meta_tools import META_TOOL_MAX_DEPTH, resolve_meta_tool_expansion
 from .models import PermissionLevel, PermissionResult, PathHit, RiskLevel
 from .netguard import NetGuardComponent
+from .netguard.component import _URL_ARG_KEYS, extract_fetch_url
 from .routing import (
     CandidateKind,
     CommandDialect,
     RouteContext,
+    is_network_tool,
     is_shell_tool,
     resolve_dialect,
     supports_ast_subcommand_split,
@@ -66,7 +70,7 @@ def _level_text(result: PermissionResult, *, with_rule: bool = True) -> str:
     if result.permission is not None:
         level = result.permission.value
         if with_rule and result.matched_rule:
-            return f"{level}({result.matched_rule})"
+            return f"{level}({rule_for_log(result.matched_rule)})"
         return level
     # Warning-only results (e.g. DestructiveWarning) must not look like abstention.
     if with_rule and result.warnings:
@@ -118,7 +122,7 @@ def _redact_args_for_log(value: Any) -> Any:
     """Hide credential values and shorten other long strings for decision logs."""
 
     if isinstance(value, str):
-        return _mask_long_str(value)
+        return _mask_long_str(redact_secrets(value))
     if isinstance(value, Mapping):
         redacted = {}
         for key, item in value.items():
@@ -605,9 +609,17 @@ class PermissionEngine:
         # the engine still runs the full component pipeline — file_guard /
         # net_guard keep their strictest vote instead of being bypassed. Only
         # the full evaluation runs the fast path.
+        evidence = []
+        collect = logger.isEnabledFor(logging.INFO)
         literal: PermissionResult | None = None
         if tiered is not None and components is None:
-            literal = tiered.match_literal_policy(tool_name, tool_args)
+            if (
+                collect
+                and type(tiered).match_literal_policy is TieredPolicyComponent.match_literal_policy
+            ):
+                literal = tiered.match_literal_policy(tool_name, tool_args, _audit=evidence)
+            else:
+                literal = tiered.match_literal_policy(tool_name, tool_args)
 
         # Whole-call short-circuit: original or unwrapped hits approval.
         if literal is None and tiered is not None:
@@ -629,8 +641,6 @@ class PermissionEngine:
         candidate_verdicts: list[PermissionResult] = []
         all_subscribed: list[tuple[str, PermissionResult | None]] = []
         last_route = candidates[0][0]
-        evidence = []
-        collect = logger.isEnabledFor(logging.INFO)
 
         for index, (route, cand_args) in enumerate(candidates):
             audit = {} if collect else None
@@ -718,7 +728,7 @@ class PermissionEngine:
             all_subscribed,
             final_verdicts,
             tool_args,
-            details=decision_details(evidence),
+            details=decision_details(evidence) if evidence else None,
         )
         return merged
 
@@ -735,6 +745,8 @@ class PermissionEngine:
     ) -> None:
         """Log one line per decision: redacted check_permission inputs + who won."""
 
+        if not logger.isEnabledFor(logging.INFO):
+            return
         if not subscribed:
             basis, winner = "no_subscriber", "-"
         elif not verdicts:
@@ -757,6 +769,26 @@ class PermissionEngine:
         for spec in lookup_file_tool_specs(tool_name) or ():
             if spec.arg_name in args:
                 args[spec.arg_name] = "***"
+        if tool_name == "send_file_to_user" and "abs_file_path_list" in args:
+            args["abs_file_path_list"] = "***"
+        if route.is_shell or "command" in args or "cmd" in args:
+            for key in ("command", "cmd", "workdir", "cwd", "argv"):
+                if key in args:
+                    value = args[key]
+                    args[key] = {"ref": reference(key, value)} if isinstance(value, str) else "***"
+        if is_network_tool(tool_name) or tool_name in {
+            "save_media_to_gallery", "save_file_to_file_manager"
+        }:
+            url = extract_fetch_url(args)
+            for key in _URL_ARG_KEYS:
+                if key in args:
+                    args[key] = "***"
+            if url:
+                try:
+                    target = target_summary({"kind": "url", "url": url}, "exact")
+                    details = [*(details or []), target]
+                except ValueError:
+                    pass  # Malformed URL already masked.
         args_for_log = _redact_args_for_log(args)
         logger.info(
             "permission.engine.decision key=%s tool_name=%s tool_args=%r kind=%s shell=%s "
@@ -767,7 +799,7 @@ class PermissionEngine:
             route.kind.value,
             route.is_shell,
             _level_text(merged, with_rule=False),
-            merged.matched_rule,
+            rule_for_log(merged.matched_rule),
             winner,
             basis,
             components,
@@ -781,7 +813,7 @@ class PermissionEngine:
         tool_args: Mapping[str, Any],
         route: RouteContext,
         *,
-        _audit=None,
+        _audit: dict | None = None,
     ) -> PermissionResult | None:
         """Call new route-aware components and retain old two-argument ones."""
 
