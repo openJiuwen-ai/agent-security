@@ -129,6 +129,11 @@ def rule_for_log(rule: str | None) -> str | None:
         # A single ID can contain the delimiter between two labels. Only the
         # matcher can identify the actual grants. Their IDs travel separately.
         return "tiered_policy:approval_overrides"
+    if "rules[" in rule or "builtin[" in rule:
+        # A plain-rule label cannot prove its ID is delimiter-free: an ID
+        # containing "]+rules[" launders into a plausible multi-rule label.
+        # Safe IDs travel in the structured audit field instead.
+        return rule[: rule.index("[") + 1] + "***]"
     return redact_secrets(rule).replace("\r", " ").replace("\n", " ")
 
 

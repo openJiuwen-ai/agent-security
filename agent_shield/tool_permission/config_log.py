@@ -151,7 +151,14 @@ def _emit_field(*, key: str, op: FieldOp, field: str, value: Any = None) -> None
     if op == "remove":
         logger.info("permission.config key=%s op=remove field=%s", key, field)
         return
-    if field == "runtime" and isinstance(value, Mapping) and "workspace_root" in value:
+    if field == "external_directory" and isinstance(value, Mapping):
+        value = {
+            key if key == "*" else identifier(key): action
+            if isinstance(key, str) and isinstance(action, str)
+            else (key, action)
+            for key, action in value.items()
+        }
+    elif field == "runtime" and isinstance(value, Mapping) and "workspace_root" in value:
         value = {**value, "workspace_root": input_summary(value["workspace_root"])}
     elif field == "file_guard" and isinstance(value, Mapping) and "paths" in value:
         paths = value["paths"]

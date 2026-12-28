@@ -240,3 +240,14 @@ def test_config_paths_only_redacted_in_log(caplog, tmp_path):
     assert "private_" not in repr([record.args for record in caplog.records])
     assert caplog.text.count("op=update") == 2
     assert "'read': 'deny'" in caplog.text
+
+
+def test_legacy_external_directory_paths_redacted(caplog):
+    config = {
+        "external_directory": {"C:/fake_private": "deny", "*": "ask"},
+        "runtime": {"workspace_root": "C:/fake_private"},
+    }
+    with caplog.at_level(logging.INFO, logger="agent_shield.tool_permission.config_log"):
+        log_config_diff(key="k", previous=None, config=config)
+    assert "fake_private" not in caplog.text
+    assert "'*': 'ask'" in caplog.text

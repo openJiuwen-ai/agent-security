@@ -416,9 +416,13 @@ async def test_literal_denial_retains_winning_id(caplog, monkeypatch):
         "rules": [{"id": "stop", "tools": ["bash"], "action": "deny", "pattern": "pwd"}],
     })
     with caplog.at_level(logging.INFO, logger=ENGINE_LOGGER):
-        await engine.check_permission("bash", {"command": "echo fake_private && pwd"})
+        result = await engine.check_permission("bash", {"command": "echo fake_private && pwd"})
+    assert result.permission is not None
     (line,) = _decisions(caplog)
-    assert "rules[stop]" in line and "fake_private" not in line
+    # Safe plain-rule IDs only surface via the permission result; the log line
+    # keeps the namespace with a redacted ID slot (H1 ambiguity rule).
+    assert "rules[***]" in line and "fake_private" not in line
+    assert "rules[stop]" in result.matched_rule
 
 
 @pytest.mark.asyncio
@@ -466,3 +470,18 @@ async def test_legacy_approval_hook_without_audit_parameter(monkeypatch, caplog)
     with caplog.at_level(logging.INFO, logger=ENGINE_LOGGER):
         await engine.check_permission("bash", {"command": "echo demo"})
     assert calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rule_id", ["C:/fake_private/docs", "sk-fake_secret", "a]+rules[b"])
+async def test_rule_id_stays_opaque_in_decision_logs(caplog, rule_id):
+    config = {
+        "package_builtin_rules": False,
+        "rules": [{"id": rule_id, "tools": ["bash"], "action": "deny", "pattern": "pwd"}],
+    }
+    with caplog.at_level(logging.INFO, logger=ENGINE_LOGGER):
+        result = await PermissionEngine(config).check_permission("bash", {"command": "pwd"})
+    assert result.permission is not None
+    (line,) = _decisions(caplog)
+    assert rule_id not in line
+    assert rule_id not in repr([r.args for r in caplog.records])
