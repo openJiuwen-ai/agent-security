@@ -26,7 +26,8 @@ class BlankDataModeler:
     name: str = "BlankDataModeler"
     model_type: str = "blank"  # 与 BlankThreatAnalyzer.expected_model_type 匹配
 
-    async def build_model(self, event_desc: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def build_model(event_desc: dict[str, Any]) -> dict[str, Any]:
         """构建建模数据。
 
         直接返回事件描述 json,不做任何处理。BlankThreatAnalyzer 的

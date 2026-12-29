@@ -93,16 +93,19 @@ flowchart TB
 | 维度 | notify 模式 | auth 模式 |
 |------|------------|-----------|
 | 执行方式 | `asyncio.create_task` 后台异步 | `await asyncio.wait_for(..., timeout=auth_timeout)` 同步等待 |
+| 建模与分析在哪执行 | 由模块 `module.yaml` 的 `detection_execution` 决定：默认 `event_loop`（事件循环线程，会占用事件循环）或 `worker_thread`（模块独占工作线程，不占用事件循环；notify 待处理数满 `max_pending` 时跳过） | 始终在该模块独占的工作线程执行（auth 待处理数满 `max_pending` 时不再入队，立即返回默认报告），等待期间事件循环保持可调度，因此 `auth_timeout` 真实生效 |
 | report_event 是否等待 | 不等待，立即返回 | 等待所有 auth 模块完成（或超时） |
 | 返回值语义 | 全 notify 时返回无风险 RiskAssessment（检测结果仅供事后审计） | 聚合 auth 报告后的 RiskAssessment，参与调用方决策 |
 | 典型用途 | 态势感知、行为建模、日志 | 在工具执行前给出阻断/放行意见 |
-| 超时兜底 | 不适用 | 按 `auth_timeout_policy` 生成默认报告 |
+| 超时兜底 | 不适用 | 超时或待处理数达限时按 `auth_timeout_policy` 生成默认报告 |
 
 几个源码层面的细节值得注意：
 
 - **notify 任务的生命周期管理**：后台 task 的引用被保存在 `_background_tasks` 集合中防止被垃圾回收，task 完成后通过 `add_done_callback` 自动移除。这是 asyncio 的一个经典陷阱——只 create 不持引用的 task 可能被 GC 中途取消。
-- **auth 超时兜底**（`AgentSSASConfig.auth_timeout` 默认 2.0 秒）：超时的 auth 模块按其 module.yaml 的 `auth_timeout_policy` 生成默认报告——`allow`（默认）产出无风险报告（`risk_level=safe`，`recommended_actions=["log"]`），`reject` 产出高风险报告（`risk_level=high`，`risk_score=75.0`，`recommended_actions=["block"]`）。也就是说**超时本身也被建模为一种检测结果**，而不是异常。
+- **auth 超时兜底**（`AgentSSASConfig.auth_timeout` 默认 2.0 秒）：超时的 auth 模块按其 module.yaml 的 `auth_timeout_policy` 生成默认报告——`allow`（默认）产出无风险报告（`risk_level=safe`，`recommended_actions=["log"]`），`reject` 产出高风险报告（`risk_level=high`，`risk_score=75.0`，`recommended_actions=["block"]`）。也就是说**超时本身也被建模为一种检测结果**，而不是异常。auth 分析一律在模块工作线程执行，所以该超时对所有 auth 模块真实生效：等待上界是"该模块当前正在执行的一个分析 + 自身分析"；超时后工作线程继续跑完但结果丢弃。
+- **"后台异步"不等于"不占用事件循环"**：notify 的 `asyncio.create_task` 只是让 `report_event` 不等待结果；建模与分析本身默认在事件循环线程同步执行，会占住事件循环。需要避免占用事件循环的模块（当前 `agent_moss` 与 `tool_return_injection`）在 module.yaml 中声明 `detection_execution: worker_thread`，分析改在该模块独占的工作线程（`ssas-analysis-<模块名>`）上执行：同一会话内严格有序，不同会话之间互不阻塞，auth 任务可越过其他会话排队的 notify；notify 与 auth 待处理数按模块各自计数、共用 `max_pending` 上限（默认 256）：notify 达限时跳过本次分析并记录 warning，auth 达限时不再入队、立即按 `auth_timeout_policy` 返回默认报告。
 - **混合订阅**：同一事件既有 notify 又有 auth 订阅者时，notify 者后台跑、auth 者同步等，返回值只反映 auth 侧。
+- **模块间并行**：同一事件的各订阅模块按订阅顺序并发提交分析任务，再统一等待汇总，慢模块不会推迟其他模块开始分析；同一会话内各模块按事件到达顺序接收任务。多个 auth 模块并行等待，`report_event` 的等待时间不超过单个模块的上界。
 - **当前内置模块全部是 notify 模式**（agent_moss、security_rail_detection 的 module.yaml 均无 `:auth` 后缀），所以现阶段 `report_event` 实际总是立即返回无风险结果，检测全部在后台完成。auth 是为未来"参与决策的检测模块"预留的执行通道。
 
 ## 聚合策略详解

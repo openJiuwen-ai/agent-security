@@ -14,7 +14,9 @@ agent_shield 未安装 / 调用异常时返回无风险报告(fail-open),不阻�
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -31,7 +33,7 @@ class ToolReturnInjectionAnalyzer:
     name: str = "ToolReturnInjectionAnalyzer"
     expected_model_type: str = "blank"  # 与 BlankDataModeler.model_type 匹配
 
-    async def analyze(self, model_data: Any) -> dict[str, Any]:
+    def analyze(self, model_data: Any) -> dict[str, Any]:
         """执行间接注入检测,输出威胁分析报告。
 
         Args:
@@ -66,7 +68,7 @@ class ToolReturnInjectionAnalyzer:
 
         # 调用 agent_shield 单点检测(fail-open:任何异常都不阻断)
         try:
-            report = await self._run_shield_detection(text, tool_name)
+            report = self._run_shield_detection(text, tool_name)
         except Exception as exc:  # 包括 agent_shield 未安装
             logger.info(
                 "工具返回注入检测不可用(fail-open): %s: %s",
@@ -76,7 +78,7 @@ class ToolReturnInjectionAnalyzer:
 
         return report
 
-    async def _run_shield_detection(self, text: str, tool_name: str) -> dict[str, Any]:
+    def _run_shield_detection(self, text: str, tool_name: str) -> dict[str, Any]:
         """调用 agent_shield 的 ToolReturnInjectionBackend 做检测并映射报告。"""
         # 延迟导入:agent_shield 未安装时抛 ImportError,由上层 fail-open 捕获
         from agent_shield.detection import (
@@ -97,7 +99,17 @@ class ToolReturnInjectionAnalyzer:
             event="tool_output",
             metadata={"tool_name": tool_name},
         )
-        assessment = await backend.analyze(ctx)
+        # agent_shield 的 analyze 是协程接口,此处按同步契约阻塞等待其完成:
+        # 当前线程无事件循环(模块工作线程/同步调用)时直接新建事件循环运行;
+        # 当前线程处于事件循环内(流水线在事件循环线程执行同步插件)时,
+        # 不能在运行中的循环内再次 asyncio.run,交由独立线程运行并阻塞等待结果
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            assessment = asyncio.run(backend.analyze(ctx))
+        else:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                assessment = executor.submit(asyncio.run, backend.analyze(ctx)).result()
 
         # 取 shield 的 RiskLevel 枚举值(如 RiskLevel.CRITICAL -> "CRITICAL")
         level = getattr(assessment.risk_level, "value", None)
