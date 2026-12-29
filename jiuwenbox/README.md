@@ -1261,6 +1261,10 @@ For example, wait up to 60 seconds for a report job you already started.
 jiuwenbox sandbox bg-get "$ID" "$JOB" --wait-seconds 60
 ```
 
+- The CLI checks immediately. After each running response it waits 0.25 seconds
+  for the first 2.5 seconds, then 10% of the elapsed time, capped at 10 seconds.
+  It shortens the interval near the deadline to allow a final check when possible.
+  Completion may take up to one polling interval plus request time to detect.
 - `0` means the job succeeded. `4` means it finished with a nonzero exit code.
   Both print the final JSON status once. Read `exit_code` for the actual code.
 - `5` means the wait expired. The CLI prints the last status if available.

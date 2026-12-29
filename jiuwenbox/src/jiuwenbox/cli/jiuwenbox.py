@@ -124,6 +124,8 @@ _ENV_TIMEOUT = "JIUWENBOX_TIMEOUT"
 _ENV_API_TOKEN_NAME = "JIUWENBOX_API_TOKEN"
 _DEFAULT_BASE_URL = "http://127.0.0.1:8321"
 _DEFAULT_TIMEOUT = 30.0
+_BG_POLL_MIN = 0.25
+_BG_POLL_MAX = 10.0
 _API_PREFIX = "/api/v1"
 _UDS_SCHEME = "unix://"
 # UDS transport 仍需要一个合法 absolute base_url 才能让 httpx 拼相对路径;
@@ -855,12 +857,20 @@ def _reraise_bg_http_error(exc: httpx.HTTPStatusError) -> NoReturn:
     raise exc
 
 
+def _bg_poll_delay(elapsed: float, remaining: float) -> float:
+    """Back off with elapsed time, reserving one fast poll near the deadline."""
+    # Grow the gap by 10% as the wait gets longer. Keep a minimum gap even
+    # near expiry so the final checks never turn into a tight loop.
+    return max(_BG_POLL_MIN, min(elapsed / 10, _BG_POLL_MAX, remaining - _BG_POLL_MIN))
+
+
 def _wait_for_bg_job(args: argparse.Namespace, client: _CliClient) -> _ExecResult:
     """Bound the caller's wait, including in-flight reads. Never cancel the job."""
     if not math.isfinite(args.wait_seconds) or not 0 < args.wait_seconds <= threading.TIMEOUT_MAX:
         raise _CliError("--wait-seconds must be a finite positive duration")
 
-    deadline = time.monotonic() + args.wait_seconds
+    start = time.monotonic()
+    deadline = start + args.wait_seconds
     done: Future[dict[str, Any]] = Future()
     stop = threading.Event()
     latest = None
@@ -873,13 +883,14 @@ def _wait_for_bg_job(args: argparse.Namespace, client: _CliClient) -> _ExecResul
                 if remaining <= 0:
                     return
                 status = client.sandbox_bg_get(args.sandbox_id, args.job_id, remaining=remaining)
-                if time.monotonic() >= deadline:
+                now = time.monotonic()
+                if now >= deadline:
                     return
                 if status.get("running") is not True:
                     done.set_result(status)
                     return
                 latest = status
-                stop.wait(0.25)
+                stop.wait(_bg_poll_delay(now - start, deadline - now))
         except Exception as exc:  # noqa: BLE001 - relay errors to the CLI's main handler
             if time.monotonic() < deadline:
                 done.set_exception(exc)

@@ -68,6 +68,28 @@ def test_invalid_wait_does_not_contact_server(query, value):
     assert not requests
 
 
+@pytest.mark.parametrize("elapsed, remaining, expected", [
+    (0.0, 60.0, 0.25),  # Short jobs still get a quick first retry.
+    (2.5, 57.5, 0.25),
+    (20.0, 40.0, 2.0),
+    (3600.0, 60.0, 10.0),  # Cap completion latency for long jobs.
+    (3600.0, 2.0, 1.75),  # Leave time for a final status read.
+    (3600.0, 0.25, 0.25),  # No burst of requests just before expiry.
+])
+def test_bg_poll_delay(elapsed, remaining, expected):
+    assert cli._bg_poll_delay(elapsed, remaining) == expected
+
+
+def test_long_wait_keeps_poll_count_bounded():
+    # Simulate a full day of instant running responses without sleeping.
+    elapsed = 0.0
+    for _ in range(9000):
+        elapsed += cli._bg_poll_delay(elapsed, 86400 - elapsed)
+        if elapsed >= 86400:
+            break
+    assert elapsed == pytest.approx(86400)
+
+
 def test_wait_expiry_keeps_last_status(query):
     status = {"running": True, "exit_code": None}
     code, data, error, requests = query(
