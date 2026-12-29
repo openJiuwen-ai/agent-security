@@ -9,6 +9,7 @@ from pathlib import Path
 from threading import RLock
 from weakref import WeakSet
 
+from .._log_resources import rule_for_log
 from ..delguard.component import DeletionGuardComponent
 from ..engine import PermissionEngine as SDKEngine
 from ..engine import _parse_always_on_components
@@ -71,17 +72,21 @@ class _NativeToolPolicy(TieredPolicyComponent):
         super().configure(config)
         self.runtime_config = config
 
-    def match_approval(self, tool, command):
+    def match_approval(self, tool, command, *, _audit=None):
         from .command_identity import is_bound_native_command
 
-        return None if is_bound_native_command(tool) else super().match_approval(tool, command)
+        if is_bound_native_command(tool):
+            return None
+        return super().match_approval(tool, command, _audit=_audit)
 
-    def _approval(self, tool, command):
+    def _approval(self, tool, command, *, _audit=None):
         from .command_identity import is_bound_native_command
 
-        return None if is_bound_native_command(tool) else super()._approval(tool, command)
+        if is_bound_native_command(tool):
+            return None
+        return super()._approval(tool, command, _audit=_audit)
 
-    async def evaluate(self, tool, args, *, route=None):
+    async def evaluate(self, tool, args, *, route=None, _audit: dict | None = None):
         result = await super().evaluate(tool, args, route=route)
         from .command_identity import (
             bound_native_context,
@@ -105,17 +110,24 @@ class _NativeToolPolicy(TieredPolicyComponent):
         if native_command_approved(tool, args):
             return PermissionResult(PermissionLevel.ALLOW, "runtime:approved_command")
         if result.permission == PermissionLevel.ASK:
-            from .grants import has_operation_grant
+            from .grants import find_operation_grant
 
             workspace = self.runtime_config.get("runtime", {}).get("workspace_root")
             legacy = (
-                super().match_approval(tool, args.get("command") or args.get("cmd") or "")
+                super().match_approval(
+                    tool, args.get("command") or args.get("cmd") or "", _audit=_audit
+                )
                 if native
                 else None
             )
-            if legacy is not None or has_operation_grant(
-                self.runtime_config, tool, args, workspace
-            ):
+            grant = None
+            if legacy is None:
+                grant = find_operation_grant(self.runtime_config, tool, args, workspace)
+            if legacy is not None or grant is not None:
+                if _audit is not None and grant is not None:
+                    _audit["approval_ids"] = [grant.get("id")]
+                elif _audit is not None and legacy is not None:
+                    _audit["legacy_rule"] = legacy.matched_rule
                 return PermissionResult(PermissionLevel.ALLOW, "runtime:operation_grant")
         if self.runtime_config.get("defer_unmatched") is True and result.matched_rule in {
             "tiered_policy:fallback(no_config)",
@@ -402,7 +414,7 @@ class PermissionEngine:
             result = _runtime_result(await self._engine.check_permission(tool, args))
         if result.is_denied:
             logging.getLogger(__name__).warning(
-                "Native command denied tool=%s rule=%s", tool, result.matched_rule
+                "Native command denied tool=%s rule=%s", tool, rule_for_log(result.matched_rule)
             )
         matched = result.matched_rule or ""
         if result.is_denied and "immutable_control_plane" in matched:

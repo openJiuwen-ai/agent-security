@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import logging
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,6 +25,7 @@ from agent_shield.intercepts.native_call.dll_guard.shell_launch import (
     _literal_programs,
     approved_programs,
 )
+from agent_shield.tool_permission.config_log import log_config_diff
 from agent_shield.tool_permission.runtime.confirmation import normalize_confirmation_scope
 from agent_shield.tool_permission.runtime.engine import PermissionEngine
 from agent_shield.tool_permission.runtime.grants import LINKED_FILE_IDENTITIES, has_file_resource_grant
@@ -60,6 +62,40 @@ def test_linked_file_grant_needs_the_same_identity_and_cannot_be_projected_to_a_
     assert not resource_grant_matches(approved, replaced)
     assert not has_file_resource_grant({"approval_overrides": [approved]}, ordinary)
     assert not has_file_resource_grant({"approval_overrides": [legacy]}, linked)
+
+
+@pytest.mark.parametrize("count", [16, 17])
+def test_linked_grant_audit_at_access_limit(caplog, count):
+    names = [f"fake_private_{i}.txt" for i in range(count)]
+    accesses = [(name, "write") for name in names]
+    answer = PermissionConfirmResponse(approved=True)
+    snapshot = None
+    with caplog.at_level(logging.INFO, logger="agent_shield.tool_permission.config_log"):
+        for file_id in ("fake_original", "fake_replaced", "fake_invalid"):
+            subject = {
+                "kind": "file",
+                "accesses": accesses,
+                LINKED_FILE_IDENTITIES: {names[0]: [42, file_id, names]},
+            }
+            if file_id == "fake_invalid":
+                subject["accesses"] = [*accesses[:-1], (names[-1], "invalid")]
+            grant = resource_grant(subject, answer)
+            grant["id"] = "demo"
+            snapshot = log_config_diff(
+                key="k", previous=snapshot, config={"approval_overrides": [grant]},
+            )
+    first, replaced, invalid = [
+        r.args[-1] for r in caplog.records if "field=approval_overrides.demo" in r.getMessage()
+    ]
+    assert "fake_" not in repr([r.args for r in caplog.records])
+    assert invalid == "***"
+    assert isinstance(first, dict) and isinstance(replaced, dict)
+    assert first.get("linked_identity_ref") and replaced.get("linked_identity_ref")
+    assert first.get("linked_identity_ref") != replaced.get("linked_identity_ref")
+    if count == 16:
+        assert len(first.get("resources", [])) == count
+    else:
+        assert first.get("resources") == "***" and first.get("resource_count") == count
 
 
 def make_execution(tmp_path, emit, registry, *, read="ask", write="ask"):

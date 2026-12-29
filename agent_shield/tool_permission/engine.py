@@ -10,6 +10,9 @@ import logging
 from collections.abc import Mapping
 from typing import Any
 
+from agent_shield._log_secrets import redact_secrets
+
+from ._log_resources import decision_details, prepare_args_for_log, rule_for_log
 from .component import PermissionComponent
 from .delguard.component import DeletionGuardComponent
 from .fileguard.component import FileGuardComponent, ImmutableControlPlaneComponent
@@ -64,7 +67,7 @@ def _level_text(result: PermissionResult, *, with_rule: bool = True) -> str:
     if result.permission is not None:
         level = result.permission.value
         if with_rule and result.matched_rule:
-            return f"{level}({result.matched_rule})"
+            return f"{level}({rule_for_log(result.matched_rule)})"
         return level
     # Warning-only results (e.g. DestructiveWarning) must not look like abstention.
     if with_rule and result.warnings:
@@ -116,7 +119,7 @@ def _redact_args_for_log(value: Any) -> Any:
     """Hide credential values and shorten other long strings for decision logs."""
 
     if isinstance(value, str):
-        return _mask_long_str(value)
+        return _mask_long_str(redact_secrets(value))
     if isinstance(value, Mapping):
         redacted = {}
         for key, item in value.items():
@@ -603,16 +606,31 @@ class PermissionEngine:
         # the engine still runs the full component pipeline — file_guard /
         # net_guard keep their strictest vote instead of being bypassed. Only
         # the full evaluation runs the fast path.
+        evidence = []
+        collect = logger.isEnabledFor(logging.INFO)
         literal: PermissionResult | None = None
         if tiered is not None and components is None:
-            literal = tiered.match_literal_policy(tool_name, tool_args)
+            if (
+                collect
+                and type(tiered).match_literal_policy is TieredPolicyComponent.match_literal_policy
+            ):
+                literal = tiered.match_literal_policy(tool_name, tool_args, _audit=evidence)
+            else:
+                literal = tiered.match_literal_policy(tool_name, tool_args)
+
+        # Only opt in components that explicitly support both private hooks.
+        capture_ids = collect and tiered is not None and tiered.supports_approval_audit
 
         # Whole-call short-circuit: original or unwrapped hits approval.
         if literal is None and tiered is not None:
-            for route, cand_args in candidates:
+            for index, (route, cand_args) in enumerate(candidates):
                 if route.kind not in (CandidateKind.ORIGINAL, CandidateKind.UNWRAPPED):
                     continue
-                approval = tiered.match_approval(tool_name, _command_text(cand_args))
+                receipt = {"candidate": index} if capture_ids else None
+                approval = tiered.match_approval(
+                    tool_name, _command_text(cand_args),
+                    **({"_audit": receipt} if capture_ids else {}),
+                )
                 if approval is not None:
                     self._log_decision(
                         tool_name,
@@ -621,6 +639,7 @@ class PermissionEngine:
                         [(type(tiered).__name__, approval)],
                         [(type(tiered).__name__, approval)],
                         tool_args,
+                        details=decision_details([receipt]) if receipt else None,
                     )
                     return approval
 
@@ -628,7 +647,8 @@ class PermissionEngine:
         all_subscribed: list[tuple[str, PermissionResult | None]] = []
         last_route = candidates[0][0]
 
-        for route, cand_args in candidates:
+        for index, (route, cand_args) in enumerate(candidates):
+            audit = {} if collect else None
             last_route = route
             # Subcommand approval: that candidate alone is ALLOW (highest).
             if (
@@ -636,8 +656,13 @@ class PermissionEngine:
                 and tiered is not None
                 and route.kind is CandidateKind.SUBCOMMAND
             ):
-                approval = tiered.match_approval(tool_name, _command_text(cand_args))
+                approval = tiered.match_approval(
+                    tool_name, _command_text(cand_args),
+                    **({"_audit": audit} if capture_ids else {}),
+                )
                 if approval is not None:
+                    if audit:
+                        evidence.append({"candidate": index, **audit})
                     candidate_verdicts.append(approval)
                     all_subscribed.append((type(tiered).__name__, approval))
                     continue
@@ -652,7 +677,7 @@ class PermissionEngine:
                     continue
                 try:
                     result = await self._evaluate_component(
-                        component, tool_name, cand_args, route
+                        component, tool_name, cand_args, route, _audit=audit
                     )
                 except Exception:
                     logger.exception(
@@ -666,6 +691,8 @@ class PermissionEngine:
                 subscribed.append((name, result))
                 all_subscribed.append((name, result))
 
+            if audit:
+                evidence.append({"candidate": index, **audit})
             verdicts = [result for _, result in subscribed if result is not None]
             if components is not None:
                 # ALLOW floor per candidate so sidecar-only marks do not become ASK.
@@ -711,6 +738,7 @@ class PermissionEngine:
             all_subscribed,
             final_verdicts,
             tool_args,
+            details=decision_details(evidence) if evidence else None,
         )
         return merged
 
@@ -722,9 +750,13 @@ class PermissionEngine:
         subscribed: list[tuple[str, PermissionResult | None]],
         verdicts: list[tuple[str, PermissionResult]],
         tool_args: Mapping[str, Any] | None = None,
+        *,
+        details: list[dict] | None = None,
     ) -> None:
         """Log one line per decision: redacted check_permission inputs + who won."""
 
+        if not logger.isEnabledFor(logging.INFO):
+            return
         if not subscribed:
             basis, winner = "no_subscriber", "-"
         elif not verdicts:
@@ -743,20 +775,22 @@ class PermissionEngine:
             f"{name}={'none' if result is None else _level_text(result)}"
             for name, result in subscribed
         )
-        args_for_log = _redact_args_for_log(dict(tool_args) if tool_args is not None else {})
+        args, details = prepare_args_for_log(tool_name, tool_args, route, details)
+        args_for_log = _redact_args_for_log(args)
         logger.info(
             "permission.engine.decision key=%s tool_name=%s tool_args=%r kind=%s shell=%s "
-            "decision=%s matched_rule=%s winner=%s basis=%s components=[%s]",
+            "decision=%s matched_rule=%s winner=%s basis=%s components=[%s]%s",
             self._label,
             tool_name,
             args_for_log,
             route.kind.value,
             route.is_shell,
             _level_text(merged, with_rule=False),
-            merged.matched_rule,
+            rule_for_log(merged.matched_rule),
             winner,
             basis,
             components,
+            f" audit={details!r}" if details else "",
         )
 
     @staticmethod
@@ -765,6 +799,8 @@ class PermissionEngine:
         tool_name: str,
         tool_args: Mapping[str, Any],
         route: RouteContext,
+        *,
+        _audit: dict | None = None,
     ) -> PermissionResult | None:
         """Call new route-aware components and retain old two-argument ones."""
 
@@ -773,9 +809,16 @@ class PermissionEngine:
         accepts_route = "route" in parameters or any(
             parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
         )
-        if accepts_route:
-            return await evaluate(tool_name, tool_args, route=route)
-        return await evaluate(tool_name, tool_args)
+        if not accepts_route:
+            return await evaluate(tool_name, tool_args)
+        if (
+            _audit is not None and "_audit" in parameters
+            and isinstance(
+                component, (FileGuardComponent, NetGuardComponent, TieredPolicyComponent)
+            )
+        ):
+            return await evaluate(tool_name, tool_args, route=route, _audit=_audit)
+        return await evaluate(tool_name, tool_args, route=route)
 
     def update_config(self, config: Mapping[str, Any]) -> None:
         """Replace the configuration; on any error the old one stays active."""

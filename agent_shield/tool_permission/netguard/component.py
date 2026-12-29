@@ -149,6 +149,7 @@ class NetGuardComponent:
         tool_args: Mapping[str, object],
         *,
         route: RouteContext | None = None,
+        _audit: dict | None = None,
     ) -> PermissionResult | None:
         """Judge a network tool; host connection actions skip its tool baseline."""
         del route
@@ -158,7 +159,7 @@ class NetGuardComponent:
         # raised to ASK by the network defaults fallback.
         if not is_network_tool(name):
             return None
-        url_result = self._evaluate_url_policy(name, tool_args)
+        url_result = self._evaluate_url_policy(name, tool_args, _audit=_audit)
         if name == "network_connect":
             return url_result
         baseline = state.tool_policy.evaluate(name)
@@ -196,6 +197,8 @@ class NetGuardComponent:
         self,
         tool_name: str,
         tool_args: Mapping[str, object],
+        *,
+        _audit: dict | None = None,
     ) -> PermissionResult | None:
         state = self._configured_state()
         # Keep legacy whitespace normalization without broadening tool aliases.
@@ -242,6 +245,8 @@ class NetGuardComponent:
         if tool_name == "network_connect":
             rejection = connection_rejection_reason(target, tool_args, state.connection)
             if rejection is not None:
+                if _audit is not None:
+                    _audit["connection_rejection"] = rejection
                 permission = PermissionLevel.DENY
                 matched = matched + "|net_guard:connection:" + rejection
         warnings = ["network_secret_query"] if has_secret_query(target.query) else []

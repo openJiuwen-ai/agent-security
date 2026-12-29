@@ -465,13 +465,17 @@ def matches_operation_grant(grant: dict, tool: str, subject: dict) -> bool:
     return matches_subject(grant, subject)
 
 
+def grant_target(grant: Mapping[str, Any]) -> tuple[dict, str]:
+    payload = json.loads(grant["pattern"])
+    return payload["subject"], payload["scope"]
+
+
 def matches_subject(grant: Mapping[str, Any], subject: dict) -> bool:
     """Match resource scope only; the caller validates the grant's source."""
     if grant.get("match_type") != GRANT_MATCH_TYPE or grant.get("action") != "allow":
         return False
     try:
-        payload = json.loads(grant["pattern"])
-        approved, scope = payload["subject"], payload["scope"]
+        approved, scope = grant_target(grant)
         if approved["kind"] != subject["kind"]:
             return False
         if subject["kind"] == "file" and approved.get(LINKED_FILE_IDENTITIES) != subject.get(LINKED_FILE_IDENTITIES):
@@ -538,9 +542,19 @@ def has_operation_grant(
     allow_semantic: bool = True,
 ) -> bool:
     """Match tool-bound receipts, optionally excluding semantic command reuse."""
+    return find_operation_grant(
+        config, tool, args, workspace, allow_semantic=allow_semantic
+    ) is not None
+
+
+def find_operation_grant(
+    config: Mapping, tool: str, args: dict, workspace: Path | None = None,
+    *, allow_semantic: bool = True,
+) -> dict | None:
+    """Return the first receipt that passes all existing reuse checks."""
     grants = config.get("approval_overrides") or []
     if not any(isinstance(g, dict) and g.get("match_type") == GRANT_MATCH_TYPE for g in grants):
-        return False
+        return None
     subject = operation_subject(tool, args, config, workspace)
     for grant in grants:
         if not isinstance(grant, dict) or not matches_operation_grant(grant, tool, subject):
@@ -555,5 +569,5 @@ def has_operation_grant(
                     continue
             except (KeyError, TypeError, ValueError):
                 continue
-        return True
-    return False
+        return grant
+    return None
