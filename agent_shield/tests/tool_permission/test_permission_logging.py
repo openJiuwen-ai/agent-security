@@ -11,12 +11,14 @@ import pytest
 
 from agent_shield.tool_permission import new_permission_manager
 from agent_shield.tool_permission.engine import PermissionEngine, _redact_args_for_log
+from agent_shield.tool_permission.netguard.iptext import ipv4
 from agent_shield.tool_permission.runtime import grants
 from agent_shield.tool_permission.runtime.engine import PermissionEngine as RuntimeEngine
 from agent_shield.tool_permission.toolguard.tiered import TieredPolicyComponent
 
 ENGINE_LOGGER = "agent_shield.tool_permission.engine"
 MANAGER_LOGGER = "agent_shield.tool_permission.manager"
+PUBLIC_PEER = ipv4(8, 8, 8, 8)
 
 CONFIG = {
     "defaults": {"*": "allow"},
@@ -491,11 +493,11 @@ async def test_rule_id_stays_opaque_in_decision_logs(caplog, rule_id):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scheme,host,ip,action,reason", [
-    ("https", "example.com", "127.0.0.1", "allow", "address_not_allowed"),
-    ("http", "example.com", "8.8.8.8", "allow", "http_not_allowed"),
-    ("https", "metadata.google.internal", "8.8.8.8", "allow", "metadata_host_not_allowed"),
-    ("https", "example.com", "8.8.8.8", "deny", None),
-    ("https", "example.com", "8.8.8.8", "allow", None),
+    ("https", "example.com", ipv4(127, 0, 0, 1), "allow", "address_not_allowed"),
+    ("http", "example.com", PUBLIC_PEER, "allow", "http_not_allowed"),
+    ("https", "metadata.google.internal", PUBLIC_PEER, "allow", "metadata_host_not_allowed"),
+    ("https", "example.com", PUBLIC_PEER, "deny", None),
+    ("https", "example.com", PUBLIC_PEER, "allow", None),
 ])
 async def test_connection_audit(caplog, scheme, host, ip, action, reason):
     engine = PermissionEngine({
