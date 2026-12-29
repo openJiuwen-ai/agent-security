@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import types
 
 import pytest
 
 from security_gateway.vault.errors import InvalidError
-from security_gateway.vault.mode import DataDirGuard
+from security_gateway.vault.mode import DataDirGuard, _fingerprint
 
 
 def _cfg(
@@ -83,3 +84,37 @@ def test_a_mode_file_without_a_mode_is_refused(tmp_path):
     (tmp_path / ".vault_mode").write_text("{}", encoding="utf-8")
     with pytest.raises(InvalidError, match="malformed"):
         DataDirGuard.acquire(str(tmp_path), _cfg(tmp_path), None)
+
+
+def test_the_fingerprint_keys_on_directory_identity_not_path_spelling(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    assert _fingerprint(_cfg(real, multi=True), None) == _fingerprint(
+        _cfg(link, multi=True), None
+    )
+
+
+def test_a_legacy_path_fingerprint_is_accepted_and_upgraded(tmp_path):
+    cfg = _cfg(tmp_path, multi=True)
+    legacy = _fingerprint(cfg, None, legacy=True)
+    (tmp_path / ".vault_mode").write_text(
+        json.dumps({"mode": "multi_process", "fingerprint": legacy}),
+        encoding="utf-8",
+    )
+    guard = DataDirGuard.acquire(str(tmp_path), cfg, None)
+    guard.close()
+    upgraded = json.loads((tmp_path / ".vault_mode").read_text(encoding="utf-8"))
+    assert upgraded["fingerprint"] == _fingerprint(cfg, None)
+    assert upgraded["fingerprint"] != legacy
+
+
+def test_a_legacy_mode_file_for_another_configuration_is_still_refused(tmp_path):
+    legacy = _fingerprint(_cfg(tmp_path, multi=True, namespace="other"), None, legacy=True)
+    (tmp_path / ".vault_mode").write_text(
+        json.dumps({"mode": "multi_process", "fingerprint": legacy}),
+        encoding="utf-8",
+    )
+    with pytest.raises(InvalidError, match="different vault configuration"):
+        DataDirGuard.acquire(str(tmp_path), _cfg(tmp_path, multi=True), None)

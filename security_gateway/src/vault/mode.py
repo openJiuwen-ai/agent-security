@@ -50,14 +50,36 @@ def mode_name(cfg: Any) -> str:
     return MODE_LOCAL
 
 
-def _fingerprint(cfg: Any, schema: Any) -> str:
+def _dir_identity(path: str) -> str | None:
+    """On-disk identity of a directory, stable across mount namespaces.
+
+    One physical directory can be spelled differently in another mount
+    namespace (an AgentOS sandbox mounts the user directory at ``$HOME``),
+    so a path string is not a stable identity; ``(st_dev, st_ino)`` is.
+    """
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return f"dev{st.st_dev}:ino{st.st_ino}"
+
+
+def _fingerprint(cfg: Any, schema: Any, *, legacy: bool = False) -> str:
     """A stable digest of everything two processes must agree on."""
     etcd = getattr(cfg, "etcd", None)
+    db_path = os.path.abspath(
+        getattr(cfg, "db_path", "") or os.path.join(cfg.data_dir, "vault.db")
+    )
+    db_key = db_path
+    if not legacy:
+        identity = _dir_identity(os.path.dirname(db_path))
+        if identity:
+            # The database may not exist yet on first open, so key on the
+            # directory that holds it rather than on the file itself.
+            db_key = f"{identity}/{os.path.basename(db_path)}"
     payload: dict[str, Any] = {
         "mode": mode_name(cfg),
-        "db_path": os.path.abspath(
-            getattr(cfg, "db_path", "") or os.path.join(cfg.data_dir, "vault.db")
-        ),
+        "db_path": db_key,
         "crypto_mode": str(getattr(cfg, "crypto_mode", "")),
         "etcd": None,
     }
@@ -65,7 +87,11 @@ def _fingerprint(cfg: Any, schema: Any) -> str:
     store_dir = getattr(store, "data_dir", "") if store is not None else ""
     if store_dir:
         payload["node_key_store"] = {
-            "data_dir": os.path.abspath(store_dir),
+            "data_dir": (
+                os.path.abspath(store_dir)
+                if legacy
+                else (_dir_identity(store_dir) or os.path.abspath(store_dir))
+            ),
             "logical_name": getattr(store, "logical_name", "vault"),
         }
     if etcd is not None:
@@ -203,11 +229,19 @@ class DataDirGuard:
                 raise InvalidError("vault: the data directory guard needs fcntl")
             fcntl.flock(init_fd, fcntl.LOCK_EX)
             existing = _read_mode(mode_path)
+            legacy = False
             if existing is not None:
-                if (
-                    existing.get("mode") != mode
-                    or existing.get("fingerprint") != fingerprint
+                recorded = existing.get("fingerprint")
+                if existing.get("mode") == mode and recorded == fingerprint:
+                    pass
+                elif (
+                    existing.get("mode") == mode
+                    and recorded == _fingerprint(cfg, schema, legacy=True)
                 ):
+                    # A mode file pinned to the old path-string fingerprint;
+                    # the settings have not changed, only its serialisation.
+                    legacy = True
+                else:
                     raise InvalidError(
                         "vault: the data directory "
                         f"{data_dir!r} already belongs to a different vault "
@@ -234,7 +268,7 @@ class DataDirGuard:
                     raise InvalidError(
                         f"vault: cannot open the data directory {data_dir!r}: {detail}"
                     )
-                if existing is None:
+                if existing is None or legacy:
                     _write_mode(
                         mode_path,
                         {
