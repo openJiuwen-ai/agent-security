@@ -25,6 +25,8 @@
 - 1: HTTP 4xx/5xx 错误
 - 2: 网络不可达
 - 3: 本地参数错误 (env 解析、缺文件等); bg-get/bg-kill 404
+- 4: bg-get --wait-seconds 作业已结束且退出码非零
+- 5: bg-get --wait-seconds 等待到期, 作业结果未定
 - 130: Ctrl+C
 - 其他正整数: 沙箱 exec 透传退出码; bg-exec started=false 时返回 3
 """
@@ -34,9 +36,13 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import sys
 import textwrap
+import threading
+import time
+from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, IO, NoReturn, Optional
@@ -118,6 +124,8 @@ _ENV_TIMEOUT = "JIUWENBOX_TIMEOUT"
 _ENV_API_TOKEN_NAME = "JIUWENBOX_API_TOKEN"
 _DEFAULT_BASE_URL = "http://127.0.0.1:8321"
 _DEFAULT_TIMEOUT = 30.0
+_BG_POLL_MIN = 0.25
+_BG_POLL_MAX = 10.0
 _API_PREFIX = "/api/v1"
 _UDS_SCHEME = "unix://"
 # UDS transport 仍需要一个合法 absolute base_url 才能让 httpx 拼相对路径;
@@ -129,6 +137,8 @@ EXIT_OK = 0
 EXIT_API_ERROR = 1
 EXIT_CONNECT_ERROR = 2
 EXIT_LOCAL_ERROR = 3
+EXIT_JOB_FAILED = 4
+EXIT_WAIT_TIMEOUT = 5
 EXIT_INTERRUPT = 130
 
 
@@ -137,7 +147,7 @@ EXIT_INTERRUPT = 130
 
 @dataclass
 class _ExecResult:
-    """``sandbox exec`` 哨兵返回值, 让主流程直接透传沙箱退出码。"""
+    """命令已自行输出结果，主流程只需返回指定的退出码。"""
     exit_code: int
 
 
@@ -387,9 +397,12 @@ class _CliClient:
             f"{_API_PREFIX}/sandboxes/{sandbox_id}/exec_background", json=body,
         ).json())
 
-    def sandbox_bg_get(self, sandbox_id: str, job_id: str) -> dict[str, Any]:
+    def sandbox_bg_get(
+        self, sandbox_id: str, job_id: str, *, remaining: float | None = None,
+    ) -> dict[str, Any]:
         return dict(self._get(
             f"{_API_PREFIX}/sandboxes/{sandbox_id}/background/{job_id}",
+            timeout=self._timeout if remaining is None else min(self._timeout, remaining),
         ).json())
 
     def sandbox_bg_list(
@@ -844,8 +857,70 @@ def _reraise_bg_http_error(exc: httpx.HTTPStatusError) -> NoReturn:
     raise exc
 
 
+def _bg_poll_delay(elapsed: float, remaining: float) -> float:
+    """Back off with elapsed time, reserving one fast poll near the deadline."""
+    # Grow the gap by 10% as the wait gets longer. Keep a minimum gap even
+    # near expiry so the final checks never turn into a tight loop.
+    return max(_BG_POLL_MIN, min(elapsed / 10, _BG_POLL_MAX, remaining - _BG_POLL_MIN))
+
+
+def _wait_for_bg_job(args: argparse.Namespace, client: _CliClient) -> _ExecResult:
+    """Bound the caller's wait, including in-flight reads. Never cancel the job."""
+    if not math.isfinite(args.wait_seconds) or not 0 < args.wait_seconds <= threading.TIMEOUT_MAX:
+        raise _CliError("--wait-seconds must be a finite positive duration")
+
+    start = time.monotonic()
+    deadline = start + args.wait_seconds
+    done: Future[dict[str, Any]] = Future()
+    stop = threading.Event()
+    latest = None
+
+    def poll() -> None:
+        nonlocal latest
+        try:
+            while not stop.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                status = client.sandbox_bg_get(args.sandbox_id, args.job_id, remaining=remaining)
+                now = time.monotonic()
+                if now >= deadline:
+                    return
+                if status.get("running") is not True:
+                    done.set_result(status)
+                    return
+                latest = status
+                stop.wait(_bg_poll_delay(now - start, deadline - now))
+        except Exception as exc:  # noqa: BLE001 - relay errors to the CLI's main handler
+            if time.monotonic() < deadline:
+                done.set_exception(exc)
+
+    # HTTPX limits individual socket operations, not the entire response.
+    # A slow stream must not keep the CLI alive after the caller's deadline.
+    threading.Thread(target=poll, daemon=True).start()
+    try:
+        status = done.result(timeout=max(0, deadline - time.monotonic()))
+    except TimeoutError:
+        if latest is not None:
+            _print_json(latest)
+        raise _CliError(
+            "wait expired; job not cancelled. Query again: sandbox bg-get "
+            f"{args.sandbox_id} {args.job_id}",
+            exit_code=EXIT_WAIT_TIMEOUT,
+        ) from None
+    finally:
+        stop.set()
+
+    if status.get("running") is not False or type(status.get("exit_code")) is not int:
+        raise _CliError("invalid background job status", exit_code=EXIT_API_ERROR)
+    _print_json(status)
+    return _ExecResult(EXIT_OK if status["exit_code"] == 0 else EXIT_JOB_FAILED)
+
+
 def cmd_sandbox_bg_get(args: argparse.Namespace, client: _CliClient) -> Any:
     try:
+        if args.wait_seconds is not None:
+            return _wait_for_bg_job(args, client)
         return client.sandbox_bg_get(args.sandbox_id, args.job_id)
     except httpx.HTTPStatusError as exc:
         _reraise_bg_http_error(exc)
@@ -1240,6 +1315,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = sandbox_subs.add_parser("bg-get", help="get background job status")
     _add_sandbox_id(p)
     p.add_argument("job_id", help="background job id")
+    p.add_argument(
+        "--wait-seconds", type=float, metavar="SECONDS",
+        help="wait up to SECONDS for completion without cancelling the job (default: query once)",
+    )
     p.set_defaults(_handler=cmd_sandbox_bg_get)
 
     p = sandbox_subs.add_parser("bg-list", help="list background jobs")

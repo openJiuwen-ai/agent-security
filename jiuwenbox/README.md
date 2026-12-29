@@ -1251,6 +1251,29 @@ connection failure, `3` local argument or file error, or `sandbox bg-get` /
 `sandbox exec` subcommand transparently propagates the in-sandbox process
 exit code; `sandbox bg-exec` returns `3` when `started=false`.
 
+### Wait for an existing background job
+
+By default, `sandbox bg-get` queries once and exits with `0` if the query succeeds.
+To wait for completion, pass a positive number of seconds (fractions allowed).
+For example, wait up to 60 seconds for a report job you already started.
+
+```bash
+jiuwenbox sandbox bg-get "$ID" "$JOB" --wait-seconds 60
+```
+
+- The CLI checks immediately. After each running response it waits 0.25 seconds
+  for the first 2.5 seconds, then 10% of the elapsed time, capped at 10 seconds.
+  It shortens the interval near the deadline to allow a final check when possible.
+  Completion may take up to one polling interval plus request time to detect.
+- `0` means the job succeeded. `4` means it finished with a nonzero exit code.
+  Both print the final JSON status once. Read `exit_code` for the actual code.
+- `5` means the wait expired. The CLI prints the last status if available.
+  The outcome is unknown. Query again with the same sandbox and job IDs.
+- Query errors keep their usual exit codes. `--timeout` applies to each HTTP
+  request. `--wait-seconds` covers all requests and polling intervals.
+  Expiry and Ctrl+C stop waiting without cancelling the job. Its own execution
+  limits and the sandbox lifecycle still apply.
+
 ## License
 
 Apache-2.0
