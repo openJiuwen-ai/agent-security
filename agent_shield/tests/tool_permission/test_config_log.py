@@ -242,11 +242,30 @@ def test_config_paths_only_redacted_in_log(caplog, tmp_path):
     assert "'read': 'deny'" in caplog.text
 
 
+def test_disabled_config_log_skips_path_summaries_but_keeps_snapshot(caplog):
+    from unittest.mock import patch
+
+    from agent_shield.tool_permission import config_log
+
+    config = {"runtime": {"trusted_dirs": ["fake_private"]}}
+    with (
+        caplog.at_level(logging.WARNING, logger=config_log.__name__),
+        patch.object(config_log, "input_summary") as summarize,
+    ):
+        snapshot = log_config_diff(key="k", previous=None, config=config)
+        summarize.assert_not_called()
+    assert snapshot == config
+    with caplog.at_level(logging.INFO, logger=config_log.__name__):
+        log_config_diff(key="k", previous=snapshot, config=config)
+        changed = {"runtime": {"trusted_dirs": ["fake_changed"]}}
+        log_config_diff(key="k", previous=snapshot, config=changed)
+    record, = caplog.records
+    assert "op=update field=runtime" in record.getMessage()
+
+
 @pytest.mark.parametrize("container", [list, tuple])
 @pytest.mark.parametrize("with_workspace", [False, True])
 def test_runtime_path_summaries(caplog, tmp_path, container, with_workspace):
-    from agent_shield.tool_permission._log_resources import input_summary
-
     root = tmp_path / "fake_private"
     scalars = ["project_root", "cwd"]
     if with_workspace:
@@ -262,9 +281,15 @@ def test_runtime_path_summaries(caplog, tmp_path, container, with_workspace):
             original = deepcopy(config)
             snapshot = log_config_diff(key="k", previous=snapshot, config=config)
             assert snapshot == config == original
-            expected = {key: input_summary(runtime.get(key)) for key in scalars}
-            expected.update({key: [input_summary(p) for p in paths] for key in directories})
-            assert caplog.records[-1].args[-1] == {**expected, "protected_pids": [123]}
+            summary = caplog.records[-1].args[-1]
+            assert summary.get("protected_pids") == [123]
+            roots = [summary.get(key).get("input_ref") for key in scalars]
+            assert all(roots) and len(set(roots)) == len(scalars)
+            refs = [item.get("input_ref") for item in summary.get("trusted_dirs")]
+            assert len(refs) == 2 and all(refs) and refs[0] != refs[1]
+            assert all(summary.get(key) == summary.get("trusted_dirs") for key in directories)
+    first, second = [r.args[-1].get("trusted_dirs") for r in caplog.records]
+    assert first[0] == second[0] and first[1] != second[1]
     assert [r.args[1] for r in caplog.records] == ["create", "update"]
     assert "fake_private" not in caplog.text
     assert "fake_private" not in repr([r.args for r in caplog.records])

@@ -149,6 +149,7 @@ def _runtime_summary_for_log(value: Any) -> dict[str, Any] | str:
     if not isinstance(value, Mapping):
         return "***"
     summary = dict(value)
+    # Keep these path fields aligned with runtime consumers in config_access and FileGuard.
     for key in ("workspace_root", "project_root", "cwd"):
         if key in value:
             summary[key] = input_summary(value.get(key))
@@ -163,6 +164,8 @@ def _runtime_summary_for_log(value: Any) -> dict[str, Any] | str:
 
 
 def _emit_field(*, key: str, op: FieldOp, field: str, value: Any = None) -> None:
+    if not logger.isEnabledFor(logging.INFO):
+        return
     if field.startswith("approval_overrides."):
         field = "approval_overrides." + identifier(field.split(".", 1)[1])
     if op == "remove":
