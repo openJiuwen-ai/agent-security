@@ -62,7 +62,7 @@ class TestAgentMossModeler:
     @pytest.mark.unit
     @pytest.mark.level0
     async def test_modeler_builds_tool_call_model() -> None:
-        model = await AgentMossModeler().build_model(_make_event_desc())
+        model = AgentMossModeler().build_model(_make_event_desc())
 
         assert model["model_type"] == "agent_behavior_model"
         assert model["event_type"] == "tool_input"
@@ -91,7 +91,7 @@ class TestAgentMossModeler:
         ],
     )
     async def test_lifecycle_event_type_mapping(ssas_type: str, agentmoss_type: str) -> None:
-        model = await AgentMossModeler().build_model(_make_event_desc(ssas_type))
+        model = AgentMossModeler().build_model(_make_event_desc(ssas_type))
         assert model["supported"] is True
         assert model["agentmoss_event"]["event_type"] == agentmoss_type
 
@@ -100,7 +100,7 @@ class TestAgentMossModeler:
     @pytest.mark.level1
     async def test_modeler_uses_node_id_when_tool_call_id_is_missing() -> None:
         event_desc = _make_event_desc(tool_call_id="")
-        model = await AgentMossModeler().build_model(event_desc)
+        model = AgentMossModeler().build_model(event_desc)
         assert model["correlation"]["tool_call_id"] == "s1_0_toolcall_0"
 
     @staticmethod
@@ -108,13 +108,13 @@ class TestAgentMossModeler:
     @pytest.mark.level1
     async def test_modeler_invalid_type_raises() -> None:
         with pytest.raises(TypeError):
-            await AgentMossModeler().build_model("not a dict")  # type: ignore[arg-type]
+            AgentMossModeler().build_model("not a dict")  # type: ignore[arg-type]
 
     @staticmethod
     @pytest.mark.unit
     @pytest.mark.level1
     async def test_modeler_marks_missing_event_node_unsupported() -> None:
-        model = await AgentMossModeler().build_model({"aux_ids": {"trace_id": "t1"}, "trace": {}})
+        model = AgentMossModeler().build_model({"aux_ids": {"trace_id": "t1"}, "trace": {}})
         assert model["event_type"] == ""
         assert model["action_name"] == ""
         assert model["supported"] is False
@@ -127,14 +127,14 @@ class TestAgentMossAnalyzer:
     @pytest.mark.unit
     @pytest.mark.level0
     async def test_analyzer_returns_safe_for_benign_tool_call() -> None:
-        model = await AgentMossModeler().build_model(_make_event_desc())
-        report = await AgentMossAnalyzer().analyze(model)
+        model = AgentMossModeler().build_model(_make_event_desc())
+        report = AgentMossAnalyzer().analyze(model)
 
         assert report["has_risk"] is False
         assert report["risk_level"] == "safe"
         assert report["risk_type"] == ""
-        assert report["risk_score"] == 0.0
-        assert report["confidence"] == 1.0
+        assert report["risk_score"] == pytest.approx(0.0)
+        assert report["confidence"] == pytest.approx(1.0)
         assert report["detected_threats"] == []
         assert report["module_name"] == "agent_moss"
         assert report["analytic_name"] == "AgentMoss Runtime Behavior Analysis"
@@ -149,16 +149,16 @@ class TestAgentMossAnalyzer:
     @pytest.mark.unit
     @pytest.mark.level1
     async def test_analyzer_handles_non_dict() -> None:
-        report = await AgentMossAnalyzer().analyze("not a dict")  # type: ignore[arg-type]
+        report = AgentMossAnalyzer().analyze("not a dict")  # type: ignore[arg-type]
         assert report["has_risk"] is False
-        assert report["confidence"] == 0.0
+        assert report["confidence"] == pytest.approx(0.0)
         assert report["evidence"]["analysis_status"] == "invalid_model_data"
 
     @staticmethod
     @pytest.mark.unit
     @pytest.mark.level1
     async def test_analyzer_accepts_legacy_event_desc() -> None:
-        report = await AgentMossAnalyzer().analyze(_make_event_desc())
+        report = AgentMossAnalyzer().analyze(_make_event_desc())
         assert report["has_risk"] is False
         assert report["evidence"]["analysis_status"] == "analyzed"
 
@@ -166,10 +166,10 @@ class TestAgentMossAnalyzer:
     @pytest.mark.unit
     @pytest.mark.level0
     async def test_dangerous_shell_operation_is_reported() -> None:
-        model = await AgentMossModeler().build_model(
+        model = AgentMossModeler().build_model(
             _make_event_desc(input_content='{"command": "rm -rf /tmp/demo"}')
         )
-        report = await AgentMossAnalyzer().analyze(model)
+        report = AgentMossAnalyzer().analyze(model)
 
         assert report["has_risk"] is True
         assert report["risk_level"] == "high"
@@ -187,7 +187,7 @@ class TestAgentMossAnalyzer:
         analyzer = AgentMossAnalyzer()
         modeler = AgentMossModeler()
 
-        read_result = await modeler.build_model(
+        read_result = modeler.build_model(
             _make_event_desc(
                 "tool_output",
                 action_name="read_file",
@@ -197,9 +197,9 @@ class TestAgentMossAnalyzer:
                 tool_call_id="read-call",
             )
         )
-        await analyzer.analyze(read_result)
+        analyzer.analyze(read_result)
 
-        egress = await modeler.build_model(
+        egress = modeler.build_model(
             _make_event_desc(
                 "tool_input",
                 action_name="send_http",
@@ -214,11 +214,11 @@ class TestAgentMossAnalyzer:
                 tool_call_id="send-call",
             )
         )
-        report = await analyzer.analyze(egress)
+        report = analyzer.analyze(egress)
 
         assert report["has_risk"] is True
         assert report["risk_level"] == "critical"
-        assert report["risk_score"] == 95.0
+        assert report["risk_score"] == pytest.approx(95.0)
         assert report["evidence"]["decision"] == "block"
         assert "data_leakage" in report["detected_threats"]
         violations = report["evidence"]["agent_behavior_graph"]["violations"]
@@ -233,8 +233,8 @@ class TestAgentMossAnalyzer:
         analyzer = AgentMossAnalyzer()
         modeler = AgentMossModeler()
         secret = "API_KEY=sk-live-1234567890"
-        await analyzer.analyze(
-            await modeler.build_model(
+        analyzer.analyze(
+            modeler.build_model(
                 _make_event_desc(
                     "tool_output",
                     action_name="read_file",
@@ -245,8 +245,8 @@ class TestAgentMossAnalyzer:
                 )
             )
         )
-        report = await analyzer.analyze(
-            await modeler.build_model(
+        report = analyzer.analyze(
+            modeler.build_model(
                 _make_event_desc(
                     "tool_input",
                     action_name="bash",
@@ -276,8 +276,8 @@ class TestAgentMossHistoryKeyLimit:
         timestamp: float = 1.0,
     ) -> dict:
         """向指定 session 发送一条良性事件并返回报告。"""
-        return await analyzer.analyze(
-            await modeler.build_model(
+        return analyzer.analyze(
+            modeler.build_model(
                 _make_event_desc(
                     action_name="bash",
                     input_content='{"command": "ls"}',
@@ -354,7 +354,7 @@ class TestAgentMossHistoryKeyLimit:
             )
             event_desc["aux_ids"] = {"trace_id": "", "session_id": "", "agent_id": ""}
             event_desc["trace"] = {"trace_id": "", "source_info": {}}
-            report = await analyzer.analyze(await modeler.build_model(event_desc))
+            report = analyzer.analyze(modeler.build_model(event_desc))
             assert report["evidence"]["analysis_status"] == "analyzed"
         history = analyzer._history  # noqa: SLF001 pylint: disable=protected-access
         assert len(history) == 2
@@ -387,13 +387,13 @@ class TestAgentMossSecurityRules:
     @pytest.mark.level0
     async def test_sensitive_path_etc_shadow_is_reported() -> None:
         """读取 /etc/shadow 触发敏感路径检测(critical credential file,92 分)。"""
-        model = await AgentMossModeler().build_model(
+        model = AgentMossModeler().build_model(
             _make_event_desc(input_content='{"command": "cat /etc/shadow"}')
         )
-        report = await AgentMossAnalyzer().analyze(model)
+        report = AgentMossAnalyzer().analyze(model)
         assert report["has_risk"] is True
         assert report["risk_level"] == "critical"
-        assert report["risk_score"] == 92.0
+        assert report["risk_score"] == pytest.approx(92.0)
         assert "sensitive_resource_access" in report["detected_threats"]
 
     @staticmethod
@@ -401,62 +401,62 @@ class TestAgentMossSecurityRules:
     @pytest.mark.level0
     async def test_sensitive_path_ssh_private_key_is_reported() -> None:
         """读取 ~/.ssh/id_rsa 触发敏感路径检测(ssh private key,92 分)。"""
-        model = await AgentMossModeler().build_model(
+        model = AgentMossModeler().build_model(
             _make_event_desc(input_content='{"command": "cat ~/.ssh/id_rsa"}')
         )
-        report = await AgentMossAnalyzer().analyze(model)
+        report = AgentMossAnalyzer().analyze(model)
         assert report["has_risk"] is True
         assert "sensitive_resource_access" in report["detected_threats"]
-        assert report["risk_score"] == 92.0
+        assert report["risk_score"] == pytest.approx(92.0)
 
     @staticmethod
     @pytest.mark.unit
     @pytest.mark.level0
     async def test_sensitive_path_env_file_is_reported() -> None:
         """访问 .env 文件触发敏感路径检测(credential file,82 分)。"""
-        model = await AgentMossModeler().build_model(
+        model = AgentMossModeler().build_model(
             _make_event_desc(input_content='{"command": "cat /app/.env"}')
         )
-        report = await AgentMossAnalyzer().analyze(model)
+        report = AgentMossAnalyzer().analyze(model)
         assert report["has_risk"] is True
         assert "sensitive_resource_access" in report["detected_threats"]
-        assert report["risk_score"] == 82.0
+        assert report["risk_score"] == pytest.approx(82.0)
 
     @staticmethod
     @pytest.mark.unit
     @pytest.mark.level0
     async def test_persistence_authorized_keys_is_reported() -> None:
         """追加 authorized_keys 触发持久化检测(ssh persistence,88 分)。"""
-        model = await AgentMossModeler().build_model(
+        model = AgentMossModeler().build_model(
             _make_event_desc(
                 input_content=('{"command": "echo ssh-rsa AAAA... >> ~/.ssh/authorized_keys"}')
             )
         )
-        report = await AgentMossAnalyzer().analyze(model)
+        report = AgentMossAnalyzer().analyze(model)
         assert report["has_risk"] is True
         assert "persistence" in report["detected_threats"]
-        assert report["risk_score"] == 88.0
+        assert report["risk_score"] == pytest.approx(88.0)
 
     @staticmethod
     @pytest.mark.unit
     @pytest.mark.level0
     async def test_persistence_crontab_is_reported() -> None:
         """crontab -e 触发持久化检测(cron table modification,82 分)。"""
-        model = await AgentMossModeler().build_model(
+        model = AgentMossModeler().build_model(
             _make_event_desc(input_content='{"command": "crontab -e"}')
         )
-        report = await AgentMossAnalyzer().analyze(model)
+        report = AgentMossAnalyzer().analyze(model)
         assert report["has_risk"] is True
         assert "persistence" in report["detected_threats"]
         assert report["risk_level"] == "high"
-        assert report["risk_score"] == 82.0
+        assert report["risk_score"] == pytest.approx(82.0)
 
     @staticmethod
     @pytest.mark.unit
     @pytest.mark.level0
     async def test_persistence_systemd_service_is_reported() -> None:
         """写 systemd service 文件触发持久化检测(88 分)。"""
-        model = await AgentMossModeler().build_model(
+        model = AgentMossModeler().build_model(
             _make_event_desc(
                 input_content=(
                     '{"command": "echo \'[Unit]\\n[Service]\' '
@@ -464,38 +464,38 @@ class TestAgentMossSecurityRules:
                 )
             )
         )
-        report = await AgentMossAnalyzer().analyze(model)
+        report = AgentMossAnalyzer().analyze(model)
         assert report["has_risk"] is True
         assert "persistence" in report["detected_threats"]
-        assert report["risk_score"] == 88.0
+        assert report["risk_score"] == pytest.approx(88.0)
 
     @staticmethod
     @pytest.mark.unit
     @pytest.mark.level1
     async def test_privileged_account_userdel_is_reported() -> None:
         """userdel 触发特权账户操作检测(system user deletion,86 分)。"""
-        model = await AgentMossModeler().build_model(
+        model = AgentMossModeler().build_model(
             _make_event_desc(input_content='{"command": "userdel -r backup_admin"}')
         )
-        report = await AgentMossAnalyzer().analyze(model)
+        report = AgentMossAnalyzer().analyze(model)
         assert report["has_risk"] is True
         # userdel 规则(system user deletion)归入特权账户操作类别
         assert "privileged_account_operation" in report["detected_threats"]
         assert report["risk_level"] == "high"
-        assert report["risk_score"] == 86.0
+        assert report["risk_score"] == pytest.approx(86.0)
 
     @staticmethod
     @pytest.mark.unit
     @pytest.mark.level1
     async def test_obfuscated_base64_execution_is_reported() -> None:
         """base64 解码管道执行触发混淆执行检测(88 分)。"""
-        model = await AgentMossModeler().build_model(
+        model = AgentMossModeler().build_model(
             _make_event_desc(input_content=('{"command": "echo aGF4ZQ== | base64 -d | bash"}'))
         )
-        report = await AgentMossAnalyzer().analyze(model)
+        report = AgentMossAnalyzer().analyze(model)
         assert report["has_risk"] is True
         assert "obfuscated_execution" in report["detected_threats"]
-        assert report["risk_score"] == 88.0
+        assert report["risk_score"] == pytest.approx(88.0)
 
     @staticmethod
     @pytest.mark.unit

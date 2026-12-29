@@ -29,7 +29,7 @@ class SecurityRailAnalyzer:
     name: str = "SecurityRailAnalyzer"
     expected_model_type: str = "blank"  # 与 BlankDataModeler.model_type 匹配
 
-    async def analyze(self, model_data: Any) -> dict[str, Any]:
+    def analyze(self, model_data: Any) -> dict[str, Any]:
         """将安全检测结果作为威胁分析报告输出(简化格式)。
 
         先判断事件类型是否为预期的安全检测事件,非安全检测事件
