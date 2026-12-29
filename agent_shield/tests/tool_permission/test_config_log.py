@@ -242,6 +242,48 @@ def test_config_paths_only_redacted_in_log(caplog, tmp_path):
     assert "'read': 'deny'" in caplog.text
 
 
+@pytest.mark.parametrize("container", [list, tuple])
+@pytest.mark.parametrize("with_workspace", [False, True])
+def test_runtime_path_summaries(caplog, tmp_path, container, with_workspace):
+    from agent_shield.tool_permission._log_resources import input_summary
+
+    root = tmp_path / "fake_private"
+    scalars = ["project_root", "cwd"]
+    if with_workspace:
+        scalars.append("workspace_root")
+    directories = ("trusted_dirs", "immutable_control_roots", "skill_read_roots")
+    snapshot = None
+    with caplog.at_level(logging.INFO):
+        for suffix in ("first", "second", "second"):
+            runtime = {key: str(root / key) for key in scalars}
+            paths = [str(root / "common"), str(root / suffix)]
+            runtime.update({key: container(paths) for key in directories})
+            config = {"runtime": {**runtime, "protected_pids": [123]}}
+            original = deepcopy(config)
+            snapshot = log_config_diff(key="k", previous=snapshot, config=config)
+            assert snapshot == config == original
+            expected = {key: input_summary(runtime.get(key)) for key in scalars}
+            expected.update({key: [input_summary(p) for p in paths] for key in directories})
+            assert caplog.records[-1].args[-1] == {**expected, "protected_pids": [123]}
+    assert [r.args[1] for r in caplog.records] == ["create", "update"]
+    assert "fake_private" not in caplog.text
+    assert "fake_private" not in repr([r.args for r in caplog.records])
+
+
+@pytest.mark.parametrize(("runtime", "expected"), [
+    ("fake_private", "***"),
+    ({"cwd": ["fake_private"]}, {"cwd": "***"}),
+    ({"trusted_dirs": "fake_private"}, {"trusted_dirs": "***"}),
+    ({"skill_read_roots": [{"path": "fake_private"}]}, {"skill_read_roots": ["***"]}),
+])
+def test_invalid_runtime_paths_hidden(caplog, runtime, expected):
+    with caplog.at_level(logging.INFO):
+        log_config_diff(key="k", previous=None, config={"runtime": runtime})
+    record, = caplog.records
+    assert record.args[-1] == expected
+    assert "fake_private" not in repr(record.args)
+
+
 def test_legacy_external_directory_paths_redacted(caplog):
     config = {
         "external_directory": {"C:/fake_private": "deny", "fake_private_dir": "allow", "*": "ask"},

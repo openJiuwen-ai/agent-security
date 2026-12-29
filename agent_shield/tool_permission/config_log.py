@@ -145,6 +145,23 @@ def _rule_summaries(value: Any) -> list | str:
     return summaries
 
 
+def _runtime_summary_for_log(value: Any) -> dict[str, Any] | str:
+    if not isinstance(value, Mapping):
+        return "***"
+    summary = dict(value)
+    for key in ("workspace_root", "project_root", "cwd"):
+        if key in value:
+            summary[key] = input_summary(value.get(key))
+    for key in ("trusted_dirs", "immutable_control_roots", "skill_read_roots"):
+        if key in value:
+            paths = value.get(key)
+            summary[key] = (
+                [input_summary(path) for path in paths]
+                if isinstance(paths, (list, tuple)) else "***"
+            )
+    return summary
+
+
 def _emit_field(*, key: str, op: FieldOp, field: str, value: Any = None) -> None:
     if field.startswith("approval_overrides."):
         field = "approval_overrides." + identifier(field.split(".", 1)[1])
@@ -162,8 +179,8 @@ def _emit_field(*, key: str, op: FieldOp, field: str, value: Any = None) -> None
             }
         elif value not in actions:
             value = "***"
-    elif field == "runtime" and isinstance(value, Mapping) and "workspace_root" in value:
-        value = {**value, "workspace_root": input_summary(value["workspace_root"])}
+    elif field == "runtime":
+        value = _runtime_summary_for_log(value)
     elif field == "file_guard" and isinstance(value, Mapping) and "paths" in value:
         paths = value["paths"]
         if isinstance(paths, list):
