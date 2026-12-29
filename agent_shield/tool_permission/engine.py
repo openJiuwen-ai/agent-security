@@ -619,7 +619,7 @@ class PermissionEngine:
                 literal = tiered.match_literal_policy(tool_name, tool_args)
 
         # Only opt in components that explicitly support both private hooks.
-        capture_ids = collect and tiered is not None and tiered._supports_approval_audit
+        capture_ids = collect and tiered is not None and tiered.supports_approval_audit
 
         # Whole-call short-circuit: original or unwrapped hits approval.
         if literal is None and tiered is not None:
@@ -809,14 +809,14 @@ class PermissionEngine:
         accepts_route = "route" in parameters or any(
             parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
         )
+        if not accepts_route:
+            return await evaluate(tool_name, tool_args)
         if (
-            _audit is not None and "_audit" in parameters and accepts_route
+            _audit is not None and "_audit" in parameters
             and isinstance(component, (FileGuardComponent, TieredPolicyComponent))
         ):
             return await evaluate(tool_name, tool_args, route=route, _audit=_audit)
-        if accepts_route:
-            return await evaluate(tool_name, tool_args, route=route)
-        return await evaluate(tool_name, tool_args)
+        return await evaluate(tool_name, tool_args, route=route)
 
     def update_config(self, config: Mapping[str, Any]) -> None:
         """Replace the configuration; on any error the old one stays active."""

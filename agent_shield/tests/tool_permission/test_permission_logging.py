@@ -246,7 +246,7 @@ async def test_file_audit_reuses_actual_access_and_first_grant(
         "runtime": {"workspace_root": str(tmp_path / "workspace")},
         "file_guard": {"enabled": True, "defaults": {"read": level}},
         "package_builtin_rules": False,
-        "approval_overrides": [rules[k] for k in order],
+        "approval_overrides": [rules.get(key) for key in order],
     }
     if order:
         engine = RuntimeEngine(config, workspace_root=tmp_path / "workspace")
@@ -362,7 +362,7 @@ async def test_nested_file_and_meta_envelope_hide_raw_values(monkeypatch, caplog
     from agent_shield.tool_permission import meta_tools
     from agent_shield.tool_permission.fileguard import file_tool_specs as specs
 
-    monkeypatch.setattr(specs, "_FILE_TOOL_REGISTRY", dict(specs._FILE_TOOL_REGISTRY))
+    monkeypatch.setattr(specs, "_FILE_TOOL_REGISTRY", {})
     specs.register_file_tool(specs.FileToolSpec("doc", "payload.file", "read"))
     monkeypatch.setattr(meta_tools, "_extractors", {})
     calls = []

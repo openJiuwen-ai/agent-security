@@ -367,7 +367,7 @@ class TieredPolicyComponent:
         self._approval_overrides = prepared_overrides
 
     @cached_property
-    def _supports_approval_audit(self) -> bool:
+    def supports_approval_audit(self) -> bool:
         return all(
             "_audit" in inspect.signature(hook).parameters
             for hook in (self.match_approval, self._approval)

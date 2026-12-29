@@ -431,10 +431,11 @@ async def test_program_decision_log_protects_host_details(tmp_path, caplog, monk
     exe = str(tmp_path / "fake_private" / name)
     subject = {"kind": "program", "exe": exe, "argv": [], "cwd": str(tmp_path)}
     try:
-        engine, _ = execution._policy()
+        execution.job = SimpleNamespace(contains=lambda pid: pid == 123, close=lambda: None)
         with caplog.at_level("INFO", logger=bridge.__name__):
-            result = await execution._evaluate_resource(engine, subject)
-        assert result is host and result.reason == "fake_private host reason"
+            assert not await execution.check_resource(123, subject)
+        execution.program_decision.assert_awaited_once_with(subject, local)
+        assert host.reason == "fake_private host reason"
         record, = [r for r in caplog.records if r.msg.startswith("DLL Guard program decision")]
         line = record.getMessage()
         assert "fake_private" not in repr(record.args) and "sk-fake_secret" not in line

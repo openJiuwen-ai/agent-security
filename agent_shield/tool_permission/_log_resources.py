@@ -65,9 +65,9 @@ def target_summary(subject: dict, scope: str) -> dict:
             raise ValueError("Invalid domain")
         normalize_host(subject["domain"])
         port = subject["port"]
-        if subject["scheme"] not in ("http", "https") or (
-            port is not None and (type(port) is not int or not 0 < port <= 65535)
-        ):
+        if subject["scheme"] not in ("http", "https"):
+            raise ValueError("Invalid domain scheme")
+        if port is not None and (type(port) is not int or not 0 < port <= 65535):
             raise ValueError("Invalid domain scope")
         target = [subject["scheme"], subject["domain"], port]
     elif scope == "exact" and kind in ("command", "program", "url", "arguments"):
