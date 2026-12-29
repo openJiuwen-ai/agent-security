@@ -16,6 +16,7 @@ from .netguard.url_safety import normalize_host, parse_url
 from .routing import is_network_tool
 
 _KEY = secrets.token_bytes(32)
+_MAX_FILE_REFS = 16
 
 
 def reference(kind: str, value: object) -> str:
@@ -31,15 +32,19 @@ def identifier(value: str) -> str:
     return "ref:" + reference("id", value)
 
 
+def _validate_access(path, action) -> None:
+    if not _text(path) or action not in ("read", "write", "exec", "delete"):
+        raise ValueError("Invalid file access")
+
+
 def file_refs(accesses) -> list[dict[str, str]]:
     from .runtime.grants import _exact_subject
 
-    if not 0 < len(accesses) <= 16:
+    if not 0 < len(accesses) <= _MAX_FILE_REFS:
         raise ValueError("Invalid access count")
     refs = []
     for path, action in _exact_subject({"kind": "file", "accesses": accesses})["accesses"]:
-        if not _text(path) or action not in ("read", "write", "exec", "delete"):
-            raise ValueError("Invalid file access")
+        _validate_access(path, action)
         refs.append({"action": action, "ref": reference("file", path)})
     return refs
 
@@ -68,14 +73,20 @@ def target_summary(subject: dict, scope: str) -> dict:
     kind = subject["kind"]
     summary = {"scope": scope, "resource_kind": kind}
     if kind == "file" and scope in ("exact", "parent"):
-        if not isinstance(subject["accesses"], list) or not all(
+        accesses = subject.get("accesses")
+        if not isinstance(accesses, list) or not all(
             isinstance(pair, list) and len(pair) == 2 and isinstance(pair[0], str)
-            for pair in subject["accesses"]
+            for pair in accesses
         ):
             raise ValueError("Invalid access list")
         if LINKED_FILE_IDENTITIES in subject:
-            summary["linked_identity_ref"] = _linked_identity_ref(subject.get(LINKED_FILE_IDENTITIES))
-        return {**summary, "resources": file_refs(subject["accesses"])}
+            linked = subject.get(LINKED_FILE_IDENTITIES)
+            summary["linked_identity_ref"] = _linked_identity_ref(linked)
+            if len(accesses) > _MAX_FILE_REFS:
+                for path, action in accesses:
+                    _validate_access(path, action)
+                return {**summary, "resource_count": len(accesses), "resources": "***"}
+        return {**summary, "resources": file_refs(accesses)}
     if kind == "url" and scope == "domain":
         if not isinstance(subject["domain"], str) or not subject["domain"]:
             raise ValueError("Invalid domain")
@@ -113,6 +124,7 @@ def decision_details(evidence: list[dict]) -> list[dict]:
     for item in evidence:
         index = "subcommand" if "subcommand" in item else "candidate"
         entry = {index: item[index]}
+        # Only reviewed static NetGuard categories may reach the log.
         rejection = item.get("connection_rejection")
         if rejection in ("metadata_host_not_allowed", "http_not_allowed", "address_not_allowed"):
             entry["connection_rejection"] = rejection
