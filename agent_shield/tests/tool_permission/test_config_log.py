@@ -263,3 +263,40 @@ def test_invalid_external_directory_hidden(caplog, value):
     with caplog.at_level(logging.INFO):
         assert log_config_diff(key="k", previous=None, config=config) == config
     assert "field=external_directory value=***" in caplog.text
+
+
+def test_linked_identity_audit(caplog):
+    import json
+
+    from agent_shield.tool_permission.runtime.grants import LINKED_FILE_IDENTITIES
+
+    path = "fake_private.txt"
+    identity = [8234156, "fake_original", [path, "fake_alias"]]
+    variants = [
+        identity, [8234156, "fake_replacement", identity[2]],
+        [8234157, *identity[1:]], [*identity[:2], [path, "fake_other"]],
+    ]
+    snapshot = None
+    with caplog.at_level(logging.INFO, logger="agent_shield.tool_permission.config_log"):
+        for key in [None, *variants, identity, identity, ["fake_invalid"]]:
+            subject = {"kind": "file", "accesses": [[path, "write"]]}
+            if key is not None:
+                subject[LINKED_FILE_IDENTITIES] = {path: key}
+            rule = {
+                "id": "demo", "tools": ["write_file"], "action": "allow",
+                "match_type": "exact_operation",
+                "pattern": json.dumps({"subject": subject, "scope": "exact"}),
+            }
+            snapshot = log_config_diff(
+                key="k", previous=snapshot, config={"approval_overrides": [rule]},
+            )
+    values = [
+        r.args[-1] for r in caplog.records if "field=approval_overrides.demo" in r.getMessage()
+    ]
+    assert "fake_" not in repr([r.args for r in caplog.records])
+    assert "[823415" not in caplog.text
+    assert len(values) == 7 and values[-1] == "***"
+    assert "linked_identity_ref" not in values[0]
+    assert all(v.get("resources") == values[0].get("resources") for v in values[1:-1])
+    refs = [v.get("linked_identity_ref") for v in values[1:-1]]
+    assert all(refs) and len(set(refs)) == 4 and refs[0] == refs[-1]

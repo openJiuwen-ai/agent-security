@@ -48,8 +48,22 @@ def _text(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def _linked_identity_ref(linked: object) -> str:
+    if not isinstance(linked, dict) or not linked:
+        raise ValueError("Invalid linked file identities")
+    for path, key in linked.items():
+        if not _text(path) or not isinstance(key, list) or len(key) != 3:
+            raise ValueError("Invalid linked file key")
+        volume, file_id, aliases = key
+        if type(volume) is not int or not _text(file_id):
+            raise ValueError("Invalid linked file identity")
+        if not isinstance(aliases, list) or not aliases or not all(map(_text, aliases)):
+            raise ValueError("Invalid linked file aliases")
+    return reference("linked_file_identities", linked)
+
+
 def target_summary(subject: dict, scope: str) -> dict:
-    from .runtime.grants import _exact_subject
+    from .runtime.grants import LINKED_FILE_IDENTITIES, _exact_subject
 
     kind = subject["kind"]
     summary = {"scope": scope, "resource_kind": kind}
@@ -59,6 +73,8 @@ def target_summary(subject: dict, scope: str) -> dict:
             for pair in subject["accesses"]
         ):
             raise ValueError("Invalid access list")
+        if LINKED_FILE_IDENTITIES in subject:
+            summary["linked_identity_ref"] = _linked_identity_ref(subject.get(LINKED_FILE_IDENTITIES))
         return {**summary, "resources": file_refs(subject["accesses"])}
     if kind == "url" and scope == "domain":
         if not isinstance(subject["domain"], str) or not subject["domain"]:
@@ -97,6 +113,9 @@ def decision_details(evidence: list[dict]) -> list[dict]:
     for item in evidence:
         index = "subcommand" if "subcommand" in item else "candidate"
         entry = {index: item[index]}
+        rejection = item.get("connection_rejection")
+        if rejection in ("metadata_host_not_allowed", "http_not_allowed", "address_not_allowed"):
+            entry["connection_rejection"] = rejection
         if "legacy_rule" in item:
             entry["legacy_rule"] = rule_for_log(item["legacy_rule"])
         ids = [

@@ -813,7 +813,7 @@ class PermissionEngine:
             return await evaluate(tool_name, tool_args)
         if (
             _audit is not None and "_audit" in parameters
-            and isinstance(component, (FileGuardComponent, TieredPolicyComponent))
+            and isinstance(component, (FileGuardComponent, NetGuardComponent, TieredPolicyComponent))
         ):
             return await evaluate(tool_name, tool_args, route=route, _audit=_audit)
         return await evaluate(tool_name, tool_args, route=route)

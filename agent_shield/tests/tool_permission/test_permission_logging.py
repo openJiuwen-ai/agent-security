@@ -487,3 +487,35 @@ async def test_rule_id_stays_opaque_in_decision_logs(caplog, rule_id):
         assert identifier(rule_id) in line
     assert rule_id not in line
     assert rule_id not in repr([r.args for r in caplog.records])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scheme,host,ip,action,reason", [
+    ("https", "example.com", "127.0.0.1", "allow", "address_not_allowed"),
+    ("http", "example.com", "8.8.8.8", "allow", "http_not_allowed"),
+    ("https", "metadata.google.internal", "8.8.8.8", "allow", "metadata_host_not_allowed"),
+    ("https", "example.com", "8.8.8.8", "deny", None),
+    ("https", "example.com", "8.8.8.8", "allow", None),
+])
+async def test_connection_audit(caplog, scheme, host, ip, action, reason):
+    engine = PermissionEngine({
+        "package_builtin_rules": False,
+        "net_guard": {"enabled": True, "urls": {host: action}},
+    })
+    args = {
+        "url": f"{scheme}://{host}/fake_private",
+        "connect_address": ip, "resolved_addresses": [ip],
+    }
+    with caplog.at_level(logging.WARNING, logger=ENGINE_LOGGER):
+        expected = await engine.check_permission("network_connect", args)
+    with caplog.at_level(logging.INFO, logger=ENGINE_LOGGER):
+        result = await engine.check_permission("network_connect", args)
+    assert result == expected
+    assert result.permission.value == ("deny" if reason else action)
+    line, = _decisions(caplog)
+    assert host not in line and "fake_private" not in line
+    reasons = [
+        item.get("connection_rejection") for item in _audit_details(line)
+        if "connection_rejection" in item
+    ]
+    assert reasons == ([reason] if reason else [])
