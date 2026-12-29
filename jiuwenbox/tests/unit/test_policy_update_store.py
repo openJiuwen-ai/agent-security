@@ -378,3 +378,37 @@ def test_sandbox_manager_loads_merged_update_policy_on_init(tmp_path):
     assert mgr.policy.cgroup.memory_max == 268435456
     assert mgr.policy.cgroup.pids_max == 32
     assert mgr.policy.process.run_as_user == "sandbox"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["base", "snapshot"])
+async def test_agentos_restart_source_keeps_runtime_updates(tmp_path, monkeypatch, source):
+    from jiuwenbox.server.sandbox_manager import SandboxManager
+
+    monkeypatch.setenv("JIUWENBOX_RUNTIME_PROFILE", "agentos")
+    monkeypatch.setenv("JIUWENBOX_POLICY_STARTUP_SOURCE", source)
+    base = tmp_path / "base.yaml"
+    base.write_text("name: deployed\n", encoding="utf-8")
+    path = tmp_path / "update_policy.yaml"
+    store = PolicyUpdateStore(path)
+    store.save(SecurityPolicy(name="saved"))
+    manager = SandboxManager(
+        policy_path=base, update_policy_path=path, state_dir=tmp_path / "sandboxes",
+    )
+    assert manager.policy.name == ("deployed" if source == "base" else "saved")
+    assert store.load().name == "saved"
+    await manager.update_all_policies(
+        {"cgroup": {"pids_max": 32}}, update_default_policy=True, update_existing_sandboxes=False,
+    )
+    assert manager.policy.cgroup.pids_max == store.load().cgroup.pids_max == 32
+
+
+def test_base_startup_does_not_parse_stale_snapshot(tmp_path, monkeypatch):
+    store = PolicyUpdateStore(tmp_path / "update_policy.yaml")
+    store.path.write_text("updates: []\n", encoding="utf-8")
+    base = SecurityPolicy(name="base")
+    monkeypatch.setenv("JIUWENBOX_POLICY_STARTUP_SOURCE", "base")
+    assert store.resolve(base) is base
+    monkeypatch.setenv("JIUWENBOX_POLICY_STARTUP_SOURCE", "typo")
+    with pytest.raises(ValueError, match="JIUWENBOX_POLICY_STARTUP_SOURCE"):
+        store.resolve(base)

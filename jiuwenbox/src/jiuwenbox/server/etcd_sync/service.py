@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import ssl
+from functools import partial
 from typing import Any
 
 from jiuwenbox.models.sandbox import PolicyMode
@@ -20,8 +22,10 @@ from jiuwenbox.server.etcd_sync import (
     ETCD_ENDPOINTS_ENV,
 )
 from jiuwenbox.server.etcd_sync.client import (
+    EtcdJsonClient,
     FetchResult,
     PolicySyncClient,
+    etcd_tls_from_env,
     parse_etcd_endpoints,
 )
 
@@ -42,8 +46,10 @@ class PolicySyncService:
         etcd_endpoints: list[str],
         key: str = CONFIG_SYNC_KEY,
         client: PolicySyncClient | None = None,
+        ssl_context: ssl.SSLContext | None = None,
     ) -> None:
         self._manager = manager
+        self._ssl_context = ssl_context
         self._endpoints = parse_etcd_endpoints(etcd_endpoints)
         self._key = (key or "").strip() or CONFIG_SYNC_KEY
         self._client = client
@@ -58,6 +64,7 @@ class PolicySyncService:
         raw_key = (os.environ.get(ETCD_CONFIG_KEY_ENV) or "").strip()
         return cls(
             manager,
+            ssl_context=etcd_tls_from_env(endpoints),
             etcd_endpoints=endpoints,
             key=raw_key or CONFIG_SYNC_KEY,
         )
@@ -91,6 +98,7 @@ class PolicySyncService:
         client = self._client or PolicySyncClient(
             etcd_endpoints=self._endpoints,
             key=self._key,
+            etcd_client_factory=partial(EtcdJsonClient, ssl_context=self._ssl_context),
         )
         self._client = client
         self._task = asyncio.create_task(

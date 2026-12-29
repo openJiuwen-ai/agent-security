@@ -955,7 +955,7 @@ print(resp.json())
 
 接口：`GET /api/v1/policies`
 
-用途：返回服务端当前默认 `SecurityPolicy`（JSON）。新沙箱在请求未带 `policy`、或 `policy_mode=append` 时，以此为基准合并。内容来自启动时加载的 YAML（存在 `update_policy.yaml` 时用它），以及之后 `PUT /api/v1/policies` 且 `update_default_policy=true` 的结果。
+用途：返回服务端当前默认 `SecurityPolicy`（JSON）。新沙箱在请求未带 `policy`、或 `policy_mode=append` 时，以此为基准合并。内容来自启动时加载的 YAML（启用持久化时默认恢复已有的 `update_policy.yaml`，设置 `JIUWENBOX_POLICY_STARTUP_SOURCE=base` 可忽略旧快照），以及之后 `PUT /api/v1/policies` 且 `update_default_policy=true` 的结果。
 
 Python 请求示例：
 
@@ -1462,7 +1462,7 @@ print(resp.json())
 
 接口：`DELETE /api/v1/proxies/{proxy_name}`
 
-用途：删除代理路由。
+用途：删除代理路由，并断开该路由的连接。删除最后一条路由后停止监听，保留配置的地址与端口，可通过 API 重新创建路由。新建路由需要显式启动。
 
 Python 请求示例：
 
@@ -1543,7 +1543,7 @@ print(resp.json())
 
 接口：`PUT /api/v1/proxies/{proxy_name}`
 
-用途：更新代理路由目标。
+用途：更新代理路由目标。保留原路径前缀和启停状态，断开该路由的旧连接并清除其 TLS 缓存。其他路由的连接保持不变。
 
 请求字段与创建代理相同，但 `path_prefix` 仅用于构造请求体，服务端会保留原有路由名对应的前缀。
 

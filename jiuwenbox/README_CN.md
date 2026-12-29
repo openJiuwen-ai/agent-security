@@ -313,7 +313,9 @@ UDS 相关环境变量：
 | `JIUWENBOX_POLICY_PATH` | _未设置_ | 启动时加载的 policy 文件路径；未设置时使用包内 `configs/default-policy.yaml`。文件不存在时的行为见 [`加载失败时的行为`](#加载失败时的行为)。 |
 | `JIUWENBOX_POLICY_STRICT` | _未设置_ | 设为 `1` / `true` / `yes` / `on` 时，policy 文件不存在会让服务启动失败（`PolicyFileMissingError`），而不是静默降级到代码默认值。对路径的所有来源都生效——`JIUWENBOX_POLICY_PATH`、包内自带文件、显式传入的路径——因此接口报告的 `strict` 与实际行为始终一致。 |
 | `JIUWENBOX_LISTEN` | `http://0.0.0.0:8321` | 管理 API 监听 URI；接受 `http://host:port` 或 `unix:///abs/socket/path`。 |
-| `JIUWENBOX_UDS_MODE` | `0666` | UDS socket 文件权限 (八进制字符串)。Docker 场景下宿主与容器内 uvicorn uid 通常不同，默认放开；多租户 / 强隔离场景建议显式 `JIUWENBOX_UDS_MODE=0660` 并 `docker run --user $(id -u):$(id -g)` 收紧。 |
+| `JIUWENBOX_UDS_MODE` | `0600` | 启动器在监听前设置 Unix socket 权限。跨 UID 访问须显式配置，例如使用共享组和 `0660`，并确保父目录可遍历。 |
+| `JIUWENBOX_POLICY_STARTUP_SOURCE` | `snapshot` | 启用策略持久化时默认恢复已有的 `update_policy.yaml`。设为 `base` 可在重启时忽略快照，从指定或内置的 YAML 开始。两种模式都允许后续更新和保存。 |
+| `JIUWENBOX_ETCD_TLS_CA`、`JIUWENBOX_ETCD_TLS_CERT`、`JIUWENBOX_ETCD_TLS_KEY` | 未设置 | AgentOS 通过 `JIUWENBOX_ETCD_ENDPOINTS` 同步策略时，可同时指定 CA、客户端证书和私钥的 PEM 文件路径，所有端点须为 HTTPS。三项均不设置时保持原有 HTTP 或单向 HTTPS 行为。 |
 | `JIUWENBOX_UDS_HOST_DIR` | `/tmp/jiuwenbox-sock` | `run_docker.sh` 把宿主 socket 目录挂载到容器内的位置。 |
 | `JIUWENBOX_UDS_CONTAINER_DIR` | `/run/jiuwenbox` | 容器内挂载点，必须与 `JIUWENBOX_LISTEN` 里 socket 路径所在的目录一致。 |
 

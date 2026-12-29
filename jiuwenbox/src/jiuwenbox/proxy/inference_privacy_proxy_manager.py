@@ -492,18 +492,6 @@ class InferencePrivacyProxyManager:
             if route_idx is None:
                 raise ValueError(f"Proxy '{name}' not found")
 
-            was_running = global_instance.state == ProxyState.RUNNING
-
-            if was_running:
-                global_instance.state = ProxyState.STOPPING
-                global_instance.add_log("Stopping proxy for route update...")
-                try:
-                    if global_instance.proxy:
-                        await global_instance.proxy.stop()
-                        global_instance.proxy = None
-                except Exception as e:
-                    global_instance.add_log(f"Failed to stop for update: {e}")
-
             if config.routes:
                 new_route = config.routes[0]
                 submitted_key = new_route.api_key
@@ -523,26 +511,16 @@ class InferencePrivacyProxyManager:
                 global_instance.config.routes[route_idx] = updated_route
                 global_instance.add_log(f"Route updated: {old_path_prefix} -> {updated_route.target_endpoint}")
 
-            if was_running:
-                global_instance.state = ProxyState.STARTING
-                global_instance.add_log("Restarting proxy with updated route...")
-                try:
-                    proxy = InferencePrivacyProxy(global_instance.config, log_callback=global_instance.add_log)
-                    await proxy.start()
-                    global_instance.proxy = proxy
-                    global_instance.state = ProxyState.RUNNING
-                    global_instance.started_at = datetime.now(timezone.utc)
-                    global_instance.add_log("Proxy restarted successfully")
-                except Exception as e:
-                    global_instance.state = ProxyState.ERROR
-                    global_instance.error_message = str(e)
-                    global_instance.add_log(f"Failed to restart: {e}")
+                # The listener shares config. Only the replaced route's TLS
+                # context and open tunnels still refer to the old upstream.
+                if global_instance.proxy is not None:
+                    global_instance.proxy.reset_route(old_path_prefix)
 
             logger.info("Updated route '%s'", name)
 
             return {
                 "name": name,
-                "state": global_instance.state.value,
+                "state": global_instance.get_route_state(name).value,
                 "started_at": global_instance.started_at.isoformat() if global_instance.started_at else None,
                 "error_message": global_instance.error_message,
             }
@@ -584,15 +562,19 @@ class InferencePrivacyProxyManager:
                         f"Failed to stop global proxy during route deletion: {e}"
                     )
                     logger.error("Error stopping proxy during delete: %s", e)
-                else:
-                    global_instance.proxy = None
-                    global_instance.state = ProxyState.STOPPED
-                    global_instance.started_at = None
+                    if global_instance.config.routes:
+                        # A remaining route still owns the failed proxy.
+                        return {"name": name, "deleted": True}
+                    # No route remains through which the operator could stop it.
+                    # Release the listener before accepting a new first route.
+                    global_instance.proxy.abort()
+                global_instance.proxy = None
+                global_instance.state = ProxyState.STOPPED
+                global_instance.started_at = None
+                global_instance.error_message = None
 
-            if len(global_instance.config.routes) == 0 and global_instance.proxy is None:
-                del self._proxies["default"]
-                logger.info("Deleted global proxy (no routes remaining)")
-
+            # Keep the configured listener address so the API can add a new
+            # first route without requiring a service restart.
             return {"name": name, "deleted": True}
 
     async def get_proxy_logs(self, name: str, lines: int | None = None) -> dict[str, Any]:
@@ -664,7 +646,6 @@ class InferencePrivacyProxyManager:
                 )
             else:
                 logger.info("No routes configured")
-            return
 
         try:
             config = InferencePrivacyProxyConfig(
@@ -674,6 +655,8 @@ class InferencePrivacyProxyManager:
             )
 
             await self.create_proxy("default", config)
+            if not routes:
+                return
 
             route_names = [r.path_prefix.lstrip("/").replace("/", "-") or "default" for r in routes]
             for route_name in route_names:

@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 
 PLACEHOLDER = "<placeholder>"
 HEADER_READ_TIMEOUT_SECONDS = 10.0
+STOP_DRAIN_TIMEOUT_SECONDS = 1.0
 
 
 def _prefix_matches_path(prefix: str, path: str) -> bool:
@@ -121,6 +122,19 @@ class InferencePrivacyProxyConfig:
     routes: list[ProxyRoute] = field(default_factory=list)
 
 
+@dataclass
+class _Tunnel:
+    client: asyncio.StreamWriter
+    prefix: str | None = None
+    upstream: asyncio.StreamWriter | None = None
+    cancel_handle: asyncio.TimerHandle | None = None
+
+    def abort(self) -> None:
+        self.client.transport.abort()
+        if self.upstream is not None:
+            self.upstream.transport.abort()
+
+
 class InferencePrivacyProxy:
     def __init__(
         self,
@@ -129,7 +143,7 @@ class InferencePrivacyProxy:
     ) -> None:
         self.config = config
         self._server: asyncio.Server | None = None
-        self._serve_task: asyncio.Task[None] | None = None
+        self._connections: dict[asyncio.Task, _Tunnel] = {}
         self._running = False
         self._log_callback = log_callback
         self._ssl_contexts: dict[str, ssl.SSLContext] = {}
@@ -155,7 +169,23 @@ class InferencePrivacyProxy:
         """Disable a route (requests will return 404)."""
         normalized = path_prefix.rstrip("/")
         self._enabled_routes.discard(normalized)
+        self.reset_route(normalized)
         self._log(f"Route '{normalized}' disabled")
+
+    def reset_route(self, path_prefix: str) -> None:
+        """Retire tunnels bound to old credentials without touching sibling routes."""
+        path_prefix = path_prefix.rstrip("/")
+        self._ssl_contexts.pop(path_prefix, None)
+        for task, tunnel in list(self._connections.items()):
+            if tunnel.prefix == path_prefix:
+                tunnel.abort()
+                if tunnel.upstream is not None:
+                    task.cancel()
+                elif tunnel.cancel_handle is None:
+                    # Allow an in-flight connect to return its writer for cleanup.
+                    tunnel.cancel_handle = asyncio.get_running_loop().call_later(
+                        STOP_DRAIN_TIMEOUT_SECONDS, task.cancel
+                    )
 
     def is_route_enabled(self, path_prefix: str) -> bool:
         """Check if a route is enabled."""
@@ -321,10 +351,16 @@ class InferencePrivacyProxy:
         client_reader: asyncio.StreamReader,
         client_writer: asyncio.StreamWriter,
     ) -> None:
+        if not self._running:
+            client_writer.close()
+            return
         conn_id = id(client_writer)
         peer_addr = client_writer.get_extra_info('peername')
         self._log(f"[{conn_id}] New HTTP connection from {peer_addr or 'unknown'}")
 
+        handler = asyncio.current_task()
+        tunnel = _Tunnel(client_writer)
+        self._connections[handler] = tunnel
         target_writer: asyncio.StreamWriter | None = None
         try:
             request_data = b""
@@ -395,6 +431,7 @@ class InferencePrivacyProxy:
 
             self._log(f"[{conn_id}] Route '{route.path_prefix}' matched for {method} {original_path}")
 
+            tunnel.prefix = route.path_prefix
             new_path = self._rewrite_path(original_path, route)
             new_request_line = f"{method} {new_path} {version}"
             
@@ -421,6 +458,10 @@ class InferencePrivacyProxy:
             )
             self._log(f"[{conn_id}] Connected to {route.target_host}:{route.target_port}")
 
+            tunnel.upstream = target_writer
+            if client_writer.is_closing():
+                self._log(f"[{conn_id}] route was updated while connecting")
+                return
             target_writer.write(new_request)
             await target_writer.drain()
 
@@ -453,20 +494,8 @@ class InferencePrivacyProxy:
                 except Exception as exc:
                     logger.debug("[%s] Response forwarding stopped: %s", conn_id, exc)
 
-            request_task = asyncio.create_task(forward_remaining_request())
-            response_task = asyncio.create_task(forward_response())
-
-            _, pending = await asyncio.wait(
-                [request_task, response_task],
-                return_when=asyncio.ALL_COMPLETED,
-            )
-
-            for task in pending:
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    logger.debug("[%s] Cancelled pending proxy task", conn_id)
+            # Cancelling the handler must also cancel both forwarding tasks.
+            await asyncio.gather(forward_remaining_request(), forward_response())
             self._log(f"[{conn_id}] Complete: {request_bytes} bytes sent, {response_bytes} bytes received")
 
         except Exception as e:
@@ -487,6 +516,9 @@ class InferencePrivacyProxy:
             except Exception as exc:
                 logger.debug("[%s] Failed to send error response: %s", conn_id, exc)
         finally:
+            if tunnel.cancel_handle is not None:
+                tunnel.cancel_handle.cancel()
+            self._connections.pop(handler, None)
             self._log(f"[{conn_id}] Connection closed")
             # 先对两端都发起 close()，再分别等待收尾。
             # 如果先 await 一端的 wait_closed() 再关另一端，
@@ -514,40 +546,39 @@ class InferencePrivacyProxy:
         if self._running:
             return
 
-        self._running = True
-
         self._server = await asyncio.start_server(
             self._handle_connection,
             self.config.listen_host,
             self.config.listen_port,
         )
 
+        self._running = True
         addr = self._server.sockets[0].getsockname()
         routes_info = ", ".join(f"{r.path_prefix}->{r.target_endpoint}" for r in self.config.routes)
         self._log(f"HTTP proxy listening on {addr[0]}:{addr[1]} with routes: {routes_info}")
 
-        async def serve():
-            while self._running:
-                await asyncio.sleep(1)
-
-        self._serve_task = asyncio.create_task(serve())
+    def abort(self) -> None:
+        """Stop accepting connections and cut all tunnels, including idle clients."""
+        self._running = False
+        if self._server is not None:
+            self._server.close()
+        for task, tunnel in list(self._connections.items()):
+            tunnel.abort()
+            task.cancel()
 
     async def stop(self) -> None:
         if not self._running:
             return
 
-        self._running = False
-
-        if self._server:
-            self._server.close()
-            await self._server.wait_closed()
-
-        if self._serve_task:
-            self._serve_task.cancel()
-            try:
-                await self._serve_task
-            except asyncio.CancelledError:
-                logger.debug("Proxy serve task cancelled")
-            self._serve_task = None
+        # Python 3.12 wait_closed() also waits for accepted clients.
+        self.abort()
+        tasks = set(self._connections)
+        try:
+            async with asyncio.timeout(STOP_DRAIN_TIMEOUT_SECONDS):
+                await self._server.wait_closed()
+                if tasks:
+                    await asyncio.wait(tasks)
+        except TimeoutError:
+            logger.warning("Timed out waiting for HTTP proxy connections to close")
 
         self._log("HTTP proxy stopped")

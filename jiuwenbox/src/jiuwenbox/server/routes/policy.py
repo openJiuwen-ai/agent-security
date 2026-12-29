@@ -51,7 +51,7 @@ async def get_default_policy():
     """Return the default policy new sandboxes inherit.
 
     This is the in-memory ``SandboxManager.policy`` -- i.e. the YAML loaded at
-    startup (or ``update_policy.yaml`` when present), plus any
+    startup (including a restored snapshot when enabled), plus any
     ``PUT /policies`` update that passed ``update_default_policy: true``.
     Sandboxes created without a ``policy`` body (or with ``policy_mode: append``)
     are resolved against it.

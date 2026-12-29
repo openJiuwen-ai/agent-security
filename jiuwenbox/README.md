@@ -338,7 +338,9 @@ UDS-related env vars:
 | `JIUWENBOX_POLICY_PATH` | _unset_ | Policy file loaded at startup; unset means the bundled `configs/default-policy.yaml`. See [`Behaviour When The Policy File Is Missing`](#behaviour-when-the-policy-file-is-missing) for the missing-file cases. |
 | `JIUWENBOX_POLICY_STRICT` | _unset_ | When `1` / `true` / `yes` / `on`, a policy file that does not exist aborts startup (`PolicyFileMissingError`) instead of silently degrading to code defaults. Applies to every source of the path — `JIUWENBOX_POLICY_PATH`, the bundled package data, or an explicit path — so the reported `strict` flag and the enforced behaviour always agree. |
 | `JIUWENBOX_LISTEN` | `http://<HTTP_IP_ADDRESS>:<PORT>` | Management API listen URI; accepts `http://host:port` or `unix:///abs/socket/path`. |
-| `JIUWENBOX_UDS_MODE` | `0666` | UDS socket file permissions (octal string). The Docker default is permissive so a non-root host user can connect; for multi-tenant / hardened deployments set `0660` and pass `docker run --user $(id -u):$(id -g)`. |
+| `JIUWENBOX_UDS_MODE` | `0600` | The launcher applies this octal mode before listening. For cross-UID access, configure a shared group, directory traversal and an explicit mode such as `0660`. |
+| `JIUWENBOX_POLICY_STARTUP_SOURCE` | `snapshot` | With policy persistence enabled, restore an existing `update_policy.yaml` at startup. Use `base` to ignore it and start from the configured or bundled YAML. Both modes persist subsequent updates. |
+| `JIUWENBOX_ETCD_TLS_CA`, `JIUWENBOX_ETCD_TLS_CERT`, `JIUWENBOX_ETCD_TLS_KEY` | unset | For AgentOS policy sync, supply all three PEM file paths (CA, client certificate and private key) with HTTPS-only `JIUWENBOX_ETCD_ENDPOINTS`. Leaving all three unset preserves HTTP or server-authenticated HTTPS. |
 | `JIUWENBOX_UDS_HOST_DIR` | `/tmp/jiuwenbox-sock` | Host directory bind-mounted by `run_docker.sh` to expose the socket. |
 | `JIUWENBOX_UDS_CONTAINER_DIR` | `/run/jiuwenbox` | Container-side mount point; must match the directory in `JIUWENBOX_LISTEN`'s socket path. |
 

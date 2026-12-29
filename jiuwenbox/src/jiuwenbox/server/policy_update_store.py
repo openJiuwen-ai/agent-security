@@ -4,9 +4,9 @@
 ``update_policy.yaml`` under ``JIUWENBOX_HOME`` stores a single, fully merged
 ``SecurityPolicy``. Each ``PUT /api/v1/policies`` with
 ``update_default_policy: true`` merges the request fragment into the in-memory
-default and overwrites this file. On startup, if the file exists it becomes
-the default policy; otherwise the base YAML from ``JIUWENBOX_POLICY_PATH`` /
-bundled default is used.
+default and overwrites this file. By default startup restores this snapshot.
+Set JIUWENBOX_POLICY_STARTUP_SOURCE=base to start from the configured or
+bundled YAML while continuing to persist subsequent updates.
 """
 
 from __future__ import annotations
@@ -74,14 +74,20 @@ class PolicyUpdateStore:
         self._atomic_write(policy.model_dump(mode="json"))
 
     def resolve(self, base_policy: SecurityPolicy) -> SecurityPolicy:
-        """Prefer the stored merged policy; otherwise return ``base_policy``."""
+        """Restore the snapshot unless startup explicitly selects ``base_policy``."""
+        source = os.getenv("JIUWENBOX_POLICY_STARTUP_SOURCE", "").strip().lower()
+        if source == "base":
+            logger.info("Using base policy on startup, ignoring snapshot %s", self.path)
+            return base_policy
+        if source not in ("", "snapshot"):
+            raise ValueError("JIUWENBOX_POLICY_STARTUP_SOURCE must be base or snapshot")
         stored = self.load()
         if stored is None:
             return base_policy
         logger.info(
             "Loaded merged default policy from %s "
             "(replaces JIUWENBOX_POLICY_PATH / bundled YAML wholesale; "
-            "delete this file and restart to revert to the base policy)",
+            "set JIUWENBOX_POLICY_STARTUP_SOURCE=base to ignore it on restart)",
             self.path,
         )
         return stored

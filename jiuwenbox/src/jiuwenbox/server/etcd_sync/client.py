@@ -11,6 +11,8 @@ import asyncio
 import base64
 import json
 import logging
+import os
+import ssl
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Awaitable, Callable
 from urllib.parse import urlparse
@@ -18,7 +20,13 @@ from urllib.parse import urlparse
 import httpx
 import yaml
 
-from jiuwenbox.server.etcd_sync import COMPONENT_NAME, CONFIG_SYNC_KEY
+from jiuwenbox.server.etcd_sync import (
+    COMPONENT_NAME,
+    CONFIG_SYNC_KEY,
+    ETCD_TLS_CA_ENV,
+    ETCD_TLS_CERT_ENV,
+    ETCD_TLS_KEY_ENV,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +38,25 @@ METADATA_PREFIX = "_"
 
 class EtcdError(RuntimeError):
     """etcd request failed."""
+
+
+def etcd_tls_from_env(endpoints: list[str]) -> ssl.SSLContext | None:
+    """Load optional AgentOS client credentials before starting the watcher."""
+    keys = (ETCD_TLS_CA_ENV, ETCD_TLS_CERT_ENV, ETCD_TLS_KEY_ENV)
+    ca, cert, key = (os.environ.get(name, "").strip() for name in keys)
+    if not endpoints or not (ca or cert or key):
+        return None
+    if not (ca and cert and key):
+        raise EtcdError(f"Set {', '.join(keys)} together for etcd mTLS")
+    if any(urlparse(endpoint).scheme != "https" for endpoint in endpoints):
+        raise EtcdError("etcd mTLS requires HTTPS for every endpoint")
+    try:
+        context = ssl.create_default_context(cafile=ca)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(certfile=cert, keyfile=key)
+    except OSError as exc:
+        raise EtcdError("Cannot load etcd CA, client certificate or private key") from exc
+    return context
 
 
 def _b64(raw: bytes) -> str:
@@ -88,11 +115,13 @@ class EtcdJsonClient:
         endpoints: list[str],
         *,
         timeout: float = _DEFAULT_FETCH_TIMEOUT,
+        ssl_context: ssl.SSLContext | None = None,
     ) -> None:
         self._endpoints = [
             ep for ep in (_normalize_endpoint(item) for item in endpoints) if ep
         ]
         self._timeout = float(timeout)
+        self._ssl_context = ssl_context
         self._index = 0
         self._client: httpx.AsyncClient | None = None
 
@@ -109,7 +138,9 @@ class EtcdJsonClient:
 
     async def _http(self) -> httpx.AsyncClient:
         if self._client is None:
-            self._client = httpx.AsyncClient(timeout=self._timeout)
+            self._client = httpx.AsyncClient(
+                timeout=self._timeout, verify=self._ssl_context or True,
+            )
         return self._client
 
     async def aclose(self) -> None:

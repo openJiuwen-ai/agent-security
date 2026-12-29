@@ -44,7 +44,19 @@ async def _roundtrip(
 
 
 @pytest.mark.asyncio
-async def test_fragmented_request_headers_are_reassembled() -> None:
+async def test_fragmented_request_headers_are_reassembled(monkeypatch) -> None:
+    # Windows can retry a refused TCP connection beyond the two-second deadline.
+    # Keep the real fragmented client connection, fail only the upstream dial.
+    connect = asyncio.open_connection
+    attempts = []
+
+    async def connect_or_refuse(host, port, **kwargs):
+        if port == 9:
+            attempts.append((host, port))
+            raise ConnectionRefusedError("upstream refused")
+        return await connect(host, port, **kwargs)
+
+    monkeypatch.setattr(asyncio, "open_connection", connect_or_refuse)
     proxy, proxy_port = await _start_proxy(9)
     try:
         response = await _roundtrip(
@@ -56,6 +68,7 @@ async def test_fragmented_request_headers_are_reassembled() -> None:
         await proxy.stop()
 
     # 请求头重组后已匹配路由并尝试连接上游（这里上游不可达，返回 502）。
+    assert attempts == [("127.0.0.1", 9)]
     assert b"502 Bad Gateway" in response
     assert b"400 Bad Request" not in response
 

@@ -2384,7 +2384,7 @@ class SandboxManager:
         When ``update_default_policy`` is true the (full sandbox) fragment is
         deep-merged into ``self.policy`` and the result is written to
         ``update_policy.yaml`` (single merged document, overwritten each time).
-        On restart that file becomes the default policy when present.
+        Startup restores it unless JIUWENBOX_POLICY_STARTUP_SOURCE=base.
         The warm pool then adopts that policy: parked sandboxes that no longer
         match are discarded and later refills use the new template.
         ``timeout`` changes also restart the idle reaper.

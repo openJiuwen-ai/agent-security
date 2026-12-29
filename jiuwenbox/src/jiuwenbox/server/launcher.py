@@ -11,6 +11,7 @@ import argparse
 import logging
 import os
 import signal
+import socket
 import stat
 import sys
 import time
@@ -23,7 +24,6 @@ from jiuwenbox.logging_config import configure_logging, patch_uvicorn_logging
 logger = logging.getLogger("jiuwenbox.server.launcher")
 
 ENV_LISTEN = "JIUWENBOX_LISTEN"
-ENV_UDS_PATH = "JIUWENBOX_UDS_PATH"
 ENV_UDS_MODE = "JIUWENBOX_UDS_MODE"
 # Mirrors ``app.ENV_SAVE_LOGS_DIR``; intentionally re-declared here to keep
 # the launcher independent of the FastAPI app module (``main`` runs before
@@ -367,7 +367,34 @@ def _should_supervise() -> bool:
 def _run_server(uvicorn_kwargs: dict) -> int:
     import uvicorn
 
-    uvicorn.run("jiuwenbox.server.app:app", **uvicorn_kwargs)
+    app = "jiuwenbox.server.app:app"
+    if "uds" not in uvicorn_kwargs:
+        uvicorn.run(app, **uvicorn_kwargs)
+        return 0
+
+    # Uvicorn binds its own UDS *after* ASGI startup, then chmods it to 0666.
+    # Hand it a bound descriptor so the requested mode precedes listen().
+    path = uvicorn_kwargs.pop("uds")
+    raw = os.environ.get(ENV_UDS_MODE, "").strip() or "0600"
+    try:
+        mode = int(raw, 8)
+        if not 0 <= mode <= 0o777:
+            raise ValueError
+    except ValueError:
+        logger.warning("Invalid %s=%r, using 0600", ENV_UDS_MODE, raw)
+        mode = 0o600
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        # Linux applies the process umask at bind time. Restore it before
+        # starting Uvicorn, even if bind fails.
+        previous = os.umask(0o777 & ~mode)
+        try:
+            sock.bind(path)
+        finally:
+            os.umask(previous)
+        # Some filesystems inherit a default ACL instead of applying umask.
+        if stat.S_IMODE(os.lstat(path).st_mode) != mode:
+            os.chmod(path, mode, follow_symlinks=False)
+        uvicorn.run(app, fd=sock.fileno(), **uvicorn_kwargs)
     return 0
 
 
@@ -446,8 +473,6 @@ def main(argv: list[str] | None = None) -> int:
     uvicorn_kwargs: dict = {"log_level": args.log_level}
     if spec[0] == "http":
         _, host, port = spec
-        # 清掉残留的 UDS_PATH, 避免多次启动时 lifespan 读到陈旧值
-        os.environ.pop(ENV_UDS_PATH, None)
         uvicorn_kwargs["host"] = host
         uvicorn_kwargs["port"] = port
         logger.info("[launcher] starting jiuwenbox on http://%s:%d", host, port)
@@ -458,7 +483,6 @@ def main(argv: list[str] | None = None) -> int:
         except FileExistsError as exc:
             logger.error("jiuwenbox-server: %s", exc)
             return 2
-        os.environ[ENV_UDS_PATH] = path
         uvicorn_kwargs["uds"] = path
         logger.info("[launcher] starting jiuwenbox on unix://%s", path)
 

@@ -2,9 +2,8 @@
 
 """代理错误响应的 Content-Length 必须按字节数计算，否则客户端按短长度分帧。"""
 
-import asyncio  # noqa: F401  (kept for type readers of the fake streams)
-
 import pytest
+import pytest_asyncio
 
 from jiuwenbox.proxy import inference_privacy_proxy as ipp
 
@@ -51,19 +50,24 @@ def _parse(raw: bytes) -> tuple[str, int | None, bytes]:
     return head.split(b"\r\n")[0].decode("latin-1"), declared, body
 
 
-def _proxy(prefix: str):
+@pytest_asyncio.fixture
+async def proxy():
+    prefix = "/v1"
     route = ipp.ProxyRoute(path_prefix=prefix, target_endpoint="http://127.0.0.1:9")
     proxy = ipp.InferencePrivacyProxy(
         ipp.InferencePrivacyProxyConfig(routes=[route]), log_callback=lambda _msg: None
     )
     proxy.enable_route(prefix)
-    return proxy
+    await proxy.start()
+    try:
+        yield proxy
+    finally:
+        await proxy.stop()
 
 
 @pytest.mark.asyncio
-async def test_bad_gateway_content_length_counts_bytes(monkeypatch):
+async def test_bad_gateway_content_length_counts_bytes(monkeypatch, proxy):
     """非 ASCII 异常文本：Content-Length 必须等于 body 字节数。"""
-    proxy = _proxy("/v1")
 
     async def _unreachable(*_args, **_kwargs):
         raise OSError(NON_ASCII_ERROR)
@@ -83,9 +87,8 @@ async def test_bad_gateway_content_length_counts_bytes(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_bad_gateway_content_length_matches_for_ascii_error(monkeypatch):
+async def test_bad_gateway_content_length_matches_for_ascii_error(monkeypatch, proxy):
     """ASCII 异常文本：行为保持不变。"""
-    proxy = _proxy("/v1")
 
     async def _unreachable(*_args, **_kwargs):
         raise OSError("connection refused")

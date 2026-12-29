@@ -264,39 +264,6 @@ def get_sandbox_manager() -> SandboxManager:
     return _sandbox_manager
 
 
-def _chmod_uds_socket_if_any() -> None:
-    """启动后给 UDS socket 文件打权限位.
-
-    背景: uvicorn 自己创建 UDS 时不暴露 ``--uds-mode`` flag, 落地权限完全由
-    进程 umask 决定 (典型容器内 root umask=022 -> 0755), 这对宿主机非 root
-    用户经常不够友好。launcher 会把 socket 路径写进 ``JIUWENBOX_UDS_PATH``;
-    本函数在 lifespan startup 阶段读一次 ``JIUWENBOX_UDS_MODE`` (默认 0666)
-    做一次同步 ``chmod``。socket 文件由 uvicorn 在监听阶段已经创建, 这里
-    无需 polling。任何失败仅 warn, 不阻塞服务起动。
-    """
-    uds_path = os.environ.get("JIUWENBOX_UDS_PATH")
-    if not uds_path:
-        return
-    mode_str = os.environ.get("JIUWENBOX_UDS_MODE", "0666")
-    try:
-        mode_value = int(mode_str, 8)
-    except ValueError as exc:
-        logger.warning(
-            "Ignoring invalid JIUWENBOX_UDS_MODE=%r (%s); UDS socket %s keeps "
-            "uvicorn default permissions",
-            mode_str, exc, uds_path,
-        )
-        return
-    try:
-        os.chmod(uds_path, mode_value)
-    except FileNotFoundError:
-        logger.warning("UDS path %s missing before chmod", uds_path)
-    except OSError as exc:
-        logger.warning("UDS chmod %s failed: %s", uds_path, exc)
-    else:
-        logger.info("UDS socket %s chmod to %s", uds_path, mode_str)
-
-
 async def _start_windows_backend(policy_reader: PolicyReader) -> None:
     """One-time Windows environment prep + egress proxy (win32 only).
 
@@ -502,10 +469,6 @@ async def _service_lifespan(_application: FastAPI, startup: ExitStack):
 
         policy_sync = PolicySyncService.from_env(_sandbox_manager)
         await policy_sync.start()
-    # 在 proxy 起来之后、yield (接受请求) 之前给 UDS 打权限: 此刻 uvicorn 已
-    # 经 bind 并 listen 完成, socket inode 必然存在; 改 mode 不会和首个请求
-    # 抢时序。
-    _chmod_uds_socket_if_any()
 
     from jiuwenbox.server.routes.mcp import mcp_server
     _mcp_session_cm = mcp_server.session_manager.run()
