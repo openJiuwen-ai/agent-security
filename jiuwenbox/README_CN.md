@@ -1178,6 +1178,23 @@ jiuwenbox proxy logs openai --lines 50
 遇到 job 不存在（404）；`130` Ctrl+C。`sandbox exec` 子命令
 会透传沙箱内进程的退出码；`sandbox bg-exec` 在 `started=false` 时返回 `3`。
 
+### 等待已有的后台作业
+
+`sandbox bg-get` 默认只查询一次，退出码 `0` 表示查询成功。脚本需要等到作业完成时，
+可以指定正数秒数（支持小数）。例如，等待已提交的报表作业最多 60 秒。
+
+```bash
+jiuwenbox sandbox bg-get "$ID" "$JOB" --wait-seconds 60
+```
+
+- `0` 表示作业成功，`4` 表示作业以非零状态结束。两种情况都只输出一次最终状态 JSON，
+  程序的实际退出码见 `exit_code`。
+- `5` 表示等待到期。若已查到状态，会输出最近一次状态。此时作业结果仍未确定，
+  可用相同的沙箱编号和作业编号继续查询。
+- 查询失败沿用原错误码。`--timeout` 限制单次 HTTP 请求，`--wait-seconds`
+  限制整个等待过程，包含请求和轮询间隔。到期或按 Ctrl+C 只停止等待，不会取消作业。
+  作业仍受自身执行时限和沙箱生命周期约束。
+
 ## License
 
 Apache-2.0

@@ -459,19 +459,46 @@ def test_cli_sandbox_bg_get_instant_task(server_url, tracking_sandboxes, client)
     )
     assert started.get("started") is True
 
-    deadline = time.monotonic() + 10.0
-    status: dict = {}
-    while time.monotonic() < deadline:
-        _, status = _run_cli_json(
-            ["sandbox", "bg-get", sandbox_id, "ver-cli"],
-            base_url=server_url,
-        )
-        if not status.get("running"):
-            break
-        time.sleep(0.1)
+    _, status = _run_cli_json(
+        ["sandbox", "bg-get", sandbox_id, "ver-cli", "--wait-seconds", "10"],
+        base_url=server_url,
+    )
     assert status.get("running") is False
     assert status.get("exit_code") == 0
     assert (status.get("stdout") or "") == ""
+
+
+def test_cli_bg_get_wait_expiry_does_not_stop_job(server_url, tracking_sandboxes, client):
+    sandbox_id = _create_sandbox_via_cli(server_url, tracking_sandboxes)
+    _wait_phase(client, sandbox_id, "ready")
+
+    # Release this job only after the first wait expires. The second wait must
+    # observe the original job's exit code, even on a slow test runner.
+    marker = f"/tmp/finish-{uuid.uuid4().hex}"
+    script = (
+        "import pathlib, sys, time\n"
+        "for _ in range(600):\n"
+        "    if pathlib.Path(sys.argv[1]).exists(): raise SystemExit(7)\n"
+        "    time.sleep(0.1)"
+    )
+    _, started = _run_cli_json(
+        ["sandbox", "bg-exec", sandbox_id, "--", "python3", "-c", script, marker],
+        base_url=server_url,
+    )
+    query = ["sandbox", "bg-get", sandbox_id, started["job_id"], "--wait-seconds"]
+    expired = _run_cli([*query, "0.5"], base_url=server_url)
+    assert expired.returncode == 5, (expired.stdout, expired.stderr)
+
+    _run_cli(
+        ["sandbox", "exec", sandbox_id, "--", "touch", marker],
+        base_url=server_url,
+        check=True,
+    )
+    completed = _run_cli([*query, "10"], base_url=server_url)
+    assert completed.returncode == 4, (completed.stdout, completed.stderr)
+    status = json.loads(completed.stdout)
+    assert status["job_id"] == started["job_id"]
+    assert status["exit_code"] == 7
 
 
 def test_cli_sandbox_bg_list_and_kill(server_url, tracking_sandboxes, client):
