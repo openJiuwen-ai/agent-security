@@ -44,6 +44,7 @@ from jiuwenbox.models.sandbox import (
     ExecResult,
     KillBackgroundJobResult,
 )
+from jiuwenbox.server.runner_python import runner_search_dirs
 from jiuwenbox.server.runtime.base import (
     BackgroundJobNotFoundError,
     RuntimeAdapter,
@@ -503,6 +504,8 @@ class WindowsRuntime(RuntimeAdapter):
             self._win_acl_leases[sandbox_id] = lease
             self._win_acl_owners[sandbox_id] = owner
             if sandbox_user_sid:
+                for directory in runner_search_dirs():
+                    win_acl.grant_runner_search(directory, sandbox_user_sid, filesystem_policy=filesystem_policy)
                 _traverse_targets: list[str] = [workspace, *allow_write_paths, _runner_py]
                 _seen_traverse: set[str] = set()
                 for _tp in _traverse_targets:
