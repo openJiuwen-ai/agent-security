@@ -14,7 +14,12 @@ from types import MappingProxyType
 from ..config_access import builtin_section
 from ..models import PathHit, PermissionLevel, PermissionResult
 from ..routing import RouteContext, is_network_tool
-from .address_policy import ConnectionPolicy, build_connection_policy, connection_rejection_reason
+from .address_policy import (
+    ConnectionPolicy,
+    build_connection_policy,
+    connection_rejection_reason,
+    literal_address_rejection_reason,
+)
 from .builtin_rules import package_rules_enabled
 from .net_urls import NetUrlRule, build_net_urls, parse_action
 from .tool_policy import NetworkToolPolicy, build_tool_policy
@@ -244,6 +249,17 @@ class NetGuardComponent:
             if rejection is not None:
                 permission = PermissionLevel.DENY
                 matched = matched + "|net_guard:connection:" + rejection
+        else:
+            literal_rejection = literal_address_rejection_reason(target.host, state.connection)
+            # Explicit URL rules (user or upstream builtin) keep their contract;
+            # only the unconfigured/default path used to silently allow literals.
+            if (
+                literal_rejection is not None
+                and matched == "net_guard:defaults"
+                and permission is PermissionLevel.ALLOW
+            ):
+                permission = PermissionLevel.DENY
+                matched = "net_guard:literal_ip:" + literal_rejection
         warnings = ["network_secret_query"] if has_secret_query(target.query) else []
         return PermissionResult(
             permission,

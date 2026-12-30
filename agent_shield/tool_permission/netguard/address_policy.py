@@ -330,3 +330,33 @@ def _class_decision(target: UrlTarget, classes: set[str], policy: ConnectionPoli
     if classes == {"private"} and policy.allow_private_network:
         return None
     return "address_not_allowed"
+
+
+def literal_address_rejection_reason(host: object, policy: ConnectionPolicy) -> str | None:
+    """Classify an IP-literal host for non-connection URL tools.
+
+    Fetch-style tools do not expose a DNS snapshot, so their built-in rules
+    only cover a few exact hosts.  IP-literal hosts must be classified with the
+    same ruleset as ``connection_rejection_reason`` so a non-public literal
+    cannot fall through the default allow path.  ``_address_class`` already
+    encodes the forbidden metadata endpoints, IPv4 multicast/reserved ranges,
+    IPv6 transition/special-purpose ranges, 0.0.0.0/8, link-local and
+    unspecified space.  Only the ``loopback`` and ``private`` classes honor the
+    matching ``ConnectionPolicy`` exceptions; ``blocked`` is never exempted.
+    Documentation/shared ranges are left to explicit URL rules (and matching
+    runtime metadata rules stay authoritative).
+    """
+    if not isinstance(host, str) or not host:
+        return None
+    try:
+        address = normalize_address(host)
+    except ValueError:
+        return None
+    kind = _address_class(address)
+    if kind == "blocked":
+        return "address_not_allowed"
+    if kind == "loopback":
+        return None if policy.allow_loopback else "address_not_allowed"
+    if kind == "private":
+        return None if policy.allow_private_network else "address_not_allowed"
+    return None

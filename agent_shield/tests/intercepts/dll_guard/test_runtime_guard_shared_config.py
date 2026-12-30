@@ -157,6 +157,7 @@ _AWS_METADATA_V4 = ".".join(("169", "254", "169", "254"))
 _METADATA_V4 = ".".join(("100", "100", "100", "200"))
 _METADATA_V6 = ":".join(("fd00", "ec2:", "254"))
 _NEIGHBOR_V4 = ".".join(("100", "100", "100", "201"))
+_PUBLIC_NEIGHBOR_V4 = ".".join(("8", "8", "8", "8"))
 
 
 @pytest.mark.parametrize("address", [_METADATA_V4, _METADATA_V6])
@@ -166,9 +167,14 @@ def test_runtime_metadata_default_covers_url_and_endpoint(address):
     engine = PermissionEngine(config)
     for resource in [address, f"{authority}:8080", f"http://{authority}/latest"]:
         assert engine.check_network_access(resource).is_denied, resource
-    assert engine.check_network_access(f"{_NEIGHBOR_V4}:8080").is_allowed
+    # 100.100.100.0/24 sits in the non-public 100.64.0.0/10 range, so the
+    # literal-IP guard blocks the adjacent address too; a public neighbour
+    # remains allowed under the default policy.
+    assert engine.check_network_access(f"{_NEIGHBOR_V4}:8080").is_denied
+    assert engine.check_network_access(f"{_PUBLIC_NEIGHBOR_V4}:8080").is_allowed
     engine.update_config({**config, "package_builtin_rules": False})
     assert engine.check_network_access(f"{authority}:8080").is_allowed
+    assert engine.check_network_access(f"{_NEIGHBOR_V4}:8080").is_denied
 
 
 @pytest.mark.asyncio

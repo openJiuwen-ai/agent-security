@@ -49,7 +49,7 @@ def test_disabling_package_rules_does_not_disable_connection_address_checks():
         }
     )
     args = {
-        "url": "https://" + ipv4(169, 254, 169, 254) + "/",
+        "url": "https://example.com/",
         "resolved_addresses": [ipv4(169, 254, 169, 254)],
         "connect_address": ipv4(169, 254, 169, 254),
     }
@@ -95,7 +95,7 @@ def test_upstream_builtin_urls_replace_the_package_set():
     )
     # Package-only patterns stay inert: the upstream set replaced them.
     result = asyncio.run(
-        engine.check_permission("mcp_fetch_webpage", {"url": "https://127.0.0.1/"})
+        engine.check_permission("mcp_fetch_webpage", {"url": "https://metadata.google.internal/"})
     )
     assert result.permission is PermissionLevel.ALLOW
     # Upstream patterns are enforced.
