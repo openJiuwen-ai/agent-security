@@ -27,6 +27,7 @@ _HOST_ONLY_SECTIONS = (
     ("destructive_warning", "tool_guard"),
     ("injection", "tool_guard"),
     ("tiered", "tool_guard"),
+    ("command_views", "tool_guard"),
 )
 
 
