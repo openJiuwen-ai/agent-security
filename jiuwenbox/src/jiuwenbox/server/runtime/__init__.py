@@ -25,6 +25,7 @@ __all__ = [
     "platform_default_runtime",
     "reset_registry",
     "resolve_runtime_name",
+    "runtime_names",
     "verify_runtime_available",
 ]
 
@@ -44,6 +45,7 @@ _EXPORTS = {
     "platform_default_runtime": ("jiuwenbox.server.runtime.registry", "platform_default_runtime"),
     "reset_registry": ("jiuwenbox.server.runtime.registry", "reset_registry"),
     "resolve_runtime_name": ("jiuwenbox.server.runtime.registry", "resolve_runtime_name"),
+    "runtime_names": ("jiuwenbox.server.runtime.registry", "runtime_names"),
     "verify_runtime_available": ("jiuwenbox.server.runtime.registry", "verify_runtime_available"),
 }
 

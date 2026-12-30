@@ -439,6 +439,8 @@ def wrap_run_as_command(command: list[str], uid: int, gid: int) -> list[str]:
 class ConchRuntime(RuntimeAdapter):
     """Runtime adapter backed by the Conch control plane + guest agent."""
 
+    runtime_name = "conch"
+
     def __init__(self) -> None:
         self._lock = asyncio.Lock()
         # Serialize create/delete against conchd so concurrent CNI teardown

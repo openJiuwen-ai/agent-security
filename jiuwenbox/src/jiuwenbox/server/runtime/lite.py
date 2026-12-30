@@ -54,6 +54,7 @@ from jiuwenbox.server.runtime.base import (
     RuntimeExecRequest,
     RuntimeFileOpResult,
 )
+from jiuwenbox.server.runtime.capabilities import RuntimeCapabilities
 from jiuwenbox.server.runtime.errors import (
     PolicyValidationError,
     SandboxNotFoundError,
@@ -138,6 +139,17 @@ class _LiteState:
 
 class LiteRuntime(RuntimeAdapter):
     """Runtime adapter for one-shot Lite sandboxes."""
+
+    runtime_name = "lite"
+
+    def capabilities(self) -> RuntimeCapabilities:
+        return RuntimeCapabilities(
+            runtime_name=self.runtime_name,
+            recursive_search=True,
+            filesystem_acl=True,
+            egress_filter=True,
+            notes=("one-shot runs; filesystem and isolated-network policies per run",),
+        )
 
     def __init__(
         self,
