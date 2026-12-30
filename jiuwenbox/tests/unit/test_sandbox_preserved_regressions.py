@@ -59,11 +59,12 @@ def test_readable_program_files_dll_does_not_require_rewriting_its_dacl(tmp_path
 
 
 @pytest.mark.parametrize('expected_token,provided,status', [
-    (None, None, 200), ('', None, 200), ('secret', None, 401),
+    (None, None, 503), ('', None, 503), ('secret', None, 401),
     ('secret', 'Bearer wrong', 401), ('secret', 'Bearer secret', 200),
 ])
-def test_box_http_auth_remains_opt_in_on_posix(monkeypatch, expected_token, provided, status):
+def test_box_tcp_http_auth_fails_closed_on_posix(monkeypatch, expected_token, provided, status):
     monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setenv('JIUWENBOX_LISTEN', 'http://127.0.0.1:8321')
     if expected_token is None:
         monkeypatch.delenv('JIUWENBOX_API_TOKEN', raising=False)
     else:
@@ -78,6 +79,23 @@ def test_box_http_auth_remains_opt_in_on_posix(monkeypatch, expected_token, prov
     with TestClient(app) as client:
         response = client.get('/probe', headers={'Authorization': provided} if provided else {})
     assert response.status_code == status
+    if status == 503:
+        assert response.json() == {'error': 'authentication_not_configured'}
+
+
+def test_box_uds_listener_does_not_require_token_on_posix(monkeypatch):
+    monkeypatch.setattr(sys, 'platform', 'linux')
+    monkeypatch.setenv('JIUWENBOX_LISTEN', 'unix:///tmp/jiuwenbox-test.sock')
+    monkeypatch.delenv('JIUWENBOX_API_TOKEN', raising=False)
+    app = FastAPI()
+    app.add_middleware(BearerTokenAuthMiddleware)
+
+    @app.get('/probe')
+    def probe():
+        return {'ok': True}
+
+    with TestClient(app) as client:
+        assert client.get('/probe').status_code == 200
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows service requirements")

@@ -12,6 +12,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 _ENV_API_TOKEN_NAME = "JIUWENBOX_API_TOKEN"
+_ENV_LISTEN_NAME = "JIUWENBOX_LISTEN"
 
 
 def get_configured_token() -> str | None:
@@ -19,13 +20,23 @@ def get_configured_token() -> str | None:
     return (os.environ.get(_ENV_API_TOKEN_NAME) or "").strip() or None
 
 
-def require_service_token(token: str | None) -> None:
-    if sys.platform == "win32" and not token:
-        raise ValueError(f"Windows JiuwenBox HTTP requires {_ENV_API_TOKEN_NAME} or --api-token")
+def is_uds_listen() -> bool:
+    """Return True when the configured listener is a Unix domain socket."""
+    return (os.environ.get(_ENV_LISTEN_NAME) or "").strip().startswith("unix://")
+
+
+def require_service_token(token: str | None, listen_uri: str | None = None) -> None:
+    """Require a service token for TCP listeners on every platform."""
+    if listen_uri is None:
+        listen_uri = os.environ.get(_ENV_LISTEN_NAME, "")
+    if (listen_uri or "").strip().startswith("unix://"):
+        return
+    if not token:
+        raise ValueError(f"JiuwenBox TCP HTTP requires {_ENV_API_TOKEN_NAME} or --api-token")
 
 
 def consume_service_token() -> str | None:
-    """Keep the Windows service credential out of descendant environments."""
+    """Validate the service credential and keep it out of Windows descendants."""
     token = get_configured_token()
     require_service_token(token)
     if sys.platform == "win32":
@@ -53,14 +64,14 @@ def token_is_valid(provided: str | None, expected: str) -> bool:
 
 
 class BearerTokenAuthMiddleware(BaseHTTPMiddleware):
-    """Require a Bearer token on Windows and on configured POSIX services."""
+    """Require a Bearer token for TCP listeners and configured POSIX services."""
 
     async def dispatch(self, request: Request, call_next) -> Response:
         expected = getattr(request.app.state, "api_token", None) or get_configured_token()
         if expected is None:
-            if sys.platform == "win32":
-                return JSONResponse(status_code=503, content={"error": "authentication_not_configured"})
-            return await call_next(request)
+            if is_uds_listen():
+                return await call_next(request)
+            return JSONResponse(status_code=503, content={"error": "authentication_not_configured"})
 
         provided = extract_bearer_token(request.headers.get("Authorization"))
         if not token_is_valid(provided, expected):

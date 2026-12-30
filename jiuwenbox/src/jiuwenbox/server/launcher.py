@@ -31,7 +31,7 @@ ENV_UDS_MODE = "JIUWENBOX_UDS_MODE"
 ENV_SAVE_LOGS_DIR = "JIUWENBOX_SAVE_LOGS_DIR"
 ENV_PERF_LOG = "JIUWENBOX_PERF_LOG"
 _ENV_API_TOKEN_NAME = "JIUWENBOX_API_TOKEN"
-DEFAULT_LISTEN = "http://0.0.0.0:8321"
+DEFAULT_LISTEN = "http://127.0.0.1:8321"
 # Parent supervisor waits on the server child and deletes leftover veths when
 # the child is SIGKILL'd. Set to skip the fork (debug / already a child).
 ENV_NO_SUPERVISOR = "JIUWENBOX_NO_SUPERVISOR"
@@ -193,7 +193,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "Enable Bearer token authentication for all HTTP endpoints "
             f"(including /health and /mcp). Falls back to ${_ENV_API_TOKEN_NAME} "
-            "env. Required on Windows."
+            "env. Required for all TCP listeners."
         ),
     )
     parser.add_argument(
@@ -425,7 +425,7 @@ def main(argv: list[str] | None = None) -> int:
     from jiuwenbox.server.auth import require_service_token
 
     try:
-        require_service_token(api_token)
+        require_service_token(api_token, raw_uri)
     except ValueError as exc:
         logger.error("jiuwenbox-server: %s", exc)
         return 2
