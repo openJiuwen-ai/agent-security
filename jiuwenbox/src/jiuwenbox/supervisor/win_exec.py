@@ -1669,6 +1669,69 @@ def _send_error_response(stream, detail: str) -> None:
     _send_response(stream, {"ok": False, "error": "io_error", "detail": detail})
 
 
+def _send_spawn_failed_response(stream, exc: BaseException) -> None:
+    _send_response(
+        stream,
+        {
+            "ok": False,
+            "exit_code": 127,
+            "error": "spawn_failed",
+            "stderr": f"failed to spawn command: {exc}",
+        },
+    )
+
+
+def _append_stdout_chunk(out_buf: bytearray, chunk: bytes, limit: int = MAX_STDOUT_BYTES) -> bool:
+    """Append stdout bytes and report whether the output exceeded ``limit``."""
+    out_buf.extend(chunk)
+    if len(out_buf) > limit:
+        del out_buf[limit:]
+        return True
+    return False
+
+
+def _drain_stdout_pipe(
+    read_fd: int,
+    out_buf: bytearray,
+    limit: int = MAX_STDOUT_BYTES,
+) -> bool:
+    """Read stdout to EOF, discarding bytes past ``limit``; return truncation flag."""
+    truncated = False
+    while True:
+        try:
+            chunk = os.read(read_fd, 65536)
+        except OSError:
+            break
+        if not chunk:
+            break
+        if _append_stdout_chunk(out_buf, chunk, limit):
+            truncated = True
+    return truncated
+
+
+def _build_exec_response(
+    *,
+    exit_code: int,
+    stdout: str,
+    killed: bool,
+    timed_out: bool,
+    output_truncated: bool,
+) -> dict[str, Any]:
+    response: dict[str, Any] = {
+        "ok": True,
+        "exit_code": exit_code,
+        "stdout": stdout,
+        "stderr": "",
+        "killed": killed,
+        "timed_out": timed_out,
+    }
+    if timed_out:
+        response["error"] = "timeout"
+    elif output_truncated:
+        response["error"] = "output_too_large"
+    return response
+
+
 # 匹配双引号包围的片段 (不含内部双引号). 用于规整 bash -lc script 中双引号内的
 # Windows 路径反斜杠, 把 \ 替换为 / (bash 双引号内会吞掉非特殊反斜杠, 详见
 # _handle_exec_request 注释). 单引号/双引号外内容不动, 避免误伤 shell 元字符.
@@ -1958,20 +2021,25 @@ def _handle_exec_request(stream, header, restricted_token, workspace, stdin_byte
         env = header.get("env")
         # 用受限 token 起 child 会 0xC0000142 (desktop/全局对象机制硬限制, 非 ACL/env),
         # 故 exec 用 runner 自身未受限 primary token. 代价: 失去双重写检查, 写控制只剩 ACL.
-        _self_token = _get_runner_primary_token()
         try:
-            pid, proc_handle, thread_handle = _create_process_as_user(
-                _self_token, list(command), env, workdir,
-                stdin_fd=int(child_in_read.value),
-                stdout_fd=int(child_out_write.value),
-                workspace=workspace,
-            )
-        finally:
-            get_kernel32().CloseHandle(wintypes.HANDLE(_self_token))
-        win_job.assign_process(exec_job_handle, proc_handle)
-        if _exec_peer_disconnected(stream):
+            _self_token = _get_runner_primary_token()
+            try:
+                pid, proc_handle, thread_handle = _create_process_as_user(
+                    _self_token, list(command), env, workdir,
+                    stdin_fd=int(child_in_read.value),
+                    stdout_fd=int(child_out_write.value),
+                    workspace=workspace,
+                )
+            finally:
+                get_kernel32().CloseHandle(wintypes.HANDLE(_self_token))
+            win_job.assign_process(exec_job_handle, proc_handle)
+            if _exec_peer_disconnected(stream):
+                return
+            win_job.resume_process(thread_handle)
+        except Exception as exc:  # noqa: BLE001
+            _push_log("ERROR", f"exec 进程启动失败: {exc}")
+            _send_spawn_failed_response(stream, exc)
             return
-        win_job.resume_process(thread_handle)
         kernel32.CloseHandle(wintypes.HANDLE(thread_handle))
         thread_handle = 0
         _push_log("INFO",
@@ -2013,21 +2081,13 @@ def _handle_exec_request(stream, header, restricted_token, workspace, stdin_byte
         child_out_read.value = None  # ownership transferred to fd
         out_buf = bytearray()
         _drain_exc: list = []
+        _output_truncated = False
 
         def _drain_pipe() -> None:
             """后台线程: 持续读 stdout pipe 直到 EOF 或出错. 超过 MAX_STDOUT_BYTES 截断."""
+            nonlocal _output_truncated
             try:
-                while True:
-                    try:
-                        chunk = os.read(read_fd, 65536)
-                    except OSError:
-                        break
-                    if not chunk:
-                        break
-                    out_buf.extend(chunk)
-                    if len(out_buf) > MAX_STDOUT_BYTES:
-                        del out_buf[MAX_STDOUT_BYTES:]
-                        break
+                _output_truncated = _drain_stdout_pipe(read_fd, out_buf)
             except Exception as exc:  # noqa: BLE001
                 _drain_exc.append(exc)
 
@@ -2045,6 +2105,7 @@ def _handle_exec_request(stream, header, restricted_token, workspace, stdin_byte
             _caller_timeout_s = 120
         wait_budgets = _caller_timeout_s * 1000  # noqa: N806 - Win32 SDK 常量风格
         _child_killed = False  # child 是否被超时强杀 (强杀后 stdout pipe 可能不 EOF)
+        _timed_out = False
         _last_heartbeat_ms = 0
         while True:
             result = kernel32.WaitForSingleObject(
@@ -2064,6 +2125,8 @@ def _handle_exec_request(stream, header, restricted_token, workspace, stdin_byte
                           f"cmd={command[:3] if command else []!r}")
             disconnected = _exec_peer_disconnected(stream)
             if disconnected or deadline_waited_ms >= wait_budgets:
+                # 只有达到超时上限且连接仍正常时才标记为超时；连接断开属于取消/传输失败.
+                _timed_out = not disconnected
                 # child 长时间不退出, 强杀整个进程树. review #3: 优先 close_job
                 # 触发 KILL_ON_JOB_CLOSE 杀 child + 所有孙进程 (旧版只 TerminateProcess
                 # 杀 child, 孙进程继续占用端口/资源). Job 失败兜底 TerminateProcess.
@@ -2114,13 +2177,14 @@ def _handle_exec_request(stream, header, restricted_token, workspace, stdin_byte
         _push_log("INFO",
                    f"exec child 结束: pid={pid} exit_code={ec} killed={_child_killed} "
                    f"stdout_len={len(out_text)} cmd={command[:3] if command else []!r}")
-        _send_response(stream, {
-            "ok": True,
-            "exit_code": ec,
-            "stdout": out_text,
-            "stderr": "",
-            "killed": _child_killed,  # P2-28: 回传超时强杀标志
-        })
+        response = _build_exec_response(
+            exit_code=ec,
+            stdout=out_text,
+            killed=_child_killed,
+            timed_out=_timed_out,
+            output_truncated=_output_truncated,
+        )
+        _send_response(stream, response)
         # 上报 exec 结果: command 摘要 + exit + 输出前缀经日志长连发回 box-server. 输出截断防撑爆日志帧.
         cmd_summary = " ".join(str(c) for c in (header.get("command") or []))[:200]
         # 失败含 EPERM 时取更长 preview (含完整错误路径).
