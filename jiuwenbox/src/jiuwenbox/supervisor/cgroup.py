@@ -23,6 +23,7 @@ by all subsequent forks).
 from __future__ import annotations
 
 import enum
+import errno
 import logging
 import os
 import shutil
@@ -207,7 +208,7 @@ def _ensure_jiuwenbox_root_v2() -> Path:
         # If the jiuwenbox root already has the controllers enabled, this
         # write either succeeds or returns EBUSY; treat any other failure
         # as a real error.
-        if getattr(exc, "errno", None) not in (0, None):
+        if exc.errno != errno.EBUSY:
             raise CgroupSetupError(
                 f"failed to enable controllers in {jiuwenbox_root}: "
                 f"{exc.strerror or exc}"
