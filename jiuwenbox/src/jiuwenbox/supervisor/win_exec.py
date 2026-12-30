@@ -2129,17 +2129,7 @@ def _handle_exec_request(stream, header, restricted_token, workspace, stdin_byte
         else:
             out_preview = out_text[:512]
         if ec != 0:
-            # 失败时把完整 stdout 落盘到 workspace (.exec_failed.log), 供宿主机直接读.
-            if workspace:
-                try:
-                    _failed_log = os.path.join(str(workspace), ".exec_failed.log")
-                    with open(_failed_log, "w", encoding="utf-8", errors="replace") as _fh:
-                        _fh.write(f"cmd: {cmd_summary}\nexit: {ec}\n")
-                        _fh.write(f"stdout_len: {len(out_text)}\n")
-                        _fh.write("---- stdout ----\n")
-                        _fh.write(out_text)
-                except OSError:
-                    pass
+            # 完整输出已通过 IPC 返回, 避免在工作区留下沙箱账户所有的诊断文件.
             _push_log("WARNING",
                       f"exec 失败 exit={ec} cmd={cmd_summary!r} "
                       f"stdout_len={len(out_text)} stdout_preview={out_preview!r}")
