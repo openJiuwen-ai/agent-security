@@ -32,6 +32,20 @@ def runner_read_roots() -> list[str]:
     return roots
 
 
+def runner_search_dirs() -> list[Path]:
+    """Return the runner's Lib, Lib/site-packages and applicable JiuwenBox import root."""
+    roots = runner_read_roots()
+    if not roots:
+        return []
+    lib = Path(roots[0]) / "Lib"
+    paths = [lib, lib / "site-packages"]
+    if len(roots) > 1:
+        source = Path(roots[1]).parent
+        if source.name.lower() in {"site-packages", "src"}:
+            paths.append(source)
+    return list(dict.fromkeys(paths))
+
+
 def _is_standard_python(candidate: Path) -> bool:
     return (candidate.is_file() and candidate.parent.name.lower() != "scripts"
             and candidate.parent != Path(candidate.anchor) and any(candidate.parent.glob("python3*.dll")))

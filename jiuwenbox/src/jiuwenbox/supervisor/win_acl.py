@@ -307,7 +307,7 @@ def _harden_profile_children(profile: str, sid_obj) -> None:
                     sd.GetSecurityDescriptorDacl(),
                     new_aces,
                     skip_inherited=False,
-                    drop_sid_keys=drop_keys,
+                    drop_allow_sid_keys=drop_keys,
                 )
                 _write_file_dacl(ent.path, acl, protect=None, sd=sd)
             except Exception as exc:  # noqa: BLE001
@@ -377,6 +377,7 @@ def _rebuild_acl_with_order(
     *,
     skip_inherited: bool = False,
     drop_sid_keys: "set[str] | None" = None,
+    drop_allow_sid_keys: set[str] | None = None,
     drop_deny_sid_keys: "set[str] | None" = None,
     keep_list_sid_keys: "set[str] | None" = None,
 ) -> "object":
@@ -389,6 +390,7 @@ def _rebuild_acl_with_order(
     ``skip_inherited``: SetFileSecurity 写入时应丢掉继承 ACE, 否则继承项会变成
     显式 ACE, 主目录解开保护后 Users 组读权限残留.
     ``drop_sid_keys``: 丢掉这些 SDDL SID 的已有 ACE (清理灌进主目录的 Users 组).
+    ``drop_allow_sid_keys``: 主目录加固只清理旧 Allow, 保留显式 Deny.
     ``drop_deny_sid_keys``: 丢掉这些 SID 上已有的 Deny ACE (清掉主目录上旧的
     FILE_LIST_DIRECTORY Deny, 否则穿过主目录进 AppData 仍会 5).
     ``keep_list_sid_keys``: 若给出, 丢掉「带 FILE_LIST_DIRECTORY 且 SID 不在
@@ -418,6 +420,12 @@ def _rebuild_acl_with_order(
                 continue
             sid_key = _sid_dedup_key(sid)
             if drop_sid_keys and sid_key in drop_sid_keys:
+                continue
+            if (
+                drop_allow_sid_keys
+                and ace_type == const.ACCESS_ALLOWED_ACE_TYPE
+                and sid_key in drop_allow_sid_keys
+            ):
                 continue
             if (
                 drop_deny_sid_keys
@@ -769,7 +777,8 @@ def grant_parent_traverse(
                 existing_dacl,
                 new_aces,
                 skip_inherited=bool(plan["skip_inherited"]),
-                drop_sid_keys={our_key},
+                # 中间目录可能也是 Python 的搜索目录, 补通行不能替换预装读权限.
+                drop_allow_sid_keys={our_key} if is_profile else None,
             )
             _write_file_dacl(
                 str(current), acl,
@@ -872,6 +881,25 @@ def _set_ace_no_propagate(
         (ace_type, inherit_flags, int(rights), sid_obj),
     )
     _write_file_dacl(path, acl, sd=sd)
+
+
+def grant_runner_search(path: Path, sid: str, *, filesystem_policy: dict) -> None:
+    """只允许列举模块搜索目录本身, 不向同级包或新建文件传播."""
+    try:
+        if path_through_reparse(str(path)) or not path.is_dir():
+            return
+        path = path.resolve()
+        if os.path.normcase(path) in _user_profile_stop_keys():
+            return
+        if _policy_deny_rights(path, filesystem_policy) & const.DENY_READ_RIGHTS:
+            return
+        _set_ace_no_propagate(
+            str(path), sid, rights=const.FILE_GENERIC_EXECUTE | const.FILE_LIST_DIRECTORY,
+            mode="ALLOW", inheritable=False,
+        )
+    except Exception as exc:  # noqa: BLE001
+        # 公共安装目录可能已可读, 但当前用户无权修改 DACL.
+        logger.debug("runner search ACL 失败 path=%s: %s", path, exc)
 
 
 def _current_process_user_sid():

@@ -3,6 +3,7 @@
 
 import asyncio
 import json
+import os
 import socket
 import sys
 from types import SimpleNamespace
@@ -16,7 +17,14 @@ from jiuwenbox.models.sandbox import SandboxPhase, SandboxRef
 from jiuwenbox.server import runner_python
 from jiuwenbox.server.runtime.windows.runtime import WindowsRuntime
 from jiuwenbox.server.sandbox_manager import SandboxManager
-from jiuwenbox.supervisor import win_acl, win_constants, win_exec, win_job, win_setup
+from jiuwenbox.supervisor import (
+    win_acl,
+    win_constants,
+    win_exec,
+    win_job,
+    win_setup,
+    win_softdelete,
+)
 from jiuwenbox.supervisor.daemon_ipc import (
     MAX_SEARCH_RESPONSE_BYTES,
     REQUEST_TYPE_SEARCH_FILES,
@@ -28,8 +36,9 @@ from jiuwenbox.supervisor.win_acl_ownership import (
     WindowsAclCleanupError,
     WindowsAclOwnershipConflict,
 )
-from jiuwenbox.supervisor.win_exec import _handle_search_files_request
+from jiuwenbox.supervisor.win_exec import _handle_exec_request, _handle_search_files_request
 from jiuwenbox.supervisor.win_junction_acl import _parse_acl_entries, sync_junction_delete
+from jiuwenbox.supervisor.win_setup import _preinstall_read_acl
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows runner and NTFS")
 
@@ -74,6 +83,140 @@ def test_runner_selection_uses_an_importable_cpython(tmp_path, monkeypatch):
         assert str(candidates[1].parent.resolve()) in runner_python.runner_read_roots()
     assert run.call_args.args[0][1:3] == ["-P", "-c"]
     assert run.call_args.kwargs["env"]["USERPROFILE"] == str(tmp_path)
+
+
+def _aces(path):
+    security = pytest.importorskip("win32security")
+    sd = security.GetFileSecurity(str(path), security.DACL_SECURITY_INFORMATION)
+    return _acl_entries(sd.GetSecurityDescriptorDacl())
+
+
+def test_dll_traverse_preserves_runner_reads_and_denies(tmp_path, monkeypatch):
+    sid = "S-1-5-7"
+    lib = tmp_path / "AppData" / "Python" / "Lib"
+    site = lib / "site-packages"
+    binaries = site / "agent_security_dll" / "bin"
+    libraries = (binaries / "x64" / "guard.dll", binaries / "x86" / "guard.dll")
+    for dll in libraries:
+        dll.parent.mkdir(parents=True)
+        dll.touch()
+    desktop = tmp_path / "Desktop"
+    desktop.mkdir()
+    profile = os.path.normcase(tmp_path.resolve())
+    monkeypatch.setattr(win_acl, "_user_profile_stop_keys", lambda: {profile})
+    monkeypatch.setattr(win_setup, "get_sandbox_user_sid", lambda: sid)
+    monkeypatch.setattr(win_softdelete, "validated_dns_guard_libraries", lambda: libraries)
+    monkeypatch.setattr(win_softdelete, "sandbox_can_load_dll", lambda *_: True)
+    rx = win_constants.ALLOW_READ_EXECUTE_RIGHTS
+    for directory in (lib, site, tmp_path, desktop):
+        _set_ace_no_propagate(str(directory), sid, rights=rx, mode="ALLOW", inheritable=True)
+        _set_ace_no_propagate(str(directory), sid, rights=win_constants.FILE_WRITE_DATA,
+                              mode="DENY", inheritable=False)
+    win_softdelete.prepare_dll_for_sandbox_user(dns_guard=True)
+    first = _aces(lib), _aces(site)
+    win_softdelete.prepare_dll_for_sandbox_user(dns_guard=True)
+    assert first == (_aces(lib), _aces(site))
+    for dll in libraries:
+        assert (0, 0, win_constants.FILE_GENERIC_EXECUTE, sid) in _aces(dll.parent)
+    for directory in (lib, site, tmp_path, desktop):
+        entries = _aces(directory)
+        assert (1, 0, win_constants.FILE_WRITE_DATA, sid) in entries
+        has_read = (0, win_constants.RECURSIVE_ACE_FLAGS, rx, sid) in entries
+        assert has_read == (directory in (lib, site))
+    assert (1, 0, win_constants.FILE_LIST_DIRECTORY, sid) in _aces(tmp_path)
+    deny = (1, win_constants.RECURSIVE_ACE_FLAGS, win_constants.FILE_GENERIC_READ, sid)
+    assert deny in _aces(desktop)
+
+
+@pytest.mark.parametrize("source", ["site-packages", "src"])
+def test_runner_search_only_lists_import_directories(tmp_path, monkeypatch, source):
+    sid = "S-1-5-7"
+    lib = tmp_path / "Python" / "Lib"
+    lib.mkdir(parents=True)
+    site = tmp_path / ".venv" / "Lib" / source
+    package = site / "jiuwenbox"
+    package.mkdir(parents=True)
+    module = package / "__init__.py"
+    module.touch()
+    existing = site / "existing.py"
+    existing.touch()
+    monkeypatch.setattr(runner_python, "__file__", str(package / "server" / "runner_python.py"))
+    monkeypatch.setenv(runner_python.RUNNER_PYTHON, str(lib.parent / "python.exe"))
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    preinstall = win_setup.collect_preinstall_paths(SecurityPolicy())
+    assert str(package) in preinstall
+    assert str(site) not in preinstall
+    before = _aces(site.parent), _aces(tmp_path), _aces(existing)
+    monkeypatch.setattr(win_setup, "reg_get_str", lambda _key: None)
+    monkeypatch.setattr(win_setup, "_reg_set_str", Mock())
+    _preinstall_read_acl([str(package)], sid)
+    for path in runner_python.runner_search_dirs():
+        win_acl.grant_runner_search(path, sid, filesystem_policy={"deny_read": [str(lib)]})
+    assert not any(ace[-1] == sid for ace in _aces(lib))
+    assert any(ace[-1] == sid for ace in _aces(site))
+    for path in runner_python.runner_search_dirs():
+        win_acl.grant_runner_search(path, sid, filesystem_policy={})
+    for path in (lib, site):
+        grants = [ace for ace in _aces(path) if ace[-1] == sid]
+        rights = win_constants.FILE_GENERIC_EXECUTE | win_constants.FILE_LIST_DIRECTORY
+        assert grants == [(0, 0, rights, sid)]
+    sibling = site / "other_package"
+    sibling.mkdir()
+    assert not any(ace[-1] == sid for ace in _aces(sibling))
+    assert before == (_aces(site.parent), _aces(tmp_path), _aces(existing))
+    assert any(
+        kind == win_constants.ACCESS_ALLOWED_ACE_TYPE and key == sid
+        and mask & win_constants.FILE_READ_DATA
+        for kind, _, mask, key in _aces(module)
+    )
+
+
+def test_runner_search_respects_profile_junction_and_existing_aces(tmp_path, monkeypatch):
+    import _winapi
+
+    sid = "S-1-5-7"
+    site = tmp_path / "site-packages"
+    site.mkdir()
+    profile = os.path.normcase(tmp_path.resolve())
+    monkeypatch.setattr(win_acl, "_user_profile_stop_keys", lambda: {profile})
+    before = _aces(tmp_path), _aces(site)
+    win_acl.grant_runner_search(site / "..", sid, filesystem_policy={})
+    link = tmp_path / "link"
+    _winapi.CreateJunction(str(site), str(link))
+    try:
+        win_acl.grant_runner_search(link, sid, filesystem_policy={})
+        assert before == (_aces(tmp_path), _aces(site))
+    finally:
+        link.rmdir()
+    for mode, mask in (("ALLOW", win_constants.FILE_GENERIC_READ),
+                       ("DENY", win_constants.FILE_LIST_DIRECTORY)):
+        _set_ace_no_propagate(str(site), sid, rights=mask, mode=mode, inheritable=False)
+    existing = _aces(site)
+    win_acl.grant_runner_search(site, sid, filesystem_policy={})
+    assert set(existing) <= set(_aces(site))
+
+
+def test_failed_exec_returns_output_without_workspace_log(tmp_path, monkeypatch):
+    monkeypatch.setattr(win_exec, "get_sandbox_profile_dir", lambda: str(tmp_path))
+    push = Mock()
+    monkeypatch.setattr(win_exec, "_push_log", push)
+    output = "failure" + "x" * 512 + "end-of-output"
+    command = [os.environ["COMSPEC"], "/d", "/c", f"echo {output} & exit /b 7"]
+    host, runner = socket.socketpair()
+    with host, runner:
+        host.settimeout(5)
+        _handle_exec_request(
+            runner, {"command": command, "workdir": str(tmp_path), "timeout": 5}, None, str(tmp_path), b"",
+        )
+        response = json.loads(recv_frame(host, MAX_SEARCH_RESPONSE_BYTES))
+    assert response["ok"], response
+    assert response["exit_code"] == 7
+    assert response["stdout"].strip() == output
+    assert any(
+        call.args[0] == "WARNING" and f"stdout_preview={output[:512]!r}" in call.args[1]
+        for call in push.call_args_list
+    )
+    assert not (tmp_path / ".exec_failed.log").exists()
 
 
 def test_search_runner_filters_matches_and_skips_junctions(tmp_path):
