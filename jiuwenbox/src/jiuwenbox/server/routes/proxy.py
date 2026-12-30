@@ -58,6 +58,7 @@ class RouteRequest(BaseModel):
     path_prefix: str = Field(..., description="Path prefix to match (e.g., /openai)")
     target_endpoint: str = Field(..., description="Target endpoint URL (e.g., https://api.openai.com)")
     api_key: str = Field(default="", description="API key to inject")
+    api_key_file: str = Field(default="", description="Server-side readable API key file path")
     basic_auth: ProxyBasicAuth | None = Field(default=None, description="HTTP Basic credentials to inject")
     skip_cert_verify: bool = Field(default=False, description="Skip TLS cert verification")
 
@@ -86,6 +87,7 @@ async def create_proxy(route: RouteRequest):
             path_prefix=route.path_prefix,
             target_endpoint=route.target_endpoint,
             api_key=route.api_key,
+            api_key_file=route.api_key_file,
             basic_auth=route.basic_auth,
             skip_cert_verify=route.skip_cert_verify,
         )
@@ -182,6 +184,7 @@ async def update_proxy(proxy_name: str, route: RouteRequest):
             path_prefix=route.path_prefix,
             target_endpoint=route.target_endpoint,
             api_key=route.api_key,
+            api_key_file=route.api_key_file,
             basic_auth=route.basic_auth,
             skip_cert_verify=route.skip_cert_verify,
         )
