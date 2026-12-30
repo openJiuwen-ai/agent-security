@@ -578,6 +578,91 @@ def test_subcommand_approval_does_not_skip_whole_command_deny(monkeypatch: pytes
     assert result.permission is PermissionLevel.DENY
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python -c 'print(\"evaluation\")'",
+        "python3 -c 'print(\"execution time\")'",
+        "python -c 'evaluation_score = 1'",
+        "python -c 'print(\"executor\")'",
+        "python -c 'print(\"re-evaluation\")'",
+        "node -e 'console.log(\"evaluation\")'",
+        "node -e 'console.log(\"Execution time\")'",
+        "ruby -e 'puts \"evaluation\"'",
+        "perl -e 'print \"execution time\"'",
+    ],
+)
+def test_inline_words_do_not_trigger_dynamic_execution(command: str) -> None:
+    result = _run(_ALLOW_BASH, command)
+    assert result.permission is PermissionLevel.ALLOW
+    assert "shell_obfuscated_or_dynamic_execution" not in (result.matched_rule or "")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python -c 'print(eval(\"1+1\"))'",
+        "python3 -c 'exec(\"pass\")'",
+        "python -c 'print(os.execlp)'",
+        "python -c 'print(os.execve)'",
+        "python -c 'print(loader.exec_module)'",
+        "ruby -e 'puts :instance_eval'",
+        "ruby -e 'puts :class_eval'",
+        "ruby -e 'puts :module_eval'",
+        "ruby -e 'puts :instance_exec'",
+        "ruby -e 'puts :class_exec'",
+        "ruby -e 'puts :module_exec'",
+        "node -e 'eval(\"1+1\")'",
+        "node -e 'console.log(typeof module.execSync)'",
+        "node -e 'console.log(typeof module.execFile)'",
+        "node -e 'console.log(typeof module.execFileSync)'",
+        "node -e 'console.log(\"evaluation\", typeof module.exec)'",
+        "ruby -e 'puts eval(\"1+1\")'",
+        "perl -e 'print eval \"1+1\"'",
+    ],
+)
+def test_inline_dynamic_execution_names_still_ask(command: str) -> None:
+    """The lexical rule also flags API references, even when the code only prints them."""
+    result = _run(_ALLOW_BASH, command)
+    assert result.permission is PermissionLevel.ASK
+    assert "shell_obfuscated_or_dynamic_execution" in (result.matched_rule or "")
+
+
+def test_inline_ordinary_word_uses_default_fallback() -> None:
+    engine = PermissionEngine({})
+    command = "python -c 'print(\"evaluation\")'"
+    result = asyncio.run(engine.check_permission("bash", {"command": command}))
+    assert result.permission is PermissionLevel.ASK
+    assert result.matched_rule == "tiered_policy:fallback(no_config)"
+
+
+def test_inline_dynamic_execution_respects_current_pattern_override() -> None:
+    """An override saved against the currently installed package rule applies to that rule."""
+    rule = next(
+        r for r in package_command_rules() if r["id"] == "shell_obfuscated_or_dynamic_execution"
+    )
+    override = {"tools": ["bash"], "pattern": rule["pattern"], "action": "allow"}
+    result = _run({**_ALLOW_BASH, "rules": [override]}, "python -c 'print(eval(\"1+1\"))'")
+    assert result.permission is PermissionLevel.ALLOW
+
+
+def test_saved_override_becomes_user_rule_when_builtin_pattern_changes() -> None:
+    # Model a package upgrade with fixed patterns independent of the installed rule text.
+    builtin = {"id": "dynamic", "layer": "builtin", "tools": ["bash"], "action": "ask"}
+    saved = {"id": "saved", "tools": ["bash"], "pattern": "re:eval", "action": "allow"}
+    old = {**builtin, "pattern": "re:eval"}
+    new = {**builtin, "pattern": r"re:\beval\b"}
+    command = "python -c 'print(eval(\"1+1\"))'"
+    assert _run({**_ALLOW_BASH, "rules": [old, saved]}, command).permission is PermissionLevel.ALLOW
+    result = _run({**_ALLOW_BASH, "rules": [new, saved]}, command)
+    assert result.permission is PermissionLevel.ASK
+    assert "builtin[dynamic]" in (result.matched_rule or "")
+    deny = {**saved, "action": "deny"}
+    result = _run({**_ALLOW_BASH, "rules": [new, deny]}, "python -c 'print(\"evaluation\")'")
+    assert result.permission is PermissionLevel.DENY
+    assert "rules[saved]" in (result.matched_rule or "")
+
+
 def test_reverse_shell_builtin_covers_quoted_python_payload() -> None:
     """d2 差集：shell_reverse_shell_or_bind_shell 对齐 develop YAML 的引号载荷分支。"""
     config = {**_ALLOW_BASH}

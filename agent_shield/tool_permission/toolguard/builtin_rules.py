@@ -98,8 +98,12 @@ _RULES: tuple[dict[str, Any], ...] = (
             r""")\b)|(certutil\s+-decode\b)|((?:powershell|pwsh)\b[^;&"""
             r"""|]*-(?:[Ee]nc(?:oded[Cc]ommand)?|[Ee]ncoded[Cc]ommand)\b)"""
             r"""|(\[Convert\]::FromBase64String\()|(eval\s+[`$])|(\b(iex|Invoke-Expression)\b)"""
-            r"""|((python3?|perl|ruby|node)\s+(-c|-e)\b[^;&|]*(socket|subprocess|exec|eval"""
-            r"""|child_process)))"""
+            # Bound eval/exec to avoid matching evaluation, execution and similar words.
+            # Include Python os.exec* and loader methods, Node exec helpers and Ruby
+            # receiver methods whose names extend those keywords.
+            r"""|((python3?|perl|ruby|node)\s+(-c|-e)\b[^;&|]*(socket|subprocess|child_process"""
+            r"""|\b(?:eval|exec|exec[lv]p?e?|exec_module|execSync|execFile(?:Sync)?"""
+            r"""|(?:instance|class|module)_(?:eval|exec))\b)))"""
         ),
         "severity": "HIGH",
         "action": "ask",
