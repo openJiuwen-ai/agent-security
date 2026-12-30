@@ -147,7 +147,7 @@ class BackgroundExecRequest(BaseModel):
     workdir: str | None = None
     env: dict[str, str | None] | None = None
     stdin: str | None = None
-    timeout_seconds: int | None = None
+    timeout_seconds: int | None = Field(default=None, gt=0)
 
     @field_validator("env")
     @classmethod

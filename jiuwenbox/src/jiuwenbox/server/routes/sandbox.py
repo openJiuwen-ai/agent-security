@@ -189,6 +189,7 @@ async def exec_background_in_sandbox(
             workdir=request.workdir,
             env=request.env,
             stdin_data=stdin_data,
+            timeout_seconds=request.timeout_seconds,
         ),
     )
 
