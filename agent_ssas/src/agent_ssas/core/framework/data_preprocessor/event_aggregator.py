@@ -10,6 +10,8 @@ one_llmcall_event / one_interaction_event)。
 
 from __future__ import annotations
 
+from collections import OrderedDict
+
 from agent_ssas.core.framework.core_types.event import (
     CURRENT_EVENT_VERSION,
     UnifiedEvent,
@@ -29,9 +31,13 @@ class EventAggregator:
     - one_interaction_event: 收到 invoke_end 时触发(合并整个 interaction 的所有事件)
     """
 
+    _MAX_ACTIVE_SESSIONS = 100
+
     def __init__(self) -> None:
         # 聚合栈,存储基础事件的 UnifiedEvent(按到达顺序)
         self._stack: list[UnifiedEvent] = []
+        # 有界活跃会话 LRU: session_id -> 最近一次 trace_id
+        self._active_session_traces: OrderedDict[str, str] = OrderedDict()
 
     def push(self, unified: UnifiedEvent) -> None:
         """基础事件入栈。
@@ -56,6 +62,10 @@ class EventAggregator:
         """
         event_type = unified.event_node.event_type
 
+        self._track_session(unified)
+        if event_type == "invoke_start":
+            self._prune_stale_interactions(unified)
+            return []
         if event_type == "tool_output":
             return self._aggregate_toolcall(unified)
         if event_type == "llm_output":
@@ -63,6 +73,125 @@ class EventAggregator:
         if event_type == "invoke_end":
             return self._aggregate_interaction(unified)
         return []
+
+    def _track_session(self, current: UnifiedEvent) -> None:
+        """维护有界活跃会话 LRU，并在 trace 切换/会话淘汰时清理旧事件。
+
+        每次事件不再全量扫描共享栈；只有会话 trace 发生变化或最旧会话
+        被淘汰时才扫描对应会话事件，避免中断后不再恢复的会话无限累积。
+        """
+        session_id = current.event_node.session_id
+        trace_id = current.trace.trace_id
+        if not session_id:
+            return
+        previous_trace = self._active_session_traces.pop(session_id, None)
+        self._active_session_traces[session_id] = trace_id
+        if previous_trace is not None:
+            if trace_id and previous_trace != trace_id:
+                self._prune_session_events(
+                    session_id,
+                    keep_trace_id=trace_id,
+                )
+            return
+        if len(self._active_session_traces) > self._MAX_ACTIVE_SESSIONS:
+            evicted_session_id, _ = self._active_session_traces.popitem(last=False)
+            self._prune_session_events(evicted_session_id)
+
+    def _prune_session_events(
+        self,
+        session_id: str,
+        keep_trace_id: str | None = None,
+    ) -> None:
+        """清理指定会话的事件，可按 trace_id 保留当前 trace 的事件。"""
+        retained: list[UnifiedEvent] = []
+        for event in self._stack:
+            if event.event_node.session_id != session_id:
+                retained.append(event)
+                continue
+            if keep_trace_id is not None and event.trace.trace_id == keep_trace_id:
+                retained.append(event)
+                continue
+        self._stack = retained
+
+    def _prune_stale_interactions(self, start_event: UnifiedEvent) -> None:
+        """新交互开始时清理同一会话中更早的未完成交互事件。
+
+        序号池淘汰后 interaction_seq 可能重用（例如从 0 重新开始），
+        因此不能只按 ``interaction_seq <`` 比较，必须清理本次
+        invoke_start 之前同一会话的所有交互事件。
+        """
+        node = start_event.event_node
+        if node.interaction_seq < 0:
+            return
+        start_index = -1
+        for i in range(len(self._stack) - 1, -1, -1):
+            if self._stack[i] is start_event:
+                start_index = i
+                break
+        boundary = start_index if start_index >= 0 else len(self._stack)
+        retained: list[UnifiedEvent] = []
+        for index, event in enumerate(self._stack):
+            if index >= boundary:
+                retained.append(event)
+                continue
+            event_node = event.event_node
+            if event_node.session_id != node.session_id:
+                retained.append(event)
+                continue
+            if event_node.interaction_seq < 0:
+                retained.append(event)
+                continue
+        self._stack = retained
+
+    def _latest_invoke_start_index(
+        self,
+        session_id: str,
+        interaction_seq: int,
+        trace_id: str,
+    ) -> int:
+        """返回栈中当前交互最近一次 invoke_start 的下标，不存在时返回 -1。"""
+        for i in range(len(self._stack) - 1, -1, -1):
+            event = self._stack[i]
+            node = event.event_node
+            if node.event_type != "invoke_start":
+                continue
+            if node.session_id != session_id:
+                continue
+            if node.interaction_seq != interaction_seq:
+                continue
+            if event.trace.trace_id != trace_id:
+                continue
+            return i
+        return -1
+
+    def _remove_interaction_events(
+        self,
+        session_id: str,
+        interaction_seq: int,
+        start_index: int = 0,
+        llm_call_seq: int | None = None,
+        trace_id: str | None = None,
+    ) -> None:
+        """移除指定会话、交互（及可选 LLM 调用）在起始下标之后的事件。"""
+        retained: list[UnifiedEvent] = []
+        for index, event in enumerate(self._stack):
+            if index < start_index:
+                retained.append(event)
+                continue
+            event_node = event.event_node
+            if event_node.session_id != session_id:
+                retained.append(event)
+                continue
+            if trace_id is not None and event.trace.trace_id != trace_id:
+                retained.append(event)
+                continue
+            if event_node.interaction_seq != interaction_seq:
+                retained.append(event)
+                continue
+            if llm_call_seq is not None and event_node.llm_call_seq != llm_call_seq:
+                retained.append(event)
+                continue
+        self._stack = retained
 
     def _aggregate_toolcall(self, end_event: UnifiedEvent) -> list[dict]:
         """聚合一次工具调用,生成 one_toolcall_event。
@@ -74,22 +203,36 @@ class EventAggregator:
 
         返回: 包含一个 one_toolcall_event dict 的列表。
         """
-        tool_call_seq = end_event.event_node.tool_call_seq
-        node_id = end_event.event_node.node_id
+        end_node = end_event.event_node
+        tool_call_seq = end_node.tool_call_seq
+        node_id = end_node.node_id
+        trace_id = end_event.trace.trace_id
+        invoke_start_index = self._latest_invoke_start_index(
+            end_node.session_id, end_node.interaction_seq, trace_id,
+        )
+        search_floor = invoke_start_index + 1 if invoke_start_index >= 0 else 0
 
-        # 从栈中查找匹配的 tool_input 事件
+        # 从栈中查找本次 invoke_start 之后、同一会话/交互/LLM 调用的 tool_input
         start_event = None
         start_index = -1
-        for i in range(len(self._stack) - 1, -1, -1):
-            node = self._stack[i].event_node
-            if (
-                node.event_type == "tool_input"
-                and node.tool_call_seq == tool_call_seq
-                and node.session_id == end_event.event_node.session_id
-            ):
-                start_event = self._stack[i]
-                start_index = i
-                break
+        for i in range(len(self._stack) - 1, search_floor - 1, -1):
+            event = self._stack[i]
+            node = event.event_node
+            if node.event_type != "tool_input":
+                continue
+            if node.tool_call_seq != tool_call_seq:
+                continue
+            if node.session_id != end_node.session_id:
+                continue
+            if node.interaction_seq != end_node.interaction_seq:
+                continue
+            if node.llm_call_seq != end_node.llm_call_seq:
+                continue
+            if event.trace.trace_id != trace_id:
+                continue
+            start_event = event
+            start_index = i
+            break
 
         # 构建 one_toolcall_event
         if start_event is not None:
@@ -126,34 +269,62 @@ class EventAggregator:
 
         返回: 包含一个 one_llmcall_event dict 的列表。
         """
-        llm_call_seq = end_event.event_node.llm_call_seq
-        node_id = end_event.event_node.node_id
+        end_node = end_event.event_node
+        llm_call_seq = end_node.llm_call_seq
+        session_id = end_node.session_id
+        interaction_seq = end_node.interaction_seq
+        node_id = end_node.node_id
+        trace_id = end_event.trace.trace_id
+        invoke_start_index = self._latest_invoke_start_index(
+            session_id, interaction_seq, trace_id,
+        )
+        search_floor = invoke_start_index + 1 if invoke_start_index >= 0 else 0
 
-        # 从栈中查找匹配的 llm_input 事件和其间的工具调用
+        # 只在本交互本次 invoke_start 之后查找同一 trace 的 llm_input，
+        # 避免序号重用/重置后把上次中断的旧输入配到本次输出。
         start_index = -1
         tool_calls: list[dict] = []
-        for i in range(len(self._stack) - 1, -1, -1):
-            node = self._stack[i].event_node
-            if node.event_type == "llm_input" and node.llm_call_seq == llm_call_seq:
-                start_index = i
-                break
+        for i in range(len(self._stack) - 1, search_floor - 1, -1):
+            event = self._stack[i]
+            node = event.event_node
+            if node.event_type != "llm_input":
+                continue
+            if node.llm_call_seq != llm_call_seq:
+                continue
+            if node.session_id != session_id:
+                continue
+            if node.interaction_seq != interaction_seq:
+                continue
+            if event.trace.trace_id != trace_id:
+                continue
+            start_index = i
+            break
 
         if start_index >= 0:
             start_event = self._stack[start_index]
             input_content = start_event.event_node.input_content
             start_time = start_event.event_node.timestamp
-            # 收集其间的 tool_input/tool_output 事件(已在栈中的聚合或基础事件)
+            # 收集本交互本 LLM 调用期间的 tool_input/tool_output 事件
             for j in range(start_index + 1, len(self._stack)):
                 stack_node = self._stack[j].event_node
-                if stack_node.event_type in ("tool_input", "tool_output"):
-                    if stack_node.tool_call_seq >= 0:
-                        tool_calls.append(self._build_toolcall_event(
-                            node_id=stack_node.node_id,
-                            tool_name=stack_node.action_name,
-                            contents=(stack_node.input_content, stack_node.output_content),
-                            time_range=(stack_node.timestamp, stack_node.timestamp),
-                            aux_ids=self._build_aux_ids(self._stack[j]),
-                        ))
+                if stack_node.event_type not in ("tool_input", "tool_output"):
+                    continue
+                if stack_node.session_id != session_id:
+                    continue
+                if stack_node.interaction_seq != interaction_seq:
+                    continue
+                if stack_node.llm_call_seq != llm_call_seq:
+                    continue
+                if self._stack[j].trace.trace_id != trace_id:
+                    continue
+                if stack_node.tool_call_seq >= 0:
+                    tool_calls.append(self._build_toolcall_event(
+                        node_id=stack_node.node_id,
+                        tool_name=stack_node.action_name,
+                        contents=(stack_node.input_content, stack_node.output_content),
+                        time_range=(stack_node.timestamp, stack_node.timestamp),
+                        aux_ids=self._build_aux_ids(self._stack[j]),
+                    ))
         else:
             input_content = ""
             start_time = end_event.event_node.timestamp
@@ -166,9 +337,15 @@ class EventAggregator:
             aux_ids=self._build_aux_ids(end_event),
         )
 
-        # 从栈中移除已聚合的 llm_input 和其间的工具调用
+        # 只移除本会话本交互本次 LLM 调用已聚合的事件，保留其他在途事件
         if start_index >= 0:
-            del self._stack[start_index:]
+            self._remove_interaction_events(
+                session_id=session_id,
+                interaction_seq=interaction_seq,
+                start_index=start_index,
+                llm_call_seq=llm_call_seq,
+                trace_id=trace_id,
+            )
 
         return [aggregated]
 
@@ -182,10 +359,12 @@ class EventAggregator:
 
         返回: 包含一个 one_interaction_event dict 的列表。
         """
-        interaction_seq = end_event.event_node.interaction_seq
-        session_id = end_event.event_node.session_id
+        end_node = end_event.event_node
+        interaction_seq = end_node.interaction_seq
+        session_id = end_node.session_id
 
         # 从栈中查找同一 interaction 的 invoke_start 和其间的事件
+        trace_id = end_event.trace.trace_id
         start_index = -1
         llm_calls: list[dict] = []
         input_content = ""
@@ -193,29 +372,41 @@ class EventAggregator:
         start_time = end_event.event_node.timestamp
 
         for i in range(len(self._stack) - 1, -1, -1):
-            node = self._stack[i].event_node
-            if (
-                node.interaction_seq == interaction_seq
-                and node.session_id == session_id
-                and node.event_type == "invoke_start"
-            ):
-                start_index = i
-                input_content = node.input_content
-                start_time = node.timestamp
-                break
+            event = self._stack[i]
+            node = event.event_node
+            if node.event_type != "invoke_start":
+                continue
+            if node.interaction_seq != interaction_seq:
+                continue
+            if node.session_id != session_id:
+                continue
+            if event.trace.trace_id != trace_id:
+                continue
+            start_index = i
+            input_content = node.input_content
+            start_time = node.timestamp
+            break
 
-        # 收集其间的 LLM 调用和工具调用
+        # 收集其间同一会话、同一交互的 LLM 调用
         if start_index >= 0:
             for j in range(start_index + 1, len(self._stack)):
-                stack_node = self._stack[j].event_node
-                if stack_node.event_type == "llm_output":
-                    llm_calls.append(self._build_llmcall_event(
-                        node_id=stack_node.node_id,
-                        contents=("", stack_node.output_content),
-                        time_range=(stack_node.timestamp, stack_node.timestamp),
-                        tool_calls=[],
-                        aux_ids=self._build_aux_ids(self._stack[j]),
-                    ))
+                stack_event = self._stack[j]
+                stack_node = stack_event.event_node
+                if stack_node.event_type != "llm_output":
+                    continue
+                if stack_node.session_id != session_id:
+                    continue
+                if stack_node.interaction_seq != interaction_seq:
+                    continue
+                if stack_event.trace.trace_id != trace_id:
+                    continue
+                llm_calls.append(self._build_llmcall_event(
+                    node_id=stack_node.node_id,
+                    contents=("", stack_node.output_content),
+                    time_range=(stack_node.timestamp, stack_node.timestamp),
+                    tool_calls=[],
+                    aux_ids=self._build_aux_ids(stack_event),
+                ))
 
         aggregated = self._build_interaction_event(
             contents=(input_content, output_content),
@@ -224,9 +415,14 @@ class EventAggregator:
             aux_ids=self._build_aux_ids(end_event),
         )
 
-        # 从栈中移除已聚合的整个 interaction 的事件
-        if start_index >= 0:
-            del self._stack[start_index:]
+        # 只移除本会话本交互已聚合的事件；缺少 invoke_start 的异常结束也定向清理
+        cleanup_from = max(start_index, 0)
+        self._remove_interaction_events(
+            session_id=session_id,
+            interaction_seq=interaction_seq,
+            start_index=cleanup_from,
+            trace_id=trace_id,
+        )
 
         return [aggregated]
 
