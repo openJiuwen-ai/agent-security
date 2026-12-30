@@ -15,7 +15,6 @@ from agent_shield.tool_permission import PermissionResult
 from agent_shield.tool_permission.engine import PermissionEngine
 from agent_shield.tool_permission.netguard.component import NetGuardComponent
 from agent_shield.tool_permission.netguard.iptext import ipv4
-from agent_shield.tool_permission.routing import is_network_tool
 
 _FETCH_TOOLS = ("mcp_fetch_webpage", "fetch_webpage", "web_fetch_webpage")
 
@@ -118,31 +117,33 @@ def test_tool_name_whitespace_cannot_skip_the_component(tool, padding):
 @pytest.mark.parametrize(
     "tool",
     (
-        "fetch",
-        "mcp_free_search",
-        "mcp_paid_search",
         "bash",
         "read_file",
         "custom_tool",
-        "MCP_FETCH_WEBPAGE",
-        "NETWORK_CONNECT",
-        "/fetch_webpage",
         "prefix.fetch_webpage",
     ),
 )
 def test_non_fetch_tools_do_not_get_fetch_url_policy(tool):
     engine, component = _mount(_config(default="deny"))
-    # Only exact fetch helpers inspect URL args; other network names get baseline only.
     args = {"url": "file:///private", "resolved_addresses": [], "connect_address": "bad"}
     result = _check(engine, tool, args)
     assert component.calls == [(tool, args)]
-    if is_network_tool(tool):
-        assert component.results[0] is not None
-        assert component.results[0].permission is L.ASK
-    else:
-        assert component.results[0] is None
-        assert result.permission is L.ASK
-        assert result.matched_rule in (None, "tiered_policy:fallback(no_config)")
+    assert component.results[0] is None
+    assert result.permission is L.ASK
+    assert result.matched_rule in (None, "tiered_policy:fallback(no_config)")
+
+
+@pytest.mark.parametrize(
+    "tool",
+    ("fetch", "mcp_free_search", "mcp_paid_search", "MCP_FETCH_WEBPAGE", "/fetch_webpage"),
+)
+def test_other_canonical_network_tools_enforce_url_policy_when_url_present(tool):
+    engine, component = _mount(_config("deny"))
+    args = {"url": "https://example.com/page"}
+    result = _check(engine, tool, args)
+    assert component.calls == [(tool, args)]
+    assert result.permission is L.DENY
+    assert result.matched_rule == "net_guard:url:example.com"
 
 
 @pytest.mark.parametrize("tool", _FETCH_TOOLS)

@@ -73,7 +73,8 @@ def test_key_priority_and_legacy_missing_url_defaults():
 def test_explicit_allow_is_distinct_from_not_applicable():
     component = checker()
     assert evaluate(component, "https://example.com").permission is L.ALLOW
-    assert evaluate(component, tool="mcp_free_search", args={"url": "https://localhost"}) is None
+    assert evaluate(component, tool="mcp_free_search", args={"query": "localhost"}) is None
+    assert evaluate(component, tool="mcp_free_search", args={"url": "https://localhost"}).permission is L.DENY
     assert evaluate(component, tool="bash", args={"command": "curl https://localhost"}) is None
     component.configure({})
     assert evaluate(component, args=[]) is None

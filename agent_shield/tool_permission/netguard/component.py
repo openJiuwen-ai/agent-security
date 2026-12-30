@@ -13,14 +13,17 @@ from types import MappingProxyType
 
 from ..config_access import builtin_section
 from ..models import PathHit, PermissionLevel, PermissionResult
-from ..routing import RouteContext, is_network_tool
+from ..routing import NETWORK_TOOLS, RouteContext, canonical_tool_name, is_network_tool
 from .address_policy import ConnectionPolicy, build_connection_policy, connection_rejection_reason
 from .builtin_rules import package_rules_enabled
 from .net_urls import NetUrlRule, build_net_urls, parse_action
 from .tool_policy import NetworkToolPolicy, build_tool_policy
 from .url_safety import MAX_URL_CHARS, UrlTarget, has_secret_query, parse_url, rule_label
 
-_FETCH_TOOLS = frozenset({"mcp_fetch_webpage", "fetch_webpage", "web_fetch_webpage"})
+FETCH_TOOLS = NETWORK_TOOLS - frozenset(
+    {"mcp_free_search", "mcp_paid_search", "network_connect"}
+)
+_FETCH_TOOLS = FETCH_TOOLS
 _URL_ARG_KEYS = ("url", "uri", "href", "webpage", "page_url", "target_url")
 _RANK = {
     PermissionLevel.ALLOW: 0,
@@ -159,7 +162,7 @@ class NetGuardComponent:
         if not is_network_tool(name):
             return None
         url_result = self._evaluate_url_policy(name, tool_args)
-        if name == "network_connect":
+        if canonical_tool_name(name) == "network_connect":
             return url_result
         baseline = state.tool_policy.evaluate(name)
         if baseline is None:
@@ -198,14 +201,12 @@ class NetGuardComponent:
         tool_args: Mapping[str, object],
     ) -> PermissionResult | None:
         state = self._configured_state()
-        # Keep legacy whitespace normalization without broadening tool aliases.
-        if isinstance(tool_name, str):
-            tool_name = tool_name.strip()
-        if not state.enabled or tool_name not in _FETCH_TOOLS | {"network_connect"}:
+        canonical = canonical_tool_name(tool_name)
+        if not state.enabled or not is_network_tool(canonical):
             return None
         if not isinstance(tool_args, Mapping):
             raise ValueError("Network tool arguments must be a mapping")
-        if tool_name == "network_connect":
+        if canonical == "network_connect":
             url = tool_args.get("url")
         else:
             url = extract_fetch_url(tool_args)
@@ -220,6 +221,8 @@ class NetGuardComponent:
             )
         url = url.strip() if isinstance(url, str) else None
         if not url:
+            if canonical not in FETCH_TOOLS | {"network_connect"}:
+                return None
             return PermissionResult(
                 state.default, "net_guard:defaults", "Network URL absent; using defaults"
             )
@@ -239,7 +242,7 @@ class NetGuardComponent:
                                    rule="net_guard:url_unparseable", source="net_guard")],
             )
         permission, matched = _check_rules(target, state)
-        if tool_name == "network_connect":
+        if canonical == "network_connect":
             rejection = connection_rejection_reason(target, tool_args, state.connection)
             if rejection is not None:
                 permission = PermissionLevel.DENY
