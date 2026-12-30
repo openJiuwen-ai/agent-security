@@ -195,8 +195,19 @@ sudo ./run_docker.sh
 
 ```bash
 cd jiuwenswarm/jiuwenbox
-docker build -t jiuwenbox:lite .
+docker build -f docker/Dockerfile -t jiuwenbox:lite .
 ```
+
+可选的可复现构建参数（默认值保持原构建行为）：
+
+```bash
+docker build -f docker/Dockerfile -t jiuwenbox:lite \
+  --build-arg BASE_IMAGE="openeuler/openeuler:24.03@sha256:<digest>" \
+  --build-arg PIP_INDEX_URL=https://pypi.example.com/simple \
+  --build-arg YUM_BASEURL=http://mirror.example.com .
+```
+
+镜像构建通过 `uv export --frozen --extra docker` 从 `uv.lock` 生成带哈希的依赖清单安装，不再使用未锁版本的 `docker/requirements.txt`。
 
 本适配层依赖 !11101 提供的 enclio 引擎。在 !11101 合入 `develop` 前，请在
 同时包含该引擎的工作区（例如本地合并了 !11101 的测试分支）构建镜像；否则
