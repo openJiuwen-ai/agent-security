@@ -11,7 +11,12 @@ from pathlib import Path, PurePosixPath
 
 import yaml
 from jiuwenbox.server.runtime.errors import PolicyValidationError
-from jiuwenbox.server.runtime.windows.write_roots import windows_write_roots
+from jiuwenbox.server.runtime.windows.write_roots import (
+    is_sensitive_host_path,
+    is_standard_read_only_mount,
+    is_windows_host_path,
+    windows_write_roots,
+)
 from jiuwenbox.server.conch_policy import ConchRunAsError, resolve_conch_run_as
 
 from jiuwenbox.logging_config import configure_logging
@@ -111,6 +116,17 @@ class PolicyEngine:
         return PolicyValidationError(
             f"Policy cannot reference '{path}'; this path is reserved by "
             "jiuwenbox for the in-sandbox launcher and daemon scripts"
+        )
+
+    @classmethod
+    def is_sensitive_host_path(cls, path: str) -> bool:
+        """Return True iff ``path`` targets a sensitive host system path or contains traversal."""
+        return is_sensitive_host_path(path)
+
+    @staticmethod
+    def _sensitive_host_path_error(path: str) -> PolicyValidationError:
+        return PolicyValidationError(
+            f"Policy cannot grant host access to sensitive system path '{path}'"
         )
 
     @staticmethod
@@ -225,6 +241,10 @@ class PolicyEngine:
             if cls._is_reserved_sandbox_path(root_entry.sandbox_path):
                 raise cls._reserved_sandbox_error(root_entry.sandbox_path)
 
+        for path in filesystem.read_write:
+            if cls.is_sensitive_host_path(path):
+                raise cls._sensitive_host_path_error(path)
+
         for mount in filesystem.bind_mounts:
             if (
                 not cls._is_absolute_sandbox_path(mount.host_path)
@@ -233,6 +253,14 @@ class PolicyEngine:
                 raise PolicyValidationError(
                     "Filesystem bind mount paths must be absolute paths"
                 )
+            if cls.is_sensitive_host_path(mount.host_path) and not is_standard_read_only_mount(
+                mount
+            ):
+                raise cls._sensitive_host_path_error(mount.host_path)
+            if is_windows_host_path(mount.sandbox_path) and cls.is_sensitive_host_path(
+                mount.sandbox_path
+            ):
+                raise cls._sensitive_host_path_error(mount.sandbox_path)
             if (
                 cls._is_reserved_workspace_path(mount.host_path, workspace_root)
                 or cls._is_reserved_workspace_path(
@@ -393,6 +421,8 @@ class PolicyEngine:
                 raise PolicyValidationError(
                     "conch.filesystem_policy.bind_mounts paths must be absolute"
                 )
+            if self.is_sensitive_host_path(mount.host_path):
+                raise self._sensitive_host_path_error(mount.host_path)
             host = Path(mount.host_path)
             if not host.exists():
                 raise PolicyValidationError(
