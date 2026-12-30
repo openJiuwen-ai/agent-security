@@ -509,8 +509,16 @@ class ProxyRouteEntry(BaseModel):
     path_prefix: str  # Required - no default (must be single-level, non-root)
     target_endpoint: str = "https://api.openai.com"
     api_key: str = ""
+    api_key_file: str = ""
     basic_auth: ProxyBasicAuth | None = None
     skip_cert_verify: bool = False
+
+    @field_validator("api_key_file", mode="before")
+    @classmethod
+    def expand_api_key_file_path(cls, value: object) -> object:
+        if isinstance(value, str) and value:
+            return _expand_path(value)
+        return value
 
     @field_validator("path_prefix", mode="after")
     @classmethod
