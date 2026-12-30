@@ -12,6 +12,7 @@
 
 [project] 元数据、依赖、入口点仍在 pyproject.toml；本文件只负责包的发现与映射。
 """
+import importlib.util
 from pathlib import Path
 import tomllib
 
@@ -24,6 +25,7 @@ COMPONENTS = {
     "agent_shield": "agent_shield",               # 扁平布局：目录即包
     "agent_ssas": "agent_ssas/src/agent_ssas",   # src 布局
     "agent_security_dll": "foundation/agent-security-dll/src/agent_security_dll",  # src 布局；Windows 二进制随 wheel 内置
+    "security_accel": "foundation/security-accel/src/security_accel",
     "security_mask": "foundation/security-mask/src/security_mask",
     "jiuwenbox": "jiuwenbox/src/jiuwenbox",      # src 布局
     "security_gateway": "security_gateway/src",  # src 目录即包（同其成员 pyproject 的 package-dir）
@@ -47,6 +49,12 @@ package_data = {
         "configs/llm/*.example.yaml",
         "stages/prompts/*.txt",
     ],
+}
+
+# 禁止把本地调试编译出的原生二进制混入纯 Python 通用 wheel；
+# 需要平台原生扩展 wheel 时，通过 SECURITY_ACCEL_BUILD_NATIVE=1 由 ext_modules 构建并打平台标签。
+exclude_package_data = {
+    "security_accel": ["*.pyd", "*.so", "*.dylib"],
 }
 
 # 过滤包根里的非发布内容（按发现的包名 fnmatch），如 agent_shield/ 下的 tests、native
@@ -92,6 +100,21 @@ for name, path in COMPONENTS.items():
     packages.append(name)
     packages.extend(f"{name}.{sub}" for sub in find_packages(path, exclude=EXCLUDE))
 
+
+def _load_security_accel_ext_config():
+    helper_path = ROOT_DIR / "foundation" / "security-accel" / "build_native.py"
+    if not helper_path.is_file():
+        return [], {}
+    spec = importlib.util.spec_from_file_location("security_accel_build_native", helper_path)
+    if spec is None or spec.loader is None:
+        return [], {}
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.make_setuptools_ext_config("foundation/security-accel/csrc/security_accel.cpp")
+
+
+ext_modules, cmdclass = _load_security_accel_ext_config()
+
 setup(
     packages=packages,
     package_dir=package_dir,
@@ -102,4 +125,7 @@ setup(
         "foundation/agent-security-dll/third_party/LICENSE.Detours.txt",
     ],
     package_data=package_data,
+    exclude_package_data=exclude_package_data,
+    ext_modules=ext_modules,
+    cmdclass=cmdclass,
 )
