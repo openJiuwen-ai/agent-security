@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from .component import PermissionComponent
+from .contentguard import InlineDangerComponent
 from .delguard.component import DeletionGuardComponent
 from .fileguard.component import FileGuardComponent, ImmutableControlPlaneComponent
 from .fileguard.git_control_plane import check_git_tool
@@ -180,6 +181,7 @@ class PermissionEngine:
             ImmutableControlPlaneComponent(),
             NetGuardComponent(),
             UndeterminedShellGuardComponent(),
+            InlineDangerComponent(),
         ]
         return tuple(components)
 
