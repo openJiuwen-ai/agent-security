@@ -63,7 +63,7 @@ def _hits(command: str, depth: int) -> bool:
         return False
     if _redirect_hits(command):
         return True
-    for inner in _backtick_inners(command):
+    for inner in _substitution_inners(command):
         if _hits(inner, depth + 1):
             return True
     for segment in _split_segments(command):
@@ -136,10 +136,13 @@ def _launcher_inner(name: str, args: list[str]) -> str | None:
                 return args[index + 1]
         return None
     for index, arg in enumerate(args):
-        if arg.startswith("-") and "c" in arg.lstrip("-").lower() and index + 1 < len(args):
+        if (
+            arg.startswith("-")
+            and not arg.startswith("--")
+            and "c" in arg[1:].lower()
+            and index + 1 < len(args)
+        ):
             return args[index + 1]
-        if not arg.startswith("-"):
-            break
     return None
 
 
@@ -190,7 +193,7 @@ def _operands(args: list[str]) -> list[str]:
         if skip_next:
             skip_next = False
             continue
-        if arg in {">", ">>", ">|", "<", "<<"}:
+        if arg in {">", ">>", ">|", "<", "<<", "<<<", "<<-"}:
             skip_next = True
             continue
         if arg[:1] in {">", "<"} or arg.startswith("2>") or ">&" in arg:
@@ -297,14 +300,21 @@ def _skip_quote(command: str, index: int) -> int:
     return length
 
 
-def _backtick_inners(command: str) -> list[str]:
+def _substitution_inners(command: str) -> list[str]:
     inners: list[str] = []
     index = 0
     length = len(command)
     while index < length:
         char = command[index]
-        if char in {"'", '"'}:
+        if char == "'":
             index = _skip_quote(command, index)
+            continue
+        if char == '"':
+            end = _skip_quote(command, index)
+            closed = end > index + 1 and command[end - 1] == '"'
+            inner = command[index + 1:end - 1] if closed else command[index + 1:end]
+            inners.extend(_substitution_inners(inner))
+            index = end
             continue
         if char == "`":
             end = command.find("`", index + 1)
@@ -313,5 +323,28 @@ def _backtick_inners(command: str) -> list[str]:
             inners.append(command[index + 1:end])
             index = end + 1
             continue
+        if char == "$" and index + 1 < length and command[index + 1] == "(":
+            inner, index = _paren_inner(command, index + 2)
+            inners.append(inner)
+            continue
         index += 1
     return inners
+
+
+def _paren_inner(command: str, index: int) -> tuple[str, int]:
+    start = index
+    depth = 1
+    length = len(command)
+    while index < length and depth:
+        char = command[index]
+        if char in {"'", '"'}:
+            index = _skip_quote(command, index)
+            continue
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return command[start:index], index + 1
+        index += 1
+    return command[start:], length

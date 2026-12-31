@@ -187,6 +187,13 @@ def _builtins_on(**extra) -> dict:
         'bash.exe -c "useradd -m test"',
         "bash -c 'cp a /etc/passwd'",
         'powershell.exe -Command "net user x /add"',
+        "bash -euo pipefail -c 'useradd -m test'",
+        "su root -c 'useradd -m test'",
+        "su - root -c 'useradd -m test'",
+        "bash --norc -c 'useradd -m test'",
+        "tee /etc/sudoers <<< 'x ALL=(ALL) NOPASSWD:ALL'",
+        'echo "$(useradd -m test)"',
+        'echo "`useradd -m test`"',
     ],
 )
 def test_builtin_account_commands_ask(command: str) -> None:
@@ -218,6 +225,9 @@ def test_builtin_account_commands_ask(command: str) -> None:
         "cat //etc/passwd",
         'git log --grep="fix(abc)"',
         'echo $FOO"("',
+        "bash --norc -c 'ls -la'",
+        "echo '$(useradd -m test)'",
+        "echo '`useradd -m test`'",
     ],
 )
 def test_builtin_account_mentions_allow(command: str) -> None:
@@ -239,17 +249,19 @@ def test_disabled_builtins_do_not_ask_useradd() -> None:
     assert result.risk_level is RiskLevel.NONE
 
 
-def test_master_on_builtin_useradd_marks_high_without_patterns() -> None:
-    result = _check(
-        {
-            "package_builtin_rules": False,
-            "tools": {"bash": "allow"},
-            "high_risk_command": {"enabled": True},
-        },
-        "useradd -m test",
-    )
-    # Allowlist may still DENY useradd; the builtin mark is the risk level.
-    assert result.risk_level is RiskLevel.HIGH
+def test_master_on_builtin_useradd_asks_without_patterns() -> None:
+    config = {
+        "package_builtin_rules": False,
+        "shell_allowlist": None,
+        "tools": {"bash": "ask"},
+        "high_risk_command": {"enabled": True},
+    }
+    hit = _check(config, "useradd -m test")
+    assert hit.permission is PermissionLevel.ASK
+    assert hit.risk_level is RiskLevel.HIGH
+    miss = _check(config, "cat /etc/passwd")
+    assert miss.permission is PermissionLevel.ASK
+    assert miss.risk_level is RiskLevel.NONE
 
 
 def test_master_off_always_on_builtin_useradd_asks() -> None:
