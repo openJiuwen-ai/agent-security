@@ -13,7 +13,14 @@ from openjiuwen.core.single_agent.rail.base import (
     AgentCallbackEvent,
 )
 
+from agent_ssas.core.framework.config.settings import (
+    DEFAULT_MAX_CACHED_AGGREGATION_SESSIONS,
+)
+
 logger = logging.getLogger(__name__)
+
+# session_id 为空时三个序号池共用的占位 key
+_NO_SESSION_KEY = "__no_session__"
 
 
 class IDManager:
@@ -39,17 +46,19 @@ class IDManager:
       避免 ctx.extra 已有更大序号时被池内旧值覆盖(如池 LRU 淘汰后
       session 又被访问的场景)。
 
-    LRU 池防止 session 无限增长导致内存泄漏。
-    后续版本将基于 session_end 事件实现精确生命周期管理。
-    """
+    池容量为 max_cached_aggregation_sessions(与聚合器会话表、preprocessor
+    聚合结构缓存共用同一配置),防止 session 无限增长导致内存泄漏。
 
-    # LRU 池最大 session 数
-    _MAX_SESSIONS = 100
+    会话生命周期:宿主上报 session_end 时调用 release_session() 主动释放三个
+    池中的条目,把容量让给活跃会话。
+    """
 
     # session 无记录时的未知序号哨兵值
     _SEQ_UNKNOWN = -1
 
-    def __init__(self):
+    def __init__(
+        self, max_cached_aggregation_sessions: int = DEFAULT_MAX_CACHED_AGGREGATION_SESSIONS,
+    ):
         # session_id → interaction_seq 的 LRU 池
         # OrderedDict 实现 LRU:最近访问的在末尾,满了从头部淘汰
         self._session_interaction_seqs: OrderedDict[str, int] = OrderedDict()
@@ -57,7 +66,46 @@ class IDManager:
         self._session_llm_call_seqs: OrderedDict[str, int] = OrderedDict()
         # session_id → tool_call_seq 的 LRU 池(语义:session 内第几次工具调用)
         self._session_tool_call_seqs: OrderedDict[str, int] = OrderedDict()
+        self._max_cached_aggregation_sessions = max_cached_aggregation_sessions
         self._lock = Lock()
+
+    @staticmethod
+    def _pool_key(session_id: str) -> str:
+        """session_id 为空时映射为占位 key,避免与真实会话冲突。"""
+        return session_id if session_id else _NO_SESSION_KEY
+
+    # ------------------------------------------------------------------
+    # 会话级生命周期:释放序号池条目
+    # ------------------------------------------------------------------
+
+    def release_session(self, session_id: str) -> None:
+        """主动释放会话在三个序号池中的条目(宿主上报 session_end 时调用)。"""
+        key = self._pool_key(session_id)
+        with self._lock:
+            for pool in self._seq_pools():
+                pool.pop(key, None)
+
+    def has_session(self, session_id: str) -> bool:
+        """会话是否仍在 interaction 序号池中。"""
+        key = self._pool_key(session_id)
+        with self._lock:
+            return key in self._session_interaction_seqs
+
+    def _seq_pools(self) -> tuple[OrderedDict[str, int], ...]:
+        """按 interaction / llm_call / tool_call 顺序返回三个序号池(调用方需持有 self._lock)。"""
+        return (
+            self._session_interaction_seqs,
+            self._session_llm_call_seqs,
+            self._session_tool_call_seqs,
+        )
+
+    def _evict_oldest(self, pool: OrderedDict[str, int], field: str) -> None:
+        """淘汰池中最久未使用的会话(调用方需持有 self._lock)。"""
+        evicted_key, evicted_seq = pool.popitem(last=False)
+        logger.info(
+            "LRU 淘汰 session 序号池条目: session=%s %s=%d",
+            evicted_key, field, evicted_seq,
+        )
 
     # ------------------------------------------------------------------
     # 通用 LRU 序号池操作(读 / 自增),三个序号池共用同一套逻辑
@@ -69,7 +117,7 @@ class IDManager:
         session 无记录时返回 -1(未知),不向池内写入,避免把"未知"
         固化为初始计数。
         """
-        key = session_id if session_id else "__no_session__"
+        key = self._pool_key(session_id)
         with self._lock:
             if key in pool:
                 # 已存在,移到末尾(LRU 最近使用)
@@ -89,7 +137,7 @@ class IDManager:
         交互进行中(自动节点生成依赖此行为),因此无记录时创建并返回 -1
         供调用方(ensure_interaction_seq 的非自增分支)兼容旧语义。
         """
-        key = session_id if session_id else "__no_session__"
+        key = self._pool_key(session_id)
         with self._lock:
             if key in self._session_interaction_seqs:
                 # 已存在,移到末尾(LRU 最近使用)
@@ -97,10 +145,8 @@ class IDManager:
                 self._session_interaction_seqs[key] = seq
                 return seq
             # 新 session,检查池是否已满
-            if len(self._session_interaction_seqs) >= self._MAX_SESSIONS:
-                # LRU 淘汰:弹出最久未使用的(头部)
-                evicted_key, _ = self._session_interaction_seqs.popitem(last=False)
-                logger.info("LRU 淘汰 session: %s", evicted_key)
+            if len(self._session_interaction_seqs) >= self._max_cached_aggregation_sessions:
+                self._evict_oldest(self._session_interaction_seqs, "interaction_seq")
             # 创建新 session 的 interaction_seq,初始值 -1
             self._session_interaction_seqs[key] = -1
             return -1
@@ -110,7 +156,7 @@ class IDManager:
 
         单次加锁完成读-改-写,避免并发竞态。
         """
-        key = session_id if session_id else "__no_session__"
+        key = self._pool_key(session_id)
         with self._lock:
             if key in self._session_interaction_seqs:
                 # 已存在,移到末尾(LRU 最近使用)并自增
@@ -119,9 +165,8 @@ class IDManager:
                 self._session_interaction_seqs[key] = seq
                 return seq
             # 新 session,检查池是否已满
-            if len(self._session_interaction_seqs) >= self._MAX_SESSIONS:
-                evicted_key, _ = self._session_interaction_seqs.popitem(last=False)
-                logger.info("LRU 淘汰 session: %s", evicted_key)
+            if len(self._session_interaction_seqs) >= self._max_cached_aggregation_sessions:
+                self._evict_oldest(self._session_interaction_seqs, "interaction_seq")
             # 创建新 session,初始值 -1,自增后为 0
             self._session_interaction_seqs[key] = 0
             return 0
@@ -153,21 +198,19 @@ class IDManager:
         return -1
 
     def _bump_seq_in_pool(
-        self, pool: OrderedDict[str, int], session_id: str, floor: int
+        self, pool: OrderedDict[str, int], session_id: str, floor: int, field: str,
     ) -> int:
         """以 max(池内当前值, floor) 为基准在池中自增并返回新值。
 
         floor 取自 ctx.extra 已有有效序号,保证与 ctx.extra 值的一致性
         (如池 LRU 淘汰后 session 又被访问时,不回退到更小的序号)。
         """
-        key = session_id if session_id else "__no_session__"
+        key = self._pool_key(session_id)
         with self._lock:
             current = pool.pop(key, -1)
             seq = max(current, floor) + 1
-            if len(pool) >= self._MAX_SESSIONS:
-                # LRU 淘汰:弹出最久未使用的(头部)
-                evicted_key, _ = pool.popitem(last=False)
-                logger.info("LRU 淘汰 session: %s", evicted_key)
+            if len(pool) >= self._max_cached_aggregation_sessions:
+                self._evict_oldest(pool, field)
             pool[key] = seq
             return seq
 
@@ -192,7 +235,7 @@ class IDManager:
         extra_seq = self._extra_seq(ctx, "llm_call_seq")
         if event == AgentCallbackEvent.BEFORE_MODEL_CALL:
             seq = self._bump_seq_in_pool(
-                self._session_llm_call_seqs, session_id, extra_seq
+                self._session_llm_call_seqs, session_id, extra_seq, "llm_call_seq",
             )
         elif extra_seq != self._SEQ_UNKNOWN:
             # ctx.extra 已有有效序号(如同 ctx 内其他组件写入),优先复用
@@ -223,7 +266,7 @@ class IDManager:
         extra_seq = self._extra_seq(ctx, "tool_call_seq")
         if event == AgentCallbackEvent.BEFORE_TOOL_CALL:
             seq = self._bump_seq_in_pool(
-                self._session_tool_call_seqs, session_id, extra_seq
+                self._session_tool_call_seqs, session_id, extra_seq, "tool_call_seq",
             )
         elif extra_seq != self._SEQ_UNKNOWN:
             # ctx.extra 已有有效序号(如同一工具调用的 BEFORE 事件写入),优先复用

@@ -144,6 +144,16 @@ class SQLiteStore:
         self._conn.commit()
         # 旧库迁移:补充 timestamp_text 列并回填历史数据
         self._migrate_timestamp_text()
+        # 旧库迁移:为 events 表补充 end_reason 列
+        self._migrate_end_reason()
+
+    def _migrate_end_reason(self) -> None:
+        """为旧库的 events 表补充 end_reason 列(交互级合成结束原因,默认空串)。"""
+        cursor = self._conn.execute("PRAGMA table_info(events)")
+        columns = {row[1] for row in cursor.fetchall()}
+        if "end_reason" not in columns:
+            self._conn.execute("ALTER TABLE events ADD COLUMN end_reason TEXT")
+            self._conn.commit()
 
     def _migrate_timestamp_text(self) -> None:
         """为旧库补充 timestamp_text 列并回填历史数据。
@@ -221,8 +231,9 @@ class SQLiteStore:
             """
             INSERT OR REPLACE INTO events
                 (event_id, event_type, event_class, interaction_seq,
-                 session_id, agent_id, trace_id, timestamp, timestamp_text, data)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 session_id, agent_id, trace_id, timestamp, timestamp_text,
+                 end_reason, data)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 record.get("event_id", ""),
@@ -234,6 +245,7 @@ class SQLiteStore:
                 record.get("trace_id", ""),
                 timestamp,
                 _format_local_timestamp(timestamp) if timestamp else "",
+                record.get("end_reason", ""),
                 data_json,
             ),
         )
@@ -555,7 +567,8 @@ class SQLiteStore:
         仅删除 timestamp 有效(> 0)且小于 cutoff 的行。timestamp 为 0/NULL/
         缺失的行不删(P1 防御层:历史遗留的无效时间戳行保留待人工处置,
         避免被静默清除)。table 限定白名单
-        (events/alerts/raw_events)防注入;ttl_days <= 0 视为禁用清理。
+        (events/alerts/raw_events)防注入;ttl_days <= 0
+        视为禁用清理。
 
         Args:
             table: 表名,必须为 events / alerts / raw_events 之一。

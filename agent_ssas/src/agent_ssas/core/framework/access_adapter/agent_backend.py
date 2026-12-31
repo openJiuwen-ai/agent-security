@@ -200,13 +200,18 @@ class AgentSSASBackend:
                     event_dict["agent_id"] = unified.event_node.agent_id
                     event_dict["trace_id"] = unified.trace.trace_id
                     event_dict["timestamp"] = unified.event_node.timestamp
+                    event_dict["end_reason"] = unified.event_node.end_reason
                     await self._storage.record_event(event_dict)
                 except Exception:
                     logger.exception("持久化 UnifiedEvent 失败,继续后续流程")
 
                 # 告警写入已移至 ThreatAnalysisPipeline(统一覆盖 notify/auth 模式)
                 assessment = await self._pipeline.run(unified)
-                assessments.append(assessment)
+                # 会话淘汰/空闲超时/session_end 补发的合成结束事件属于其他会话的
+                # 历史交互:照常分析并持久化其告警,但不参与本次上报的风险合并,
+                # 避免历史内容影响当前事件(另一会话)的安全决策
+                if not unified.event_node.end_reason:
+                    assessments.append(assessment)
 
             # 聚合所有事件的 RiskAssessment(取最高风险等级)
             return self._merge_assessments(assessments)

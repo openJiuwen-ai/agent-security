@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import pytest
 
-from agent_ssas.core.framework.config.settings import AgentSSASConfig
+from agent_ssas.core.framework.config.settings import (
+    DEFAULT_MAX_CACHED_AGGREGATION_SESSIONS,
+    AgentSSASConfig,
+)
 from agent_ssas.core.framework.data_preprocessor import DataPreprocessor
 from agent_ssas.core.framework.data_preprocessor.agent_preprocessor import (
     AgentSSASPreprocessor,
-    _MAX_CACHED_TRACES,
 )
 
 
@@ -246,7 +248,11 @@ class TestDataPreprocessor:
 
 
 class TestTraceLRUEviction:
-    """_traces 缓存 LRU 上限淘汰(P3 修复)。"""
+    """_traces 缓存 LRU 上限淘汰(P3 修复)。
+
+    Trace 缓存上限 = max_cached_aggregation_sessions × 5,与 Session 缓存
+    (× 1)、交互输入缓存(× 1)同源于一个配置项。
+    """
 
     @staticmethod
     def _make_raw_event(
@@ -285,8 +291,12 @@ class TestTraceLRUEviction:
     @pytest.mark.level0
     async def test_trace_cache_never_exceeds_max() -> None:
         """验证写入超过上限的 trace 后 dict 长度不超过上限,最旧的被淘汰。"""
-        parser = AgentSSASPreprocessor(AgentSSASConfig())
-        total = _MAX_CACHED_TRACES + 50
+        session_limit = 20
+        max_traces = session_limit * 5
+        parser = AgentSSASPreprocessor(
+            AgentSSASConfig(max_cached_aggregation_sessions=session_limit)
+        )
+        total = max_traces + 50
 
         for i in range(total):
             raw_event = TestTraceLRUEviction._make_raw_event(
@@ -296,14 +306,31 @@ class TestTraceLRUEviction:
             await parser.parse(raw_event)
 
         # 缓存长度不超过上限
-        assert len(parser._traces) <= _MAX_CACHED_TRACES  # pylint: disable=protected-access
+        assert len(parser._traces) <= max_traces  # pylint: disable=protected-access
         # 最旧的 trace(trace-0000 起)被淘汰
         traces = parser._traces  # pylint: disable=protected-access
         assert "trace-0000" not in traces
         assert "trace-0049" not in traces
-        # 最近的 trace 保留(末尾 500 个)
+        # 最近的 trace 保留(末尾 max_traces 个)
         assert f"trace-{total - 1:04d}" in traces
-        assert f"trace-{total - _MAX_CACHED_TRACES:04d}" in traces
+        assert f"trace-{total - max_traces:04d}" in traces
+        # Session 缓存上限 = 配置值本身
+        assert len(parser._sessions) <= session_limit  # pylint: disable=protected-access
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level0
+    async def test_cache_limits_default_to_config_default() -> None:
+        """验证未配置时三处上限均来自默认值 200(trace 为其 5 倍)。"""
+        parser = AgentSSASPreprocessor(AgentSSASConfig())
+        assert parser._max_cached_sessions == DEFAULT_MAX_CACHED_AGGREGATION_SESSIONS  # pylint: disable=protected-access
+        assert parser._max_cached_traces == DEFAULT_MAX_CACHED_AGGREGATION_SESSIONS * 5  # pylint: disable=protected-access
+        assert parser._max_cached_interactions == DEFAULT_MAX_CACHED_AGGREGATION_SESSIONS  # pylint: disable=protected-access
+        preprocessor = DataPreprocessor(AgentSSASConfig())
+        assert (
+            preprocessor.aggregator._max_cached_aggregation_sessions  # pylint: disable=protected-access
+            == DEFAULT_MAX_CACHED_AGGREGATION_SESSIONS
+        )
 
     @staticmethod
     @pytest.mark.unit
@@ -340,43 +367,36 @@ class TestTraceLRUEviction:
     @pytest.mark.level1
     async def test_trace_lru_access_refresh_order() -> None:
         """验证 LRU 命中刷新顺序:再次访问的 trace 不会被优先淘汰。"""
-        parser = AgentSSASPreprocessor(AgentSSASConfig())
-        original_max = _MAX_CACHED_TRACES
-        # 临时调小上限加速测试(直接改模块常量)
-        import agent_ssas.core.framework.data_preprocessor.agent_preprocessor as ap
-
-        ap.set_max_cached_traces(3)
-        try:
-            # 写入 3 个 trace
-            for tid in ("t1", "t2", "t3"):
-                await parser.parse(
-                    TestTraceLRUEviction._make_raw_event(
-                        trace_id=tid, session_id=f"s-{tid}"
-                    )
-                )
-            assert len(parser._traces) == 3  # pylint: disable=protected-access
-
-            # 访问 t1(刷新为最近使用)
+        # 聚合会话上限 1 → trace 上限 5
+        parser = AgentSSASPreprocessor(AgentSSASConfig(max_cached_aggregation_sessions=1))
+        # 写入 5 个 trace(写满上限)
+        for tid in ("t1", "t2", "t3", "t4", "t5"):
             await parser.parse(
                 TestTraceLRUEviction._make_raw_event(
-                    trace_id="t1", session_id="s-t1"
+                    trace_id=tid, session_id=f"s-{tid}"
                 )
             )
+        assert len(parser._traces) == 5  # pylint: disable=protected-access
 
-            # 写入 t4:应淘汰最久未使用的 t2
-            await parser.parse(
-                TestTraceLRUEviction._make_raw_event(
-                    trace_id="t4", session_id="s-t4"
-                )
+        # 访问 t1(刷新为最近使用)
+        await parser.parse(
+            TestTraceLRUEviction._make_raw_event(
+                trace_id="t1", session_id="s-t1"
             )
-            traces = parser._traces  # pylint: disable=protected-access
-            assert len(traces) == 3
-            assert "t2" not in traces
-            assert "t1" in traces
-            assert "t3" in traces
-            assert "t4" in traces
-        finally:
-            ap.set_max_cached_traces(original_max)
+        )
+
+        # 写入 t6:应淘汰最久未使用的 t2
+        await parser.parse(
+            TestTraceLRUEviction._make_raw_event(
+                trace_id="t6", session_id="s-t6"
+            )
+        )
+        traces = parser._traces  # pylint: disable=protected-access
+        assert len(traces) == 5
+        assert "t2" not in traces
+        assert "t1" in traces
+        assert "t3" in traces
+        assert "t6" in traces
 
     @staticmethod
     @pytest.mark.unit
@@ -388,37 +408,168 @@ class TestTraceLRUEviction:
         若 trace 已被淘汰,会重建空 Trace 并重新关联 session 结构,
         事件解析不中断。
         """
-        parser = AgentSSASPreprocessor(AgentSSASConfig())
-        original_max = _MAX_CACHED_TRACES
-        import agent_ssas.core.framework.data_preprocessor.agent_preprocessor as ap
-
-        ap.set_max_cached_traces(2)
-        try:
-            # 写入 t1(将成最旧)
+        # 聚合会话上限 1 → trace 上限 5
+        parser = AgentSSASPreprocessor(AgentSSASConfig(max_cached_aggregation_sessions=1))
+        # 写入 t1(将成最旧)
+        await parser.parse(
+            TestTraceLRUEviction._make_raw_event(
+                trace_id="t1", session_id="s1"
+            )
+        )
+        # 写入 t2..t6:t1 被淘汰
+        for tid in ("t2", "t3", "t4", "t5", "t6"):
             await parser.parse(
                 TestTraceLRUEviction._make_raw_event(
-                    trace_id="t1", session_id="s1"
+                    trace_id=tid, session_id=f"s-{tid}"
                 )
             )
-            # 写入 t2、t3:t1 被淘汰
-            for tid in ("t2", "t3"):
-                await parser.parse(
-                    TestTraceLRUEviction._make_raw_event(
-                        trace_id=tid, session_id=f"s-{tid}"
-                    )
-                )
-            assert "t1" not in parser._traces  # pylint: disable=protected-access
+        assert "t1" not in parser._traces  # pylint: disable=protected-access
 
-            # t1 的 session(s1)再次上报:trace 重建,解析正常
-            events = await parser.parse(
-                TestTraceLRUEviction._make_raw_event(
-                    trace_id="t1", session_id="s1"
-                )
+        # t1 的 session(s1)再次上报:trace 重建,解析正常
+        events = await parser.parse(
+            TestTraceLRUEviction._make_raw_event(
+                trace_id="t1", session_id="s1"
             )
-            assert len(events) >= 1
-            node = events[-1].event_node
-            assert events[-1].trace.trace_id == "t1"
-            # 重建的 trace 中节点正常注册
-            assert node.node_id in events[-1].trace.all_nodes
-        finally:
-            ap.set_max_cached_traces(original_max)
+        )
+        assert len(events) >= 1
+        node = events[-1].event_node
+        assert events[-1].trace.trace_id == "t1"
+        # 重建的 trace 中节点正常注册
+        assert node.node_id in events[-1].trace.all_nodes
+
+
+def _invoke_start_raw_event(session_id: str, trace_id: str, query: str) -> dict:
+    """构造 invoke_start raw_event。"""
+    return {
+        "common": {
+            "source": "AgentSSASSecurityRail",
+            "event_type": "invoke_start",
+            "event_class": "lifecycle",
+            "timestamp": 1715000000.0,
+            "interaction_seq": 0,
+            "session_id": session_id,
+            "agent_id": "test-agent",
+            "trace_id": trace_id,
+            "llm_call_seq": -1,
+            "tool_call_seq": -1,
+        },
+        "payload": {"content": {"query": query}},
+        "metadata": {},
+    }
+
+
+def _session_end_raw_event(session_id: str, trace_id: str = "") -> dict:
+    """构造 session_end raw_event(宿主会话结束时上报)。"""
+    return {
+        "common": {
+            "source": "AgentSSASSecurityRail",
+            "event_type": "session_end",
+            "event_class": "lifecycle",
+            "timestamp": 1715000002.0,
+            "interaction_seq": -1,
+            "session_id": session_id,
+            "agent_id": "test-agent",
+            "trace_id": trace_id,
+            "llm_call_seq": -1,
+            "tool_call_seq": -1,
+        },
+        "payload": {},
+        "metadata": {},
+    }
+
+
+class TestSessionLifecycle:
+    """session_end 上报与 LRU 淘汰时的会话缓存释放、在途交互结束。"""
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level0
+    async def test_session_end_releases_cache_and_finalizes_inflight() -> None:
+        """session_end 释放会话缓存,并为在途交互补发 end_reason=session_end 事件。"""
+        preprocessor = DataPreprocessor(AgentSSASConfig())
+        await preprocessor.parse(
+            _invoke_start_raw_event("s-end", "trace-end", "hello")
+        )
+        parser = preprocessor._default_parser  # pylint: disable=protected-access
+        assert "s-end" in parser._sessions  # pylint: disable=protected-access
+        assert ("s-end", 0) in parser._interaction_queries  # pylint: disable=protected-access
+
+        events = await preprocessor.parse(_session_end_raw_event("s-end", "trace-end"))
+
+        # 基础事件:session 节点的结束端
+        base = events[0].event_node
+        assert base.event_type == "session_end"
+        assert base.node_type == "session"
+        assert base.action_name == "session_end"
+        assert base.node_id == "s-end_session"
+        assert base.interaction_seq == -1
+        # 补发的交互级事件:带上用户输入、无输出、end_reason 标记
+        finalized = [e for e in events if e.event_node.event_type == "one_interaction_event"]
+        assert len(finalized) == 1
+        assert finalized[0].event_node.end_reason == "session_end"
+        assert finalized[0].event_node.input_content == "hello"
+        assert finalized[0].event_node.output_content == ""
+        assert finalized[0].to_event_desc()["event_node"]["end_reason"] == "session_end"
+        # 会话缓存已释放
+        assert "s-end" not in parser._sessions  # pylint: disable=protected-access
+        assert ("s-end", 0) not in parser._interaction_queries  # pylint: disable=protected-access
+        assert "s-end" not in preprocessor.aggregator._active_session_traces  # pylint: disable=protected-access
+
+        # 会话再次上报视为新会话:重新自动生成 session_start
+        events = await preprocessor.parse(
+            _invoke_start_raw_event("s-end", "trace-end-2", "again")
+        )
+        assert events[0].event_node.event_type == "session_start"
+        assert "s-end" in parser._sessions  # pylint: disable=protected-access
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    async def test_session_end_for_unknown_session_is_noop() -> None:
+        """未知会话的 session_end 不补生成 session_start、不产生聚合事件。"""
+        preprocessor = DataPreprocessor(AgentSSASConfig())
+        events = await preprocessor.parse(_session_end_raw_event("s-unknown"))
+        assert len(events) == 1
+        assert events[0].event_node.event_type == "session_end"
+        parser = preprocessor._default_parser  # pylint: disable=protected-access
+        assert "s-unknown" not in parser._sessions  # pylint: disable=protected-access
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    async def test_session_end_without_inflight_interaction_emits_nothing() -> None:
+        """完备会话(交互已正常结束)收到 session_end 不产生任何聚合事件。"""
+        preprocessor = DataPreprocessor(AgentSSASConfig())
+        await preprocessor.parse(_invoke_start_raw_event("s-done", "t", "q"))
+        invoke_end = _invoke_start_raw_event("s-done", "t", "q")
+        invoke_end["common"]["event_type"] = "invoke_end"
+        invoke_end["payload"] = {"content": {"result": "ok"}}
+        events = await preprocessor.parse(invoke_end)
+        assert any(e.event_node.event_type == "one_interaction_event" for e in events)
+
+        events = await preprocessor.parse(_session_end_raw_event("s-done", "t"))
+        assert [e.event_node.event_type for e in events] == ["session_end"]
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    async def test_capacity_eviction_finalizes_inflight_and_logs(caplog) -> None:
+        """超出聚合会话上限时,解析器与聚合器同步淘汰最旧会话并记录日志。"""
+        import logging
+
+        preprocessor = DataPreprocessor(AgentSSASConfig(max_cached_aggregation_sessions=1))
+        await preprocessor.parse(_invoke_start_raw_event("s-old", "t-old", "old query"))
+        with caplog.at_level(logging.INFO, logger="agent_ssas.core.framework.data_preprocessor"):
+            events = await preprocessor.parse(_invoke_start_raw_event("s-new", "t-new", "new query"))
+        parser = preprocessor._default_parser  # pylint: disable=protected-access
+        assert "s-old" not in parser._sessions  # pylint: disable=protected-access
+        assert "s-old" not in preprocessor.aggregator._active_session_traces  # pylint: disable=protected-access
+        # 被淘汰会话的在途交互以 end_reason=evicted 补发
+        finalized = [e for e in events if e.event_node.end_reason == "evicted"]
+        assert len(finalized) == 1
+        assert finalized[0].event_node.session_id == "s-old"
+        assert finalized[0].event_node.input_content == "old query"
+        # 淘汰不再静默:解析器与聚合器各记录一条日志
+        messages = [r.getMessage() for r in caplog.records]
+        assert any("s-old" in m and "LRU" in m for m in messages)
+        assert any("s-old" in m and "evicted" in m for m in messages)

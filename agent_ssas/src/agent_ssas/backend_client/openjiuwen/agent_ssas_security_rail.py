@@ -62,11 +62,30 @@ class AgentSSASSecurityRail(BaseSecurityRail):
 
     supported_events: set[AgentCallbackEvent] = _PIPELINE_EVENTS
 
-    def __init__(self, backend: AgentSSASBackendProtocol, policy_name: str = "observe_only") -> None:
+    def __init__(
+        self,
+        backend: AgentSSASBackendProtocol,
+        policy_name: str = "observe_only",
+        max_cached_aggregation_sessions: int | None = None,
+    ) -> None:
+        """初始化事件采集 Rail。
+
+        参数:
+            backend: AgentSSAS 后端(进程内或 HTTP 远程)。
+            policy_name: 决策策略模式名。
+            max_cached_aggregation_sessions: IDManager 序号池容量,应与服务端
+                AgentSSASConfig.max_cached_aggregation_sessions 一致(三处聚合
+                会话缓存同步淘汰);None 时使用默认值 200。
+        """
         super().__init__()
         self._backend = backend
         # 创建各模块实例
-        self._id_manager = IDManager()
+        if max_cached_aggregation_sessions is None:
+            self._id_manager = IDManager()
+        else:
+            self._id_manager = IDManager(
+                max_cached_aggregation_sessions=max_cached_aggregation_sessions,
+            )
         self._event_builder = EventBuilder(self._id_manager)
         self._event_filter = EventFilter()
         self._event_reporter = EventReporter(backend, policy_name)
@@ -118,6 +137,35 @@ class AgentSSASSecurityRail(BaseSecurityRail):
             )
         ctx.extra["_interrupt_decision"] = decision
         await self.apply_security_decision(security_ctx, decision)
+
+    # ------------------------------------------------------------------
+    # 会话生命周期:session_end 上报
+    # ------------------------------------------------------------------
+
+    async def report_session_end(
+        self, session_id: str, agent_id: str = "", trace_id: str = "",
+    ) -> None:
+        """宿主会话结束时上报 session_end 并释放该会话的序号池条目。
+
+        agent-core 没有 session_end 回调事件,由宿主在会话关闭/会话适配器
+        释放时显式调用。服务端收到后结束该会话的在途交互
+        (end_reason="session_end")并释放其聚合缓存;本地先释放序号池条目,
+        把容量让给活跃会话。上报 fail-open,失败仅记录日志。
+
+        参数:
+            session_id: 结束的会话 ID。
+            agent_id: 智能体 ID(可缺省)。
+            trace_id: 最近一次 trace_id(可缺省)。
+        """
+        if not session_id:
+            return
+        self._id_manager.release_session(session_id)
+        raw_event = self._event_builder.build_session_end_event(
+            session_id=session_id,
+            agent_id=agent_id,
+            trace_id=trace_id,
+        )
+        await self._event_reporter.safe_report(raw_event)
 
     async def close(self) -> None:
         """释放后端持有的资源(幂等,可重复调用)。

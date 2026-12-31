@@ -470,3 +470,64 @@ class TestPeriodicTTLCleanup:
         assert backend._cleanup_task is None  # pylint: disable=protected-access
         # close 幂等:无在途任务时安全返回
         await backend.close()
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    async def test_evicted_interaction_persisted_with_end_reason_and_not_merged(
+        ssas_home: Path,
+    ) -> None:
+        """容量淘汰补发的 end_reason 事件被持久化(独立列),但其风险不参与本次上报的合并。"""
+        config = AgentSSASConfig(ssas_home=str(ssas_home), max_cached_aggregation_sessions=1)
+        backend = AgentSSASBackend(config)
+        await backend.initialize()
+        try:
+            async def _run(unified):
+                # 合成结束事件视为高风险:若被合并,本次上报会返回 high
+                if unified.event_node.end_reason:
+                    return RiskAssessment(risk_level=RiskLevel.HIGH)
+                return RiskAssessment(risk_level=RiskLevel.SAFE)
+
+            backend._pipeline.run = _run  # pylint: disable=protected-access
+
+            old = _make_raw_event()
+            old["common"].update({"event_type": "invoke_start", "session_id": "s-old"})
+            await backend.report_event(old)
+            new = _make_raw_event()
+            new["common"].update({"event_type": "invoke_start", "session_id": "s-new"})
+            assessment = await backend.report_event(new)
+
+            # 另一会话的历史交互不影响当前事件的风险决策
+            assert assessment.risk_level == RiskLevel.SAFE
+            # 但合成事件照常持久化,且 end_reason 可按列查询
+            rows = backend._storage._conn.execute(  # pylint: disable=protected-access
+                "SELECT event_type, end_reason FROM events WHERE session_id = 's-old'"
+            ).fetchall()
+            assert ("one_interaction_event", "evicted") in rows
+        finally:
+            await backend.close()
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    async def test_session_end_report_persists_session_end_event(ssas_home: Path) -> None:
+        """宿主上报 session_end 经 report_event 走通:落库 session_end 事件并补发在途交互。"""
+        config = AgentSSASConfig(ssas_home=str(ssas_home))
+        backend = AgentSSASBackend(config)
+        await backend.initialize()
+        try:
+            start = _make_raw_event()
+            start["common"]["event_type"] = "invoke_start"
+            await backend.report_event(start)
+            end = _make_raw_event()
+            end["common"].update({"event_type": "session_end", "interaction_seq": -1})
+            end["payload"] = {}
+            assessment = await backend.report_event(end)
+            assert assessment.risk_level == RiskLevel.SAFE
+            stored = await backend._storage.get_events(session_id="test-session")  # pylint: disable=protected-access
+            types = sorted(e["event_type"] for e in stored)
+            assert "session_end" in types
+            finalized = [e for e in stored if e.get("end_reason") == "session_end"]
+            assert len(finalized) == 1 and finalized[0]["event_type"] == "one_interaction_event"
+        finally:
+            await backend.close()

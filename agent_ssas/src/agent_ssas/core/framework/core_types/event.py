@@ -16,6 +16,18 @@ from dataclasses import dataclass, field
 # 当前 event 格式版本号(见文档 5.11 节 event 格式版本号管理)
 CURRENT_EVENT_VERSION = "1.0"
 
+# 交互级聚合事件(one_interaction_event)的结束原因标记(EventNode.end_reason)。
+# 空串表示由真实 invoke_end 正常聚合;以下取值表示真实 invoke_end 始终未到达,
+# 由系统在下列时机合成结束信号(不是会话级结束标记,被淘汰/空闲的会话可能
+# 稍后继续对话):
+# - evicted: 会话因超出 max_cached_aggregation_sessions 被容量淘汰
+# - idle_timeout: 会话空闲超过 aggregation_session_idle_timeout
+# - session_end: 宿主上报了 session_end 基础事件
+END_REASON_NORMAL = ""
+END_REASON_EVICTED = "evicted"
+END_REASON_IDLE_TIMEOUT = "idle_timeout"
+END_REASON_SESSION_END = "session_end"
+
 
 @dataclass
 class DataNode:
@@ -82,6 +94,11 @@ class EventNode:
     # 非 invoke_start 事件通过 (session_id, interaction_seq) 缓存回查本交互的
     # 用户 query,使报告链路在仅携带当前事件节点时仍能取到交互输入
     interaction_input: str = ""
+
+    # 交互级结束原因(仅 one_interaction_event 聚合事件有值,取值见
+    # END_REASON_* 常量):空串表示真实 invoke_end 正常聚合;非空表示该交互
+    # 因真实 invoke_end 未到达而被系统合成结束,下游不应将其当作完整交互评估
+    end_reason: str = END_REASON_NORMAL
 
 
 @dataclass
@@ -193,6 +210,7 @@ class UnifiedEvent:
             "deny_reason": node.deny_reason,
             "risk_assessment": node.risk_assessment,
             "interaction_input": node.interaction_input,
+            "end_reason": node.end_reason,
         }
 
     @staticmethod

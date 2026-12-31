@@ -32,29 +32,13 @@ from agent_ssas.core.framework.utils.id_utils import new_event_id
 
 logger = logging.getLogger(__name__)
 
-# LRU 缓池最大 session 数, 防止长期运行内存泄漏
-_MAX_CACHED_SESSIONS = 100
-
-# LRU 缓池最大 trace 数, 防止长期运行内存泄漏(Trace 含 all_nodes/all_data)
-# 设为 _MAX_CACHED_SESSIONS 的 5 倍: 常规场景 session 与 trace 近似一一对应,
-# 保证活跃 session 的 trace 不会被提前淘汰
-_MAX_CACHED_TRACES = 500
-
-
-
-def set_max_cached_traces(limit: int) -> None:
-    """Adjust the trace cache ceiling used by the preprocessor."""
-
-    global _MAX_CACHED_TRACES
-    _MAX_CACHED_TRACES = limit
-
-
-# 交互输入缓存的最大 interaction 数, 防止长期运行内存泄漏
-# 与 _MAX_CACHED_SESSIONS 同量级(每个 session 常驻少量活跃 interaction)
-_MAX_CACHED_INTERACTIONS = 100
+# Trace 缓存上限相对聚合会话上限的倍数:常规场景 session 与 trace 近似一一对应,
+# 放大后保证活跃 session 的 trace 不会被提前淘汰(Trace 含 all_nodes/all_data)
+_TRACE_CACHE_MULTIPLIER = 5
 
 # event_type → node_type 的映射表(文档 5.7 节、5.8.2 节)
 _EVENT_TYPE_TO_NODE_TYPE: dict[str, str] = {
+    "session_end": "session",
     "invoke_start": "interaction",
     "invoke_end": "interaction",
     "llm_input": "llm_call",
@@ -176,6 +160,11 @@ class AgentSSASPreprocessor:
     7. 处理无 session_start/end 事件时的自动 node 生成(5.10 节)
     8. 设置 parent_node_id 和 next_node_id
     9. 缺失字段填充默认值
+
+    会话缓存上限来自 config.max_cached_aggregation_sessions(与聚合器会话表、
+    IDManager 序号池共用同一配置):Session 缓存按该值,Trace 缓存按其 5 倍,
+    交互输入缓存按其 1 倍;超限按 LRU 淘汰并记录日志。
+    收到宿主上报的 session_end 事件时,清理该会话的全部缓存并释放其条目。
     """
 
     def __init__(self, config: AgentSSASConfig) -> None:
@@ -186,6 +175,12 @@ class AgentSSASPreprocessor:
         self._config = config
         # 并发安全锁: report_event 是 async, 可能并发调用 parse
         self._lock = asyncio.Lock()
+        # session_id → Session 的缓存(增量构建,LRU 上限 = 聚合会话上限)
+        self._max_cached_sessions = config.max_cached_aggregation_sessions
+        # trace_id → Trace 的缓存上限 = 聚合会话上限 × 5
+        self._max_cached_traces = config.max_cached_aggregation_sessions * _TRACE_CACHE_MULTIPLIER
+        # 交互输入缓存上限 = 聚合会话上限(每个 session 常驻少量活跃 interaction)
+        self._max_cached_interactions = config.max_cached_aggregation_sessions
         # trace_id → Trace 的缓存(增量构建)
         # 用 OrderedDict 实现 LRU: 最近访问的在末尾, 满了从头部淘汰
         # (Trace 含 all_nodes/all_data, 无淘汰会内存泄漏)
@@ -377,6 +372,10 @@ class AgentSSASPreprocessor:
         if node_type != "session":
             self._last_node_id[session_id] = node_id
 
+        # 宿主上报 session_end:释放该会话的全部缓存(在途交互由聚合器结束)
+        if event_type == "session_end":
+            self._release_session(session_id)
+
         # 生成 event_id
         event_id = new_event_id()
 
@@ -431,7 +430,7 @@ class AgentSSASPreprocessor:
             self._traces.move_to_end(meta.trace_id)
         else:
             # 新 trace: 检查 LRU 上限, 满则淘汰最久未使用的
-            if len(self._traces) >= _MAX_CACHED_TRACES:
+            if len(self._traces) >= self._max_cached_traces:
                 evicted_tid, _evicted_trace = self._traces.popitem(last=False)
                 logger.info("LRU 淘汰 trace 缓存: %s", evicted_tid)
             trace = Trace(
@@ -450,10 +449,13 @@ class AgentSSASPreprocessor:
             self._sessions.move_to_end(meta.session_id)
         else:
             # 新 session: 检查 LRU 上限, 满则淘汰最久未使用的
-            if len(self._sessions) >= _MAX_CACHED_SESSIONS:
+            if len(self._sessions) >= self._max_cached_sessions:
                 evicted_sid, _evicted_session = self._sessions.popitem(last=False)
-                self._evict_session_cache(evicted_sid)
-                logger.info("LRU 淘汰 session 缓存: %s", evicted_sid)
+                released = self._evict_session_cache(evicted_sid)
+                logger.info(
+                    "LRU 淘汰 session 缓存: %s, released %d cached entrie(s)",
+                    evicted_sid, released,
+                )
             session = Session(
                 session_id=meta.session_id,
                 session_node_id="",
@@ -462,13 +464,14 @@ class AgentSSASPreprocessor:
             self._sessions[meta.session_id] = session
             trace.sessions.append(session)
 
-            # 自动生成 session 节点(5.10 节)
-            auto_event = self._create_auto_session(
-                trace=trace,
-                meta=meta,
-            )
-            if auto_event is not None:
-                auto_events.append(auto_event)
+            # 自动生成 session 节点(5.10 节);session_end 不补生成 session_start
+            if meta.event_type != "session_end":
+                auto_event = self._create_auto_session(
+                    trace=trace,
+                    meta=meta,
+                )
+                if auto_event is not None:
+                    auto_events.append(auto_event)
 
         # 确保 Interaction 存在(5.10 节:自动生成 interaction)
         interaction: Interaction | None = None
@@ -498,18 +501,22 @@ class AgentSSASPreprocessor:
 
         return trace, session, interaction, auto_events
 
-    def _evict_session_cache(self, session_id: str) -> None:
-        """清理指定 session 的所有缓存.
+    def _evict_session_cache(self, session_id: str) -> int:
+        """清理指定 session 的所有缓存,返回释放的缓存条目数.
 
-        在 LRU 淘汰时调用, 清理 _interactions、_interaction_queries 和
-        _last_node_id 中属于该 session 的条目, 防止内存泄漏.
+        在 LRU 淘汰或收到 session_end 时调用, 清理 _interactions、
+        _interaction_queries 和 _last_node_id 中属于该 session 的条目, 防止内存泄漏.
 
         参数 session_id: 被淘汰的会话 ID.
+
+        返回: 释放的缓存条目总数.
         """
+        released = 0
         # 清理该 session 的所有 interaction 缓存
         keys_to_remove = [k for k in self._interactions if k[0] == session_id]
         for k in keys_to_remove:
             del self._interactions[k]
+        released += len(keys_to_remove)
 
         # 清理该 session 的交互输入(query)缓存
         query_keys_to_remove = [
@@ -517,9 +524,26 @@ class AgentSSASPreprocessor:
         ]
         for k in query_keys_to_remove:
             del self._interaction_queries[k]
+        released += len(query_keys_to_remove)
 
         # 清理 last_node_id
-        self._last_node_id.pop(session_id, None)
+        if self._last_node_id.pop(session_id, None) is not None:
+            released += 1
+        return released
+
+    def _release_session(self, session_id: str) -> None:
+        """宿主上报 session_end 时释放会话:移出 Session 缓存并清理其全部关联缓存.
+
+        参数 session_id: 结束的会话 ID.
+        """
+        if not session_id:
+            return
+        self._sessions.pop(session_id, None)
+        released = self._evict_session_cache(session_id)
+        logger.info(
+            "session_end 释放会话缓存: %s, released %d cached entrie(s)",
+            session_id, released,
+        )
 
     def _resolve_interaction_input(
         self,
@@ -549,8 +573,12 @@ class AgentSSASPreprocessor:
         if event_type == "invoke_start":
             # 写入缓存并更新 LRU 顺序(空 query 也写入,保持语义一致)
             self._interaction_queries.pop(key, None)
-            if len(self._interaction_queries) >= _MAX_CACHED_INTERACTIONS:
-                self._interaction_queries.popitem(last=False)
+            if len(self._interaction_queries) >= self._max_cached_interactions:
+                evicted_key, _ = self._interaction_queries.popitem(last=False)
+                logger.debug(
+                    "LRU 淘汰交互输入缓存: session=%s interaction_seq=%d",
+                    evicted_key[0], evicted_key[1],
+                )
             self._interaction_queries[key] = query
             return query
         # 非 invoke_start:回查缓存(命中则刷新 LRU 顺序)

@@ -235,6 +235,77 @@ class TestAgentSSASConfig:
     @staticmethod
     @pytest.mark.unit
     @pytest.mark.level0
+    def test_max_cached_aggregation_sessions_default_and_from_dict() -> None:
+        """聚合会话上限默认 200,from_dict 可覆盖;空闲超时默认 0(关闭)。"""
+        c = AgentSSASConfig()
+        assert c.max_cached_aggregation_sessions == 200
+        assert c.aggregation_session_idle_timeout == 0.0
+        c2 = AgentSSASConfig.from_dict(
+            {"max_cached_aggregation_sessions": 50, "aggregation_session_idle_timeout": 600}
+        )
+        assert c2.max_cached_aggregation_sessions == 50
+        assert c2.aggregation_session_idle_timeout == 600.0
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    def test_max_cached_aggregation_sessions_env_override(
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """SSAS_MAX_CACHED_AGGREGATION_SESSIONS / SSAS_AGGREGATION_SESSION_IDLE_TIMEOUT 覆盖配置。"""
+        monkeypatch.setenv("SSAS_MAX_CACHED_AGGREGATION_SESSIONS", "300")
+        monkeypatch.setenv("SSAS_AGGREGATION_SESSION_IDLE_TIMEOUT", "30")
+        c = AgentSSASConfig.from_dict({"max_cached_aggregation_sessions": 50})
+        assert c.max_cached_aggregation_sessions == 300
+        assert c.aggregation_session_idle_timeout == 30.0
+        # 非法环境变量忽略,保留默认值
+        monkeypatch.setenv("SSAS_MAX_CACHED_AGGREGATION_SESSIONS", "abc")
+        monkeypatch.setenv("SSAS_AGGREGATION_SESSION_IDLE_TIMEOUT", "abc")
+        c2 = AgentSSASConfig.from_dict({})
+        assert c2.max_cached_aggregation_sessions == 200
+        assert c2.aggregation_session_idle_timeout == 0.0
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    def test_max_cached_aggregation_sessions_invalid_falls_back_to_default(
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """无效值(0/负数/非 int/bool)在所有构造路径回退默认 200 并告警,而非按 1 处理。"""
+        caplog.set_level(logging.WARNING, logger="agent_ssas.core.framework.config.settings")
+        for invalid in (0, -5, "100", 1.5, True):
+            for config in (
+                AgentSSASConfig(max_cached_aggregation_sessions=invalid),
+                AgentSSASConfig.from_dict({"max_cached_aggregation_sessions": invalid}),
+                dataclasses.replace(AgentSSASConfig(), max_cached_aggregation_sessions=invalid),
+            ):
+                assert config.max_cached_aggregation_sessions == 200
+        assert any("max_cached_aggregation_sessions" in r.message for r in caplog.records)
+        # 有效值不告警
+        caplog.clear()
+        AgentSSASConfig(max_cached_aggregation_sessions=1)
+        AgentSSASConfig.from_dict({"max_cached_aggregation_sessions": 1000})
+        assert not caplog.records
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    def test_aggregation_session_idle_timeout_invalid_disabled(
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """空闲超时无效值(负数/非数值/bool)按 0 关闭并告警;0 与正数合法。"""
+        caplog.set_level(logging.WARNING, logger="agent_ssas.core.framework.config.settings")
+        for invalid in (-1, "100", True):
+            assert AgentSSASConfig(aggregation_session_idle_timeout=invalid).aggregation_session_idle_timeout == 0.0
+        assert any("aggregation_session_idle_timeout" in r.message for r in caplog.records)
+        caplog.clear()
+        assert AgentSSASConfig(aggregation_session_idle_timeout=0).aggregation_session_idle_timeout == 0.0
+        assert AgentSSASConfig(aggregation_session_idle_timeout=12.5).aggregation_session_idle_timeout == 12.5
+        assert not caplog.records
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level0
     def test_from_dict_ignores_unknown_fields() -> None:
         """验证 from_dict 忽略未知字段。"""
         c = AgentSSASConfig.from_dict({"enabled": False, "unknown_field": "value"})

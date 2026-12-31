@@ -73,6 +73,32 @@ class EventBuilder:
 
         return {"common": common, "payload": payload, "metadata": metadata}
 
+    def build_session_end_event(
+        self, session_id: str, agent_id: str = "", trace_id: str = "",
+    ) -> dict[str, Any]:
+        """构建 session_end 生命周期事件(宿主会话结束时由 rail 显式上报)。
+
+        与管线事件同为三层结构;序号字段均为 -1(会话级事件不属于任何交互),
+        服务端据此结束该会话的在途交互并释放其聚合缓存。
+        """
+        common: dict[str, Any] = {
+            "source": "AgentSSASSecurityRail",
+            "event_type": "session_end",
+            "event_class": "lifecycle",
+            "timestamp": time.time(),
+            "interaction_seq": -1,
+            "session_id": session_id,
+            "conversation_id": session_id,
+            "agent_id": agent_id,
+            "trace_id": trace_id,
+            "context_id": "",
+            "llm_call_seq": -1,
+            "tool_call_seq": -1,
+            "subsession_id": "",
+            "tool_call_id": "",
+        }
+        return {"common": common, "payload": {}, "metadata": {}}
+
     @staticmethod
     def _event_type_for(event: AgentCallbackEvent) -> str:
         """将 AgentCallbackEvent 映射为 event_type 字符串。"""

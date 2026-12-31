@@ -34,6 +34,10 @@ class AgentSSASMode(str, Enum):
 # 默认只绑定回环地址,避免未认证的管理端点暴露到网络。
 _DEFAULT_HTTP_HOST = "localhost"
 
+# 聚合会话缓存上限默认值:聚合器会话表 / preprocessor 聚合结构缓存 /
+# IDManager 序号池三处共用,超过后按 LRU 淘汰最久未活跃的会话。
+DEFAULT_MAX_CACHED_AGGREGATION_SESSIONS = 200
+
 
 @dataclass
 class AgentSSASConfig:
@@ -82,6 +86,17 @@ class AgentSSASConfig:
     # notify 达限时跳过本次分析并记录 warning;auth 达限时不再入队,
     # 立即按 auth_timeout_policy 返回默认报告并记录 warning
     max_pending: int = 256
+    # 聚合会话缓存上限(默认 200):只约束"为聚合事件服务的按会话状态"——
+    # 聚合器会话表、preprocessor 中组装聚合事件的 Session/Trace/Interaction
+    # 结构、以及与之同步淘汰的 IDManager 序号池;不是 agent_ssas 全局事件
+    # 缓存上限,也不限制系统可承载的会话数。超过上限时按 LRU 淘汰,被淘汰
+    # 会话若仍有在途交互,会产出 end_reason="evicted" 的交互级聚合事件。
+    # HTTP 模式下客户端(rail 序号池)与服务端(聚合器)需各自配置同一数量级。
+    max_cached_aggregation_sessions: int = DEFAULT_MAX_CACHED_AGGREGATION_SESSIONS
+    # 聚合会话空闲超时(秒,默认 0 关闭):大于 0 时,会话超过该时长没有新事件
+    # 到达,则其仍在途的交互按 end_reason="idle_timeout" 合成结束并释放缓存。
+    # 以事件时间戳判定(懒触发,有新事件到达时才扫描),不使用后台定时器。
+    aggregation_session_idle_timeout: float = 0.0
 
     # AgentSSASSecurityRail 决策策略模式名
     # observe_only: 仅观察,全部放行(默认,避免二次阻断)
@@ -177,6 +192,8 @@ class AgentSSASConfig:
             "risk_report_threshold",
             "auth_timeout",
             "max_pending",
+            "max_cached_aggregation_sessions",
+            "aggregation_session_idle_timeout",
             "decision_policy",
             "modules",
         }
@@ -245,6 +262,7 @@ class AgentSSASConfig:
             "SSAS_REPORT_FILE_TTL_DAYS": "report_file_ttl_days",
             "SSAS_CLEANUP_INTERVAL_HOURS": "cleanup_interval_hours",
             "SSAS_MAX_PENDING": "max_pending",
+            "SSAS_MAX_CACHED_AGGREGATION_SESSIONS": "max_cached_aggregation_sessions",
         }
         for env_key, field_name in int_fields.items():
             val = os.environ.get(env_key)
@@ -258,6 +276,7 @@ class AgentSSASConfig:
         float_fields = {
             "SSAS_HTTP_TIMEOUT": "http_timeout",
             "SSAS_AUTH_TIMEOUT": "auth_timeout",
+            "SSAS_AGGREGATION_SESSION_IDLE_TIMEOUT": "aggregation_session_idle_timeout",
         }
         for env_key, field_name in float_fields.items():
             val = os.environ.get(env_key)
@@ -291,10 +310,47 @@ class AgentSSASConfig:
 
         # 环境变量覆盖后再次校验(直接构造与 dataclasses.replace 由 __post_init__ 校验)
         self._normalize_max_pending()
+        self._normalize_max_cached_aggregation_sessions()
+        self._normalize_aggregation_session_idle_timeout()
 
     def __post_init__(self) -> None:
-        """直接构造与 dataclasses.replace 同样执行 max_pending 校验。"""
+        """直接构造与 dataclasses.replace 同样执行 max_pending 等字段的校验。"""
         self._normalize_max_pending()
+        self._normalize_max_cached_aggregation_sessions()
+        self._normalize_aggregation_session_idle_timeout()
+
+    def _normalize_max_cached_aggregation_sessions(self) -> None:
+        """max_cached_aggregation_sessions 非法时回退默认值 200 并告警。
+
+        与 max_pending 的"按 1 处理"语义不同:缓存上限不是检测开关,若按 1
+        处理会让聚合会话表持续淘汰、在途交互被反复强制结束,严重退化检测
+        输入;因此非 int(含 bool)或小于 1 时回退到默认值,保证基本的
+        聚合能力。所有构造路径(直接构造/replace/from_dict/环境变量)共用。
+        """
+        value = self.max_cached_aggregation_sessions
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            logger.warning(
+                "max_cached_aggregation_sessions=%r 无效,已回退默认值 %d"
+                "(必须为不小于 1 的整数)",
+                value,
+                DEFAULT_MAX_CACHED_AGGREGATION_SESSIONS,
+            )
+            self.max_cached_aggregation_sessions = (
+                DEFAULT_MAX_CACHED_AGGREGATION_SESSIONS
+            )
+
+    def _normalize_aggregation_session_idle_timeout(self) -> None:
+        """aggregation_session_idle_timeout 非法时按 0(关闭)处理并告警。"""
+        value = self.aggregation_session_idle_timeout
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+            logger.warning(
+                "aggregation_session_idle_timeout=%r 无效,已按 0(关闭)处理"
+                "(必须为不小于 0 的秒数)",
+                value,
+            )
+            self.aggregation_session_idle_timeout = 0.0
+            return
+        self.aggregation_session_idle_timeout = float(value)
 
     def _normalize_max_pending(self) -> None:
         """max_pending 小于 1 时按 1 处理(fail-open,与其他配置项一致)。

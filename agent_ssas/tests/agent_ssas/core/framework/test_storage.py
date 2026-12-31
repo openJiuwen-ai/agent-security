@@ -369,6 +369,8 @@ class TestTimestampTextColumn:
             for row in store._conn.execute("PRAGMA table_info(events)").fetchall()  # pylint: disable=protected-access
         }
         assert "timestamp_text" in columns
+        # 同一迁移入口为旧库补充 end_reason 列(交互级合成结束原因)
+        assert "end_reason" in columns
         # 有效 timestamp 回填,无效(<=0)保持 NULL
         row1 = store._conn.execute(  # pylint: disable=protected-access
             "SELECT timestamp_text FROM events WHERE event_id = 'old1'"
@@ -379,6 +381,29 @@ class TestTimestampTextColumn:
         assert row1[0] is not None and len(row1[0]) > 0
         assert row2[0] is None
         store._conn.close()  # pylint: disable=protected-access
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    async def test_record_event_persists_end_reason_column(sqlite_store: SQLiteStore) -> None:
+        """验证 end_reason 既存入独立列(可按列查询)也随 data JSON 完整保留。"""
+        await sqlite_store.record_event(
+            _make_event(
+                event_id="evicted-1",
+                event_type="one_interaction_event",
+                end_reason="evicted",
+            )
+        )
+        await sqlite_store.record_event(_make_event(event_id="normal-1"))
+        rows = sqlite_store._conn.execute(  # pylint: disable=protected-access
+            "SELECT event_id, end_reason FROM events ORDER BY event_id"
+        ).fetchall()
+        assert rows == [("evicted-1", "evicted"), ("normal-1", "")]
+        events = await sqlite_store.get_events(limit=10)
+        assert next(e for e in events if e["event_id"] == "evicted-1")["end_reason"] == "evicted"
+        # 未携带 end_reason 的事件 data JSON 中无该键,按列读取为空串
+        assert "end_reason" not in next(e for e in events if e["event_id"] == "normal-1")
+
 
 
 class TestCleanupExpired:

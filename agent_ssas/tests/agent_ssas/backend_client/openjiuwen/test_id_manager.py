@@ -8,6 +8,9 @@ import pytest
 from openjiuwen.core.single_agent.rail.base import AgentCallbackEvent
 
 from agent_ssas.backend_client.openjiuwen.id_manager import IDManager
+from agent_ssas.core.framework.config.settings import (
+    DEFAULT_MAX_CACHED_AGGREGATION_SESSIONS,
+)
 
 
 class TestIDManager:
@@ -289,3 +292,41 @@ class TestIDManager:
         assert idm.event_class_for(  # pylint: disable=protected-access
             AgentCallbackEvent.BEFORE_TOOL_CALL, "permission_interrupt_tool"
         ) == "security"
+
+
+class TestIDManagerSessionLifecycle:
+    """序号池容量参数与主动释放。"""
+
+    @staticmethod
+    def _ctx(session_id: str) -> MagicMock:
+        ctx = MagicMock()
+        ctx.extra = {}
+        ctx.session = MagicMock()
+        ctx.session.get_session_id.return_value = session_id
+        return ctx
+
+    @staticmethod
+    @pytest.mark.level1
+    def test_default_capacity_matches_config_default():
+        """未传参时序号池容量为默认值 200,可用构造参数覆盖。"""
+        assert IDManager()._max_cached_aggregation_sessions == (  # pylint: disable=protected-access
+            DEFAULT_MAX_CACHED_AGGREGATION_SESSIONS
+        )
+        assert IDManager(max_cached_aggregation_sessions=3)._max_cached_aggregation_sessions == 3  # pylint: disable=protected-access
+
+    @staticmethod
+    @pytest.mark.level1
+    def test_release_session_removes_entries_from_all_pools():
+        """release_session 释放三个池中的条目且不产生快照;之后按新会话从 0 计。"""
+        idm = IDManager()
+        ctx = TestIDManagerSessionLifecycle._ctx("s")
+        idm.ensure_interaction_seq(ctx, AgentCallbackEvent.BEFORE_INVOKE)
+        idm.ensure_llm_call_seq(ctx, AgentCallbackEvent.BEFORE_MODEL_CALL)
+        idm.ensure_tool_call_seq(ctx, AgentCallbackEvent.BEFORE_TOOL_CALL)
+        assert idm.has_session("s")
+
+        idm.release_session("s")
+        assert not idm.has_session("s")
+        assert "s" not in idm._session_llm_call_seqs  # pylint: disable=protected-access
+        assert "s" not in idm._session_tool_call_seqs  # pylint: disable=protected-access
+        assert idm.ensure_interaction_seq(ctx, AgentCallbackEvent.BEFORE_INVOKE) == 0

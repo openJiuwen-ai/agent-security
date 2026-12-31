@@ -14,6 +14,9 @@ from agent_ssas.backend_client.openjiuwen.agent_ssas_security_rail import (
     _PIPELINE_EVENTS,
     AgentSSASSecurityRail,
 )
+from agent_ssas.core.framework.config.settings import (
+    DEFAULT_MAX_CACHED_AGGREGATION_SESSIONS,
+)
 from agent_ssas.core.framework.core_types.assessment import (
     RiskAssessment,
     RiskLevel,
@@ -281,3 +284,82 @@ class TestAgentSSASSecurityRailClose:
         rail.uninit(agent="fake-agent")
         # 无事件循环时跳过调度,但 super().uninit 仍被调用
         assert called_with == ["fake-agent"]
+
+
+def _callback_ctx(session_id: str) -> MagicMock:
+    """构造带 session_id 的最小 AgentCallbackContext mock。"""
+    ctx = MagicMock()
+    ctx.extra = {}
+    ctx.session = MagicMock()
+    ctx.session.get_session_id.return_value = session_id
+    ctx.agent = None
+    ctx.context = None
+    ctx.exception = None
+    return ctx
+
+
+class TestAgentSSASSecurityRailSessionLifecycle:
+    """聚合会话上限传参与 session_end 上报。"""
+
+    @staticmethod
+    @pytest.mark.level1
+    def test_init_passes_capacity_to_id_manager():
+        """max_cached_aggregation_sessions 透传到 IDManager;None 时用默认值 200。"""
+        rail = AgentSSASSecurityRail(backend=MagicMock(), max_cached_aggregation_sessions=7)
+        assert rail._id_manager._max_cached_aggregation_sessions == 7  # pylint: disable=protected-access
+        rail_default = AgentSSASSecurityRail(backend=MagicMock())
+        assert rail_default._id_manager._max_cached_aggregation_sessions == (  # pylint: disable=protected-access
+            DEFAULT_MAX_CACHED_AGGREGATION_SESSIONS
+        )
+
+    @staticmethod
+    @pytest.mark.asyncio
+    @pytest.mark.level1
+    async def test_report_session_end_releases_pool_and_reports():
+        """session_end 先释放本地序号池条目,再以 fail-open 方式上报 session_end 事件。"""
+        reported: list[dict] = []
+
+        async def _report(raw_event):
+            reported.append(raw_event)
+            return RiskAssessment(risk_level=RiskLevel.SAFE)
+
+        backend = MagicMock()
+        backend.report_event = _report
+        rail = AgentSSASSecurityRail(backend=backend)
+        rail._id_manager.ensure_interaction_seq(  # pylint: disable=protected-access
+            _callback_ctx("s-end"), AgentCallbackEvent.BEFORE_INVOKE
+        )
+        rail._id_manager.ensure_llm_call_seq(  # pylint: disable=protected-access
+            _callback_ctx("s-end"), AgentCallbackEvent.BEFORE_MODEL_CALL
+        )
+        assert rail._id_manager.has_session("s-end")  # pylint: disable=protected-access
+
+        await rail.report_session_end("s-end", agent_id="a1", trace_id="t1")
+
+        assert not rail._id_manager.has_session("s-end")  # pylint: disable=protected-access
+        assert len(reported) == 1
+        common = reported[0]["common"]
+        assert common["event_type"] == "session_end"
+        assert common["event_class"] == "lifecycle"
+        assert common["session_id"] == "s-end"
+        assert common["agent_id"] == "a1"
+        assert common["trace_id"] == "t1"
+        assert common["interaction_seq"] == -1
+        assert reported[0]["payload"] == {}
+
+    @staticmethod
+    @pytest.mark.asyncio
+    @pytest.mark.level1
+    async def test_report_session_end_is_fail_open():
+        """后端上报异常不抛出;空 session_id 不做任何事。"""
+        backend = MagicMock()
+
+        async def _boom(raw_event):
+            raise RuntimeError("backend down")
+
+        backend.report_event = _boom
+        rail = AgentSSASSecurityRail(backend=backend)
+        await rail.report_session_end("s")  # 不抛出
+        backend.report_event = MagicMock()
+        await rail.report_session_end("")
+        backend.report_event.assert_not_called()
