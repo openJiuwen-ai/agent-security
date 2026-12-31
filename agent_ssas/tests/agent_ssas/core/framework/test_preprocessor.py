@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 
 from agent_ssas.core.framework.config.settings import (
@@ -496,13 +498,17 @@ class TestSessionLifecycle:
 
         events = await preprocessor.parse(_session_end_raw_event("s-end", "trace-end"))
 
-        # 基础事件:session 节点的结束端
+        # 基础事件:session 节点的结束端(独立 node_id,不覆盖开始端节点)
         base = events[0].event_node
         assert base.event_type == "session_end"
         assert base.node_type == "session"
         assert base.action_name == "session_end"
-        assert base.node_id == "s-end_session"
+        assert base.node_id == "s-end_session_end"
         assert base.interaction_seq == -1
+        assert base.next_node_id == ""
+        session_node = events[0].trace.all_nodes["s-end_session"]
+        assert session_node.event_type == "session_start"
+        assert "s-end_session_end" in events[0].trace.all_nodes
         # 补发的交互级事件:带上用户输入、无输出、end_reason 标记
         finalized = [e for e in events if e.event_node.event_type == "one_interaction_event"]
         assert len(finalized) == 1
@@ -555,12 +561,12 @@ class TestSessionLifecycle:
     @pytest.mark.level1
     async def test_capacity_eviction_finalizes_inflight_and_logs(caplog) -> None:
         """超出聚合会话上限时,解析器与聚合器同步淘汰最旧会话并记录日志。"""
-        import logging
-
         preprocessor = DataPreprocessor(AgentSSASConfig(max_cached_aggregation_sessions=1))
         await preprocessor.parse(_invoke_start_raw_event("s-old", "t-old", "old query"))
         with caplog.at_level(logging.INFO, logger="agent_ssas.core.framework.data_preprocessor"):
-            events = await preprocessor.parse(_invoke_start_raw_event("s-new", "t-new", "new query"))
+            events = await preprocessor.parse(
+                _invoke_start_raw_event("s-new", "t-new", "new query")
+            )
         parser = preprocessor._default_parser  # pylint: disable=protected-access
         assert "s-old" not in parser._sessions  # pylint: disable=protected-access
         assert "s-old" not in preprocessor.aggregator._active_session_traces  # pylint: disable=protected-access

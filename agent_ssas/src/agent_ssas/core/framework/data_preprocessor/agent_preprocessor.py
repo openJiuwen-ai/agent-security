@@ -265,14 +265,15 @@ class AgentSSASPreprocessor:
         )
         trace, session, interaction, auto_events = self._ensure_structures(meta)
 
-        # 生成 node_id
+        # 生成 node_id(session_end 为 session 节点的结束端,由 _generate_node_id
+        # 给出独立 node_id,不覆盖自动生成的 {session_id}_session 开始端节点)
         node_id = self._generate_node_id(
             node_type=node_type,
             session_id=session_id,
             interaction_seq=interaction_seq,
             tool_call_seq=tool_call_seq,
             llm_call_seq=llm_call_seq,
-            tool_call_id=tool_call_id,
+            event_type=event_type,
         )
         # 提取 payload 层字段
         tool_name = _safe_str(payload.get("tool_name"))
@@ -308,15 +309,15 @@ class AgentSSASPreprocessor:
             if evidence is not None:
                 risk_assessment["evidence"] = evidence
 
-        # 设置 parent_node_id 和 next_node_id
-        parent_node_id = self._determine_parent_node_id(
+        # 设置 parent_node_id 和 next_node_id(session_end 结束端不参与链路)
+        parent_node_id, next_node_id = self._resolve_node_links(
             node_type=node_type,
+            event_type=event_type,
             session_id=session_id,
             session=session,
             interaction_seq=interaction_seq,
             interaction=interaction,
         )
-        next_node_id = self._determine_next_node_id(node_type=node_type, session=session)
 
         # 构建 EventNode
         event_node = EventNode(
@@ -705,7 +706,7 @@ class AgentSSASPreprocessor:
         *,
         tool_call_seq: int = -1,
         llm_call_seq: int = -1,
-        tool_call_id: str = "",
+        event_type: str = "",
     ) -> str:
         """根据节点类型和序号生成 node_id(文档 5.5 节)。
 
@@ -715,11 +716,14 @@ class AgentSSASPreprocessor:
             interaction_seq: 交互序号。
             tool_call_seq: 工具调用序号。
             llm_call_seq: LLM 调用序号。
-            tool_call_id: 工具调用唯一标识(保留参数,tool_call 级 ID 由上层维护)。
+            event_type: 事件类型,仅用于区分 session 节点的开始端 / 结束端
+                (结束端使用独立 node_id,避免覆盖开始端节点)。
 
         返回: node_id 字符串。
         """
         if node_type == "session":
+            if event_type == "session_end":
+                return f"{session_id}_session_end"
             return f"{session_id}_session"
         if node_type == "interaction":
             return f"{session_id}_{interaction_seq}_interaction"
@@ -830,6 +834,35 @@ class AgentSSASPreprocessor:
 
         return ""
 
+    def _resolve_node_links(
+        self,
+        *,
+        node_type: str,
+        event_type: str,
+        session_id: str,
+        session: Session,
+        interaction_seq: int,
+        interaction: Interaction | None,
+    ) -> tuple[str, str]:
+        """确定节点的 parent_node_id 与 next_node_id。
+
+        session_end 是 session 节点的结束端:保留与开始端相同的父节点语义,
+        但不设置 next_node_id(不指向首个 interaction,避免覆盖链路)。
+
+        返回: (parent_node_id, next_node_id)。
+        """
+        parent_node_id = self._determine_parent_node_id(
+            node_type=node_type,
+            session_id=session_id,
+            session=session,
+            interaction_seq=interaction_seq,
+            interaction=interaction,
+        )
+        if event_type == "session_end":
+            return parent_node_id, ""
+        next_node_id = self._determine_next_node_id(node_type=node_type, session=session)
+        return parent_node_id, next_node_id
+
     @staticmethod
     def _determine_next_node_id(node_type: str, session: Session) -> str:
         """确定 next_node_id。
@@ -896,4 +929,7 @@ class AgentSSASPreprocessor:
             node_id: 节点 ID。
         """
         if node_type == "session":
+            # session_end 结束端不改变会话的 session 节点指向(开始端保持不变)
+            if event_type == "session_end":
+                return
             session.session_node_id = node_id
