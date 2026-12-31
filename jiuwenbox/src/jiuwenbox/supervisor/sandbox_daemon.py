@@ -108,6 +108,7 @@ PROTOCOL_VERSION = 1
 MAX_HEADER_BYTES = 1 * 1024 * 1024
 MAX_STDIN_BYTES = 64 * 1024 * 1024
 MAX_STDOUT_BYTES = 64 * 1024 * 1024
+MAX_EXEC_TAIL_BYTES = 4 * 1024 * 1024
 MAX_FILE_BYTES = 256 * 1024 * 1024
 MAX_SEARCH_RESULTS = 10_000
 MAX_SEARCH_RESPONSE_BYTES = 4 * 1024 * 1024
@@ -300,6 +301,121 @@ class DaemonState:
             pass
 
 
+def _tail_response(exit_code, buffers, counts, budget, timed_out):
+    def take(buf, total, keep):
+        if total <= keep:
+            return buf.decode("utf-8", "replace"), 0
+        start = len(buf) - keep
+        skipped = 0
+        while skipped < 3 and start < len(buf) and 0x80 <= buf[start] <= 0xBF:
+            start += 1
+            skipped += 1
+        kept = len(buf) - start
+        return buf[start:].decode("utf-8", "replace"), total - kept
+
+    err_keep = min(counts[1], max((budget + 1) // 2, budget - counts[0]))
+    out_keep = min(counts[0], budget - err_keep)
+
+    out_text, out_drop = take(buffers[0], counts[0], out_keep)
+    err_text, err_drop = take(buffers[1], counts[1], err_keep)
+
+    if timed_out:
+        err_text = (err_text + "\n" if err_text else "") + "Command timed out"
+        exit_code = 124
+        error = "timeout"
+    else:
+        error = None
+
+    result = _exec_response(exit_code=exit_code, stdout=out_text, stderr=err_text, error=error)
+    result["stdout_dropped_bytes"] = out_drop
+    result["stderr_dropped_bytes"] = err_drop
+    return result
+
+
+def _communicate_tail(proc, data: bytes, timeout: float | None, budget: int) -> dict[str, Any]:
+    import signal
+
+    buffers = [bytearray(), bytearray()]
+    counts = [0, 0]
+    sent = 0
+    timed_out = False
+    deadline = time.monotonic() + timeout if timeout is not None else None
+
+    try:
+        with selectors.DefaultSelector() as sel:
+            sel.register(proc.stdout, selectors.EVENT_READ, 0)
+            sel.register(proc.stderr, selectors.EVENT_READ, 1)
+            if proc.stdin is not None:
+                if data:
+                    sel.register(proc.stdin, selectors.EVENT_WRITE, -1)
+                else:
+                    proc.stdin.close()
+
+            while sel.get_map():
+                if deadline is None:
+                    remaining = None
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(proc.args, timeout)
+
+                events = sel.select(remaining)
+                if not events:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(proc.args, timeout)
+                    continue
+
+                for key, _ in events:
+                    if key.data == -1:
+                        try:
+                            sent += os.write(
+                                key.fd,
+                                memoryview(data)[sent : sent + 4096],
+                            )
+                        except BrokenPipeError:
+                            sent = len(data)
+
+                        if sent >= len(data):
+                            sel.unregister(key.fileobj)
+                            key.fileobj.close()
+                        continue
+
+                    chunk = os.read(key.fd, 65536)
+                    if not chunk:
+                        sel.unregister(key.fileobj)
+                        continue
+
+                    tag = key.data
+                    buf = buffers[tag]
+                    buf += chunk
+                    counts[tag] += len(chunk)
+                    if len(buf) > 2 * budget:
+                        del buf[:-budget]
+
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            proc.wait(timeout=remaining)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+    finally:
+        try:
+            for fileobj in (proc.stdout, proc.stderr, proc.stdin):
+                if fileobj is not None and not fileobj.closed:
+                    fileobj.close()
+        finally:
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+
+    return _tail_response(
+        proc.returncode,
+        buffers,
+        counts,
+        budget,
+        timed_out,
+    )
+
+
 def _handle_exec(conn: socket.socket, header: dict[str, Any], state: DaemonState) -> None:
     """Run a single user command and stream the result back to ``conn``."""
     try:
@@ -335,7 +451,16 @@ def _handle_exec(conn: socket.socket, header: dict[str, Any], state: DaemonState
         # the server marked the request (``python_fastpath``) and the fast path
         # is enabled (it is, unless ``JIUWENBOX_PYTHON_FASTPATH=0`` opts out).
         # Falls back to the normal ``subprocess.Popen`` path below otherwise.
-        if header.get("python_fastpath") and _fastpath_enabled():
+        tail_budget = header.get("output_tail_bytes")
+        if tail_budget is not None:
+            if type(tail_budget) is not int:
+                raise ValueError("output_tail_bytes must be an int")
+            if not (1 <= tail_budget <= MAX_EXEC_TAIL_BYTES):
+                raise ValueError(
+                    f"output_tail_bytes must be between 1 and {MAX_EXEC_TAIL_BYTES}"
+                )
+
+        if tail_budget is None and header.get("python_fastpath") and _fastpath_enabled():
             if _try_fastpath_exec(conn, command, header, stdin_bytes):
                 return
 
@@ -369,6 +494,10 @@ def _handle_exec(conn: socket.socket, header: dict[str, Any], state: DaemonState
                     error="spawn_failed",
                 ),
             )
+            return
+
+        if tail_budget is not None:
+            _send_response(conn, _communicate_tail(proc, stdin_bytes, timeout, tail_budget))
             return
 
         try:

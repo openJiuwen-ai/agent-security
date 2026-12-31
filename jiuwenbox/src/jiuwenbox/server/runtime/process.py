@@ -445,6 +445,7 @@ class _DaemonExecCall:
     workdir: str | None
     stdin_bytes: bytes | None
     timeout: float | None
+    output_tail_bytes: int | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3405,7 +3406,9 @@ class ProcessRuntime(RuntimeAdapter):
             "command": list(call.command),
             "stdin_size": len(call.stdin_bytes or b""),
         }
-        if self._use_python_fastpath(list(call.command), call.sandbox_id):
+        if call.output_tail_bytes is not None:
+            request_payload["output_tail_bytes"] = call.output_tail_bytes
+        elif self._use_python_fastpath(list(call.command), call.sandbox_id):
             request_payload["python_fastpath"] = True
         if call.env:
             command_env = dict(call.env)
@@ -3454,6 +3457,8 @@ class ProcessRuntime(RuntimeAdapter):
             exit_code=int(response.get("exit_code", 1)),
             stdout=str(response.get("stdout", "")),
             stderr=str(response.get("stderr", "")),
+            stdout_dropped_bytes=response.get("stdout_dropped_bytes"),
+            stderr_dropped_bytes=response.get("stderr_dropped_bytes"),
         )
 
     def _exec_background_via_daemon_blocking(
@@ -3593,6 +3598,7 @@ class ProcessRuntime(RuntimeAdapter):
                     workdir=request.workdir,
                     stdin_bytes=request.stdin_data,
                     timeout=request.timeout,
+                    output_tail_bytes=request.output_tail_bytes,
                 ),
             )
         except (ConnectionError, ValueError) as exc:

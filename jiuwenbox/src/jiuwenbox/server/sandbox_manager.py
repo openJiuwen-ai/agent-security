@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from jiuwenbox.api.limits import clamp_exec_timeout
+from jiuwenbox.api.limits import clamp_exec_timeout, resolve_limits
 
 # Cap stdout/stderr at this many chars per audit event. Large model
 # completions can dump megabytes, which is fine to keep in the runtime
@@ -178,6 +178,7 @@ class SandboxExecRequest:
     env: dict[str, str] | None = None
     stdin_data: bytes | None = None
     timeout: float | None = None
+    output_tail_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1226,17 +1227,29 @@ class SandboxManager:
         # internal fallback helpers - and keeps a negative or absurd value
         # from reaching the daemon's ``communicate(timeout=...)``.
         effective_timeout = clamp_exec_timeout(request.timeout)
+
+        if request.output_tail_bytes is not None:
+            if not (sys.platform == "linux" and runtime_name == RUNTIME_PROCESS):
+                raise PolicyValidationError(
+                    "output_tail_bytes is only supported for process runtime on Linux"
+                )
+            if request.output_tail_bytes > resolve_limits().max_exec_output_bytes:
+                raise PolicyValidationError(
+                    "output_tail_bytes exceeds maximum allowed output bytes"
+                )
         runtime_request = RuntimeExecRequest(
             command=request.command,
             workdir=request.workdir,
             env=request.env,
             stdin_data=request.stdin_data,
             timeout=effective_timeout,
+            output_tail_bytes=request.output_tail_bytes,
         )
         try:
             result = await runtime.exec(sandbox_id, runtime_request)
             if (
-                runtime_name == RUNTIME_PROCESS
+                request.output_tail_bytes is None
+                and runtime_name == RUNTIME_PROCESS
                 and _is_daemon_ipc_exec_failure(result)
                 and self._is_sandbox_ready_for_restart(sandbox_id)
             ):

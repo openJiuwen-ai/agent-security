@@ -873,6 +873,27 @@ and no pid. For container deployments, start from
 the full case matrix (lite adapter, HTTP layer, and container topologies), see
 `tests/manual/lite_e2e_matrix.py` in the source tree.
 
+## Limit foreground command output
+
+On the Linux process runtime, set `output_tail_bytes` in a
+`POST /api/v1/sandboxes/{id}/exec` request when you only need the exit code
+and the end of a log. This request keeps up to 128 KiB of command output.
+
+```json
+{"command": ["python3", "report.py"], "output_tail_bytes": 131072}
+```
+
+Use an integer from 1 to 4,194,304 within the configured output limit.
+Each stream can use half the budget and borrow the other stream's unused
+share. The command keeps running when older bytes are discarded. A partial
+UTF-8 character at the cut is skipped. The response reports the raw bytes
+discarded in `stdout_dropped_bytes` and `stderr_dropped_bytes`. Two zero
+counts mean both streams fit.
+
+This option selects the regular subprocess path before launch, skipping
+the Python fast path. Omit the field to keep the existing execution path
+and HTTP response. Background jobs are unaffected.
+
 ## File snapshot
 
 `POST /api/v1/sandboxes/{id}/file-snapshot` reads or conditionally replaces a

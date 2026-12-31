@@ -139,6 +139,8 @@ class ExecResult(BaseModel):
     exit_code: int
     stdout: str = ""
     stderr: str = ""
+    stdout_dropped_bytes: int | None = None
+    stderr_dropped_bytes: int | None = None
 
 
 class BackgroundExecRequest(BaseModel):

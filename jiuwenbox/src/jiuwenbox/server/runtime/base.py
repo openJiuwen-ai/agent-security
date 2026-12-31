@@ -32,6 +32,7 @@ class RuntimeExecRequest:
     env: dict[str, str] | None = None
     stdin_data: bytes | None = None
     timeout: float | None = None
+    output_tail_bytes: int | None = None
 
 
 @dataclass(frozen=True)
