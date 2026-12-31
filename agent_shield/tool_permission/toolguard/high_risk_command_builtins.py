@@ -136,12 +136,11 @@ def _launcher_inner(name: str, args: list[str]) -> str | None:
                 return args[index + 1]
         return None
     for index, arg in enumerate(args):
-        if (
-            arg.startswith("-")
-            and not arg.startswith("--")
-            and "c" in arg[1:].lower()
-            and index + 1 < len(args)
-        ):
+        if index + 1 >= len(args):
+            continue
+        if not arg.startswith("-") or arg.startswith("--"):
+            continue
+        if "c" in arg[1:].lower():
             return args[index + 1]
     return None
 
