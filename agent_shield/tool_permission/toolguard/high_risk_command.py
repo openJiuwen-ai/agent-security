@@ -1,19 +1,21 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Mark high-risk shell commands from caller-configured patterns."""
+"""Mark high-risk shell commands from builtins and caller-configured patterns."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 import re
+from collections.abc import Mapping
 
 from ..models import PermissionLevel, PermissionResult, RiskLevel
 from ..routing import RouteContext
+from .high_risk_command_builtins import builtin_high_risk_hit
 
 
 class HighRiskCommandComponent:
     """Optional high-risk mark for shell commands. Default off.
 
-    Patterns come only from config ``high_risk_command.patterns`` (no builtins).
+    When enabled, builtin account and privilege checks run first. Extra
+    patterns may still be supplied in ``high_risk_command.patterns``.
     Matching is case-insensitive. Miss → ``ALLOW`` + ``none``; hit → ``ASK`` + ``high``.
     """
 
@@ -59,10 +61,10 @@ class HighRiskCommandComponent:
         command = tool_args.get("command")
         if not isinstance(command, str) or not command:
             return None
-        if not self._patterns:
+        if builtin_high_risk_hit(command):
             return PermissionResult(
-                permission=PermissionLevel.ALLOW,
-                risk_level=RiskLevel.NONE,
+                permission=PermissionLevel.ASK,
+                risk_level=RiskLevel.HIGH,
             )
         for pattern in self._patterns:
             if pattern.search(command):

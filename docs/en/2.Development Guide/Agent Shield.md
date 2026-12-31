@@ -116,6 +116,8 @@ async def main():
 asyncio.run(main())
 ```
 
+`high_risk_command` is off by default. When enabled, it checks builtin account and privilege operations: running commands such as `useradd`, `passwd`, and `net user`, and writing `/etc/passwd`, `/etc/shadow`, `/etc/sudoers`, or `/etc/gshadow`. A hit returns ask. The host may still add `high_risk_command.patterns`. Viewing or backing up those files does not match.
+
 The default configuration loads the built-in command, path, network, and deletion guards, but not the host's own user rules or grants. Without `update_config`, remembered approvals and user-defined rules do not apply; a part that matches no built-in rule may come back as `undetermined`, and the host must decide what to do with it. In production, the host should first register its policy with `manager.update_config(config, key="session-1")` and pass the same `key` on each call. Tests that need an instance isolated from the process-wide singleton use `new_permission_manager()`. `PermissionEngine` lives in `agent_shield.tool_permission.engine` and is internal; do not construct it directly.
 
 A real tool loop usually integrates it like this:

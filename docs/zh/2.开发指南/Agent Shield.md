@@ -142,6 +142,8 @@ async def main():
 asyncio.run(main())
 ```
 
+`high_risk_command` 默认关闭。开启后会检查内置的账号与提权操作：执行 `useradd`、`passwd`、`net user` 等命令，以及写入 `/etc/passwd`、`/etc/shadow`、`/etc/sudoers`、`/etc/gshadow`。命中后返回询问。宿主仍可通过 `high_risk_command.patterns` 追加规则。查看或备份这些文件不会命中。
+
 默认配置会加载内置的命令、路径、网络和删除防护，但不包含宿主自己的用户规则和 grant。不调用 `update_config` 时，审批沉淀和用户自定义规则不会生效；如果某个部分没有命中内置规则，结果可能是 `undetermined`，需要宿主自己决定怎么处理。生产接入时，宿主应先用 `manager.update_config(config, key="session-1")` 注册自己的策略，再在调用时传入同一个 `key`；需要与进程级单例隔离的测试实例用 `new_permission_manager()`。`PermissionEngine` 位于 `agent_shield.tool_permission.engine`，属于内部实现，不要直接构造。
 
 在真实工具循环里，通常这样接入：
