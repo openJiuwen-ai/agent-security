@@ -144,3 +144,107 @@ def test_master_off_always_on_miss_is_allow() -> None:
     )
     assert result.permission is PermissionLevel.ALLOW
     assert result.risk_level is RiskLevel.NONE
+
+
+def _builtins_on(**extra) -> dict:
+    return {
+        "enabled": False,
+        "always_on_components": ["high_risk_command"],
+        "package_builtin_rules": False,
+        "high_risk_command": {"enabled": True},
+        **extra,
+    }
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "useradd -m test",
+        "/usr/sbin/useradd -m test",
+        "sudo -n useradd x",
+        "sudo -u root passwd u",
+        "env X=1 groupadd g",
+        "sh -c 'passwd u'",
+        'bash -c "useradd -m test"',
+        "echo `useradd x`",
+        "echo 'x ALL=(ALL) NOPASSWD:ALL' >> /etc/sudoers",
+        "echo x >| /etc/sudoers",
+        "cp new-sudoers /etc/sudoers",
+        "tee /etc/passwd < f",
+        "cp a /etc/sudoers 2>/dev/null",
+        "sed -i s/a/b/ /etc/passwd",
+        "echo x > /etc//sudoers",
+        "echo x > /etc/./sudoers",
+        "echo x > //etc/sudoers",
+        "echo x > ///etc/sudoers",
+        "cp x //etc/sudoers",
+        "vi //etc/sudoers",
+        "cp x /etc//sudoers",
+        "tee /etc//passwd",
+        "net user test /add",
+        "echo x\nnet user test /add",
+        "New-LocalUser -Name test",
+        'bash.exe -c "useradd -m test"',
+        "bash -c 'cp a /etc/passwd'",
+        'powershell.exe -Command "net user x /add"',
+    ],
+)
+def test_builtin_account_commands_ask(command: str) -> None:
+    result = _check(_builtins_on(), command)
+    assert result.permission is PermissionLevel.ASK
+    assert result.risk_level is RiskLevel.HIGH
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ls -la",
+        "cat /etc/passwd",
+        "echo $PASSWD",
+        "sed -n 1,5p /etc/passwd",
+        "cp /etc/passwd /tmp/passwd.bak",
+        "cp /etc/passwd /tmp/x 2>/dev/null",
+        "ls -l /usr/sbin/useradd",
+        "sudo -n ls /usr/sbin/useradd",
+        'echo "useradd -m x"',
+        'Write-Host "Set-LocalUser"',
+        "Get-Help New-LocalUser",
+        "cp /etc/passwd /tmp/x\ncat /etc/sudoers",
+        "cat > Dockerfile <<EOF\nRUN useradd -m app\nEOF",
+        'echo "cp x /etc/passwd"',
+        'Write-Host "sudo tee /etc/sudoers"',
+        "echo remember to cp a /etc/passwd",
+        'echo "x > /etc/sudoers"',
+        "cat //etc/passwd",
+    ],
+)
+def test_builtin_account_mentions_allow(command: str) -> None:
+    result = _check(_builtins_on(), command)
+    assert result.permission is PermissionLevel.ALLOW
+    assert result.risk_level is RiskLevel.NONE
+
+
+def test_disabled_builtins_do_not_ask_useradd() -> None:
+    result = _check(
+        {
+            "enabled": False,
+            "always_on_components": ["high_risk_command"],
+            "high_risk_command": {"enabled": False},
+        },
+        "useradd -m test",
+    )
+    assert result.permission is PermissionLevel.ALLOW
+    assert result.risk_level is RiskLevel.NONE
+
+
+def test_master_off_always_on_builtin_useradd_asks() -> None:
+    result = _check(
+        {
+            "enabled": False,
+            "always_on_components": ["high_risk_command"],
+            **_builtins_on(),
+        },
+        "useradd -m test",
+    )
+    assert result.permission is PermissionLevel.ASK
+    assert result.risk_level is RiskLevel.HIGH
