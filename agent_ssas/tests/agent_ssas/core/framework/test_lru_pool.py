@@ -113,44 +113,37 @@ class TestLRUPoolConcurrency:
     @pytest.mark.unit
     @pytest.mark.level1
     def test_lru_pool_size_never_exceeds_max(id_manager_cls):
-        """验证 LRU 池大小永远不超过 _MAX_SESSIONS。"""
-        idm = id_manager_cls()
-        original_max = id_manager_cls._MAX_SESSIONS  # pylint: disable=protected-access
-        id_manager_cls._MAX_SESSIONS = 10  # pylint: disable=protected-access
+        """验证 LRU 池大小永远不超过构造参数 max_cached_aggregation_sessions。"""
+        limit = 10
+        idm = id_manager_cls(max_cached_aggregation_sessions=limit)
 
-        try:
-            for i in range(50):
-                idm._increment_interaction_seq_in_pool(f"session-{i:03d}")  # pylint: disable=protected-access
-            assert len(idm._session_interaction_seqs) <= 10  # pylint: disable=protected-access
-        finally:
-            id_manager_cls._MAX_SESSIONS = original_max  # pylint: disable=protected-access
+        for i in range(50):
+            idm._increment_interaction_seq_in_pool(f"session-{i:03d}")  # pylint: disable=protected-access
+        assert len(idm._session_interaction_seqs) <= limit  # pylint: disable=protected-access
+        assert limit <= idm._max_cached_aggregation_sessions  # pylint: disable=protected-access
 
     @staticmethod
     @pytest.mark.unit
     @pytest.mark.level1
     def test_lru_evicts_oldest_first(id_manager_cls):
         """验证 LRU 淘汰最久未使用的 session。"""
-        idm = id_manager_cls()
-        id_manager_cls._MAX_SESSIONS = 3  # pylint: disable=protected-access
+        idm = id_manager_cls(max_cached_aggregation_sessions=3)
 
-        try:
-            # 插入 3 个 session
-            for sid in ["s1", "s2", "s3"]:
-                idm._increment_interaction_seq_in_pool(sid)  # pylint: disable=protected-access
-            assert len(idm._session_interaction_seqs) == 3  # pylint: disable=protected-access
+        # 插入 3 个 session
+        for sid in ["s1", "s2", "s3"]:
+            idm._increment_interaction_seq_in_pool(sid)  # pylint: disable=protected-access
+        assert len(idm._session_interaction_seqs) == 3  # pylint: disable=protected-access
 
-            # 访问 s1,使其成为最近使用
-            idm._get_interaction_seq_from_pool("s1")  # pylint: disable=protected-access
+        # 访问 s1,使其成为最近使用
+        idm._get_interaction_seq_from_pool("s1")  # pylint: disable=protected-access
 
-            # 插入 s4,应淘汰最久未使用的 s2
-            idm._increment_interaction_seq_in_pool("s4")  # pylint: disable=protected-access
+        # 插入 s4,应淘汰最久未使用的 s2
+        idm._increment_interaction_seq_in_pool("s4")  # pylint: disable=protected-access
 
-            assert "s2" not in idm._session_interaction_seqs  # pylint: disable=protected-access
-            assert "s1" in idm._session_interaction_seqs  # pylint: disable=protected-access
-            assert "s3" in idm._session_interaction_seqs  # pylint: disable=protected-access
-            assert "s4" in idm._session_interaction_seqs  # pylint: disable=protected-access
-        finally:
-            id_manager_cls._MAX_SESSIONS = 100  # pylint: disable=protected-access
+        assert "s2" not in idm._session_interaction_seqs  # pylint: disable=protected-access
+        assert "s1" in idm._session_interaction_seqs  # pylint: disable=protected-access
+        assert "s3" in idm._session_interaction_seqs  # pylint: disable=protected-access
+        assert "s4" in idm._session_interaction_seqs  # pylint: disable=protected-access
 
     @staticmethod
     @pytest.mark.unit
@@ -282,50 +275,50 @@ class TestLRUPoolConcurrency:
         每个 session 连续自增 5 次(中间不被其他 session 的淘汰打断)。
         池大小始终不超过上限,每个 session 连续自增期间序号单调递增。
 
-        注意:LRU 淘汰意味着被淘汰的 session 重新访问时序号会重置为 0,
-        这是 LRU 池的预期行为(旧 session 被遗忘)。本测试验证的是
-        连续自增(不被淘汰打断)时序号正确递增,以及池大小不超限。
+        注意:LRU 淘汰意味着池内不再保留被淘汰 session 的计数,重新访问时
+        若宿主未通过 restore_session_seqs 回填快照,序号会从 0 重计,这是 LRU
+        池的预期行为。本测试验证的是连续自增(不被淘汰打断)时序号正确递增、
+        池大小不超限,以及淘汰快照进入待持久化缓冲。
         """
-        idm = id_manager_cls()
-        id_manager_cls._MAX_SESSIONS = 20  # pylint: disable=protected-access
+        idm = id_manager_cls(max_cached_aggregation_sessions=20)
 
-        try:
-            num_threads = 15
-            sessions_per_thread = 10
-            increments_per_session = 5
-            errors: list[str] = []
-            errors_lock = threading.Lock()
+        num_threads = 15
+        sessions_per_thread = 10
+        increments_per_session = 5
+        errors: list[str] = []
+        errors_lock = threading.Lock()
 
-            def worker(thread_id: int):
-                for s in range(sessions_per_thread):
-                    sid = f"t{thread_id}-s{s}"
-                    prev = -1
-                    for _ in range(increments_per_session):
-                        seq = idm._increment_interaction_seq_in_pool(sid)  # pylint: disable=protected-access
-                        # 同一 session 连续自增期间序号应递增。
-                        # 如果 session 在自增过程中被其他线程淘汰,
-                        # 重新创建后从 0 开始,这是 LRU 的预期行为,
-                        # 不视为数据损坏。
-                        if seq <= prev and seq != 0:
-                            with errors_lock:
-                                errors.append(
-                                    f"session {sid} 序号异常: {prev} -> {seq}"
-                                )
-                        prev = seq
+        def worker(thread_id: int):
+            for s in range(sessions_per_thread):
+                sid = f"t{thread_id}-s{s}"
+                prev = -1
+                for _ in range(increments_per_session):
+                    seq = idm._increment_interaction_seq_in_pool(sid)  # pylint: disable=protected-access
+                    # 同一 session 连续自增期间序号应递增。
+                    # 如果 session 在自增过程中被其他线程淘汰,
+                    # 重新创建后从 0 开始,这是 LRU 的预期行为,
+                    # 不视为数据损坏。
+                    if seq <= prev and seq != 0:
+                        with errors_lock:
+                            errors.append(
+                                f"session {sid} 序号异常: {prev} -> {seq}"
+                            )
+                    prev = seq
 
-            threads = [
-                threading.Thread(target=worker, args=(i,))
-                for i in range(num_threads)
-            ]
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join()
+        threads = [
+            threading.Thread(target=worker, args=(i,))
+            for i in range(num_threads)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
 
-            assert len(idm._session_interaction_seqs) <= 20  # pylint: disable=protected-access
-            assert len(errors) == 0, f"发现数据不一致: {errors}"
-        finally:
-            id_manager_cls._MAX_SESSIONS = 100  # pylint: disable=protected-access
+        assert len(idm._session_interaction_seqs) <= 20  # pylint: disable=protected-access
+        assert len(errors) == 0, f"发现数据不一致: {errors}"
+        # 被淘汰会话的序号快照已暂存,等待宿主持久化(不再静默丢失)
+        assert len(idm.drain_evicted_seqs()) > 0
+        assert idm.drain_evicted_seqs() == []
 
     @staticmethod
     @pytest.mark.unit

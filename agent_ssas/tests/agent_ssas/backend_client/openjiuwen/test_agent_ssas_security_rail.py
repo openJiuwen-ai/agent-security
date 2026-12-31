@@ -3,7 +3,8 @@
 """AgentSSASSecurityRail 采集逻辑单元测试 (level1)。"""
 
 import asyncio
-from unittest.mock import MagicMock
+import logging
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from openjiuwen.core.single_agent.rail.base import AgentCallbackEvent, AgentRail
@@ -13,6 +14,9 @@ from agent_ssas.backend_client.openjiuwen.agent_ssas_security_rail import (
     _MODEL_EVENTS,
     _PIPELINE_EVENTS,
     AgentSSASSecurityRail,
+)
+from agent_ssas.core.framework.config.settings import (
+    DEFAULT_MAX_CACHED_AGGREGATION_SESSIONS,
 )
 from agent_ssas.core.framework.core_types.assessment import (
     RiskAssessment,
@@ -281,3 +285,172 @@ class TestAgentSSASSecurityRailClose:
         rail.uninit(agent="fake-agent")
         # 无事件循环时跳过调度,但 super().uninit 仍被调用
         assert called_with == ["fake-agent"]
+
+
+def _callback_ctx(session_id: str) -> MagicMock:
+    """构造带 session_id 的最小 AgentCallbackContext mock。"""
+    ctx = MagicMock()
+    ctx.extra = {}
+    ctx.session = MagicMock()
+    ctx.session.get_session_id.return_value = session_id
+    ctx.agent = None
+    ctx.context = None
+    ctx.exception = None
+    return ctx
+
+
+class TestAgentSSASSecurityRailSessionLifecycle:
+    """聚合会话上限传参、session_end 上报、序号快照持久化与恢复。"""
+
+    @staticmethod
+    @pytest.mark.level1
+    def test_init_passes_capacity_to_id_manager():
+        """max_cached_aggregation_sessions 透传到 IDManager;None 时用默认值 200。"""
+        rail = AgentSSASSecurityRail(backend=MagicMock(), max_cached_aggregation_sessions=7)
+        assert rail._id_manager._max_cached_aggregation_sessions == 7  # pylint: disable=protected-access
+        rail_default = AgentSSASSecurityRail(backend=MagicMock())
+        assert rail_default._id_manager._max_cached_aggregation_sessions == (  # pylint: disable=protected-access
+            DEFAULT_MAX_CACHED_AGGREGATION_SESSIONS
+        )
+
+    @staticmethod
+    @pytest.mark.level1
+    def test_invalid_capacity_is_normalized_by_id_manager(caplog):
+        """宿主传入非法容量(0 / 负数 / 非 int)时 rail 正常创建,序号池回退默认值并告警。"""
+        caplog.set_level(logging.WARNING, logger="agent_ssas.backend_client.openjiuwen.id_manager")
+        for invalid in (0, -5, "100"):
+            rail = AgentSSASSecurityRail(backend=MagicMock(), max_cached_aggregation_sessions=invalid)
+            assert rail._id_manager._max_cached_aggregation_sessions == (  # pylint: disable=protected-access
+                DEFAULT_MAX_CACHED_AGGREGATION_SESSIONS
+            )
+            # 首个事件不再因空池淘汰抛 KeyError
+            ctx = _callback_ctx("s")
+            rail._id_manager.ensure_interaction_seq(  # pylint: disable=protected-access
+                ctx, AgentCallbackEvent.BEFORE_INVOKE
+            )
+        assert len(caplog.records) == 3
+
+    @staticmethod
+    @pytest.mark.asyncio
+    @pytest.mark.level1
+    async def test_report_session_end_releases_pool_and_reports():
+        """session_end 先释放本地序号池条目,再以 fail-open 方式上报 session_end 事件。"""
+        reported: list[dict] = []
+
+        async def _report(raw_event):
+            reported.append(raw_event)
+            return RiskAssessment(risk_level=RiskLevel.SAFE)
+
+        backend = MagicMock()
+        backend.report_event = _report
+        rail = AgentSSASSecurityRail(backend=backend)
+        rail._id_manager.ensure_interaction_seq(  # pylint: disable=protected-access
+            _callback_ctx("s-end"), AgentCallbackEvent.BEFORE_INVOKE
+        )
+        rail._id_manager.ensure_llm_call_seq(  # pylint: disable=protected-access
+            _callback_ctx("s-end"), AgentCallbackEvent.BEFORE_MODEL_CALL
+        )
+        assert rail._id_manager.has_session("s-end")  # pylint: disable=protected-access
+
+        await rail.report_session_end("s-end", agent_id="a1", trace_id="t1")
+
+        assert not rail._id_manager.has_session("s-end")  # pylint: disable=protected-access
+        assert len(reported) == 1
+        common = reported[0]["common"]
+        assert common["event_type"] == "session_end"
+        assert common["event_class"] == "lifecycle"
+        assert common["session_id"] == "s-end"
+        assert common["agent_id"] == "a1"
+        assert common["trace_id"] == "t1"
+        assert common["interaction_seq"] == -1
+        assert reported[0]["payload"] == {}
+
+    @staticmethod
+    @pytest.mark.asyncio
+    @pytest.mark.level1
+    async def test_report_session_end_is_fail_open():
+        """后端上报异常不抛出;空 session_id 不做任何事。"""
+        backend = MagicMock()
+
+        async def _boom(raw_event):
+            raise RuntimeError("backend down")
+
+        backend.report_event = _boom
+        rail = AgentSSASSecurityRail(backend=backend)
+        await rail.report_session_end("s")  # 不抛出
+        backend.report_event = MagicMock()
+        await rail.report_session_end("")
+        backend.report_event.assert_not_called()
+
+    @staticmethod
+    @pytest.mark.asyncio
+    @pytest.mark.level1
+    async def test_run_and_apply_restores_and_persists_session_seqs():
+        """池中无记录的会话先从后端恢复快照续接序号;淘汰后把快照写回后端。"""
+        stored = {"s-return": {"interaction_seq": 4, "llm_call_seq": 2, "tool_call_seq": 1}}
+        saved: list[tuple[str, dict]] = []
+
+        async def _report(_raw_event):
+            return RiskAssessment(risk_level=RiskLevel.SAFE)
+
+        async def _load(session_id):
+            return stored.get(session_id, {})
+
+        async def _save(session_id, seqs):
+            saved.append((session_id, seqs))
+
+        backend = MagicMock()
+        backend.report_event = _report
+        backend.load_session_seqs = _load
+        backend.save_session_seqs = _save
+        rail = AgentSSASSecurityRail(backend=backend, max_cached_aggregation_sessions=1)
+        # 隔离决策管线:本用例只验证序号编排
+        rail.run_security_check = AsyncMock(return_value=SecurityAllow())
+        rail.apply_security_decision = AsyncMock()
+
+        # 回归会话:池中无记录 → 恢复快照 → BEFORE_INVOKE 从 4 续接到 5,
+        # 同 ctx 的 llm/tool 序号也以快照为基准(首次读取为 2 / 1)
+        run_and_apply = rail._run_and_apply  # pylint: disable=protected-access
+        ctx = _callback_ctx("s-return")
+        await run_and_apply(ctx, AgentCallbackEvent.BEFORE_INVOKE)
+        idm = rail._id_manager  # pylint: disable=protected-access
+        assert idm._get_interaction_seq_from_pool("s-return") == 5  # pylint: disable=protected-access
+        assert ctx.extra["llm_call_seq"] == 2
+        assert ctx.extra["tool_call_seq"] == 1
+        assert not saved
+
+        # 新会话进入:容量 1 → 淘汰 s-return → 其 interaction 序号快照写回后端
+        await run_and_apply(_callback_ctx("s-new"), AgentCallbackEvent.BEFORE_INVOKE)
+        assert saved == [("s-return", {"interaction_seq": 5})]
+        # llm_call 序号池独立淘汰:s-new 首次 model call 时才挤出 s-return 的 llm 序号
+        await run_and_apply(_callback_ctx("s-new"), AgentCallbackEvent.BEFORE_MODEL_CALL)
+        assert saved == [
+            ("s-return", {"interaction_seq": 5}),
+            ("s-return", {"llm_call_seq": 2}),
+        ]
+        # 无新淘汰时不再写
+        await run_and_apply(_callback_ctx("s-new"), AgentCallbackEvent.AFTER_MODEL_CALL)
+        assert len(saved) == 2
+
+    @staticmethod
+    @pytest.mark.asyncio
+    @pytest.mark.level1
+    async def test_session_seq_hooks_tolerate_missing_or_failing_backend():
+        """后端不实现快照接口或接口失败时静默降级(序号从 0 起算),不阻断业务。"""
+        async def _report(_raw_event):
+            return RiskAssessment(risk_level=RiskLevel.SAFE)
+
+        backend = MagicMock()
+        backend.report_event = _report
+        # MagicMock 会"实现"任何属性:让快照接口抛错,验证 fail-open
+        backend.load_session_seqs = AsyncMock(side_effect=RuntimeError("down"))
+        backend.save_session_seqs = AsyncMock(side_effect=RuntimeError("down"))
+        rail = AgentSSASSecurityRail(backend=backend, max_cached_aggregation_sessions=1)
+        rail.run_security_check = AsyncMock(return_value=SecurityAllow())
+        rail.apply_security_decision = AsyncMock()
+
+        run_and_apply = rail._run_and_apply  # pylint: disable=protected-access
+        await run_and_apply(_callback_ctx("s-a"), AgentCallbackEvent.BEFORE_INVOKE)
+        await run_and_apply(_callback_ctx("s-b"), AgentCallbackEvent.BEFORE_INVOKE)
+        idm = rail._id_manager  # pylint: disable=protected-access
+        assert idm._get_interaction_seq_from_pool("s-b") == 0  # pylint: disable=protected-access

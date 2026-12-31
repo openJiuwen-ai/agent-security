@@ -15,7 +15,12 @@ from collections import deque
 from agent_ssas.core.framework.utils.id_utils import new_uuid
 
 # 允许执行 TTL 清理的表名白名单(与 SQLiteStore._CLEANUP_TABLES 对齐)
-_CLEANUP_TABLES: frozenset[str] = frozenset({"events", "alerts", "raw_events"})
+_CLEANUP_TABLES: frozenset[str] = frozenset(
+    {"events", "alerts", "raw_events", "session_seq_snapshots"}
+)
+
+# 会话序号快照字段(与 SQLiteStore.session_seq_snapshots 表列对齐)
+_SESSION_SEQ_FIELDS: tuple[str, ...] = ("interaction_seq", "llm_call_seq", "tool_call_seq")
 
 
 def _ts_of(record: dict) -> float:
@@ -42,17 +47,20 @@ class MemoryStore:
 
     实现的方法与 SQLiteStore 对齐,包括 record_event、create_alert、
     get_events、get_alerts、cleanup_expired、close、record_raw_event、
-    get_events_by_trace_id。
+    get_events_by_trace_id,以及会话序号快照的 save_session_seqs /
+    load_session_seqs。
     """
 
     def __init__(self) -> None:
         """初始化内存存储。
 
-        创建事件列表、告警列表和异步锁。
+        创建事件列表、告警列表、原始事件列表、会话序号快照表和异步锁。
         """
         self._events: deque[dict] = deque()
         self._alerts: deque[dict] = deque()
         self._raw_events: deque[dict] = deque()
+        # session_id → {序号字段名: 最后序号, "timestamp": 写入时间}
+        self._session_seq_snapshots: dict[str, dict[str, float]] = {}
         self._lock = asyncio.Lock()
 
     async def record_event(self, event: dict) -> str:
@@ -243,15 +251,15 @@ class MemoryStore:
         (Unix 秒)与 cutoff = now - ttl_days * 86400 比较,仅删除
         timestamp 有效(> 0)且小于 cutoff 的条目;timestamp 为 0/
         缺失的条目不删(无效时间戳的记录保留待人工处置,避免被
-        静默清除)。table 限定白名单(events/alerts/raw_events);
-        ttl_days <= 0 视为禁用清理(返回 0)。
+        静默清除)。table 限定白名单(events/alerts/raw_events/
+        session_seq_snapshots);ttl_days <= 0 视为禁用清理(返回 0)。
 
         raw_events 表的 timestamp 取 common.timestamp(与
         record_raw_event 落库语义一致)。deque 不支持按 timestamp
         索引,采用线性扫描重建(测试场景数据量小,性能可接受)。
 
         Args:
-            table: 表名,必须为 events / alerts / raw_events 之一。
+            table: 表名,必须为 events / alerts / raw_events / session_seq_snapshots 之一。
             ttl_days: 保留天数。<= 0 时不执行清理(禁用语义)。
             now: 当前时间戳(Unix 秒)。None 时取 time.time()。
 
@@ -263,7 +271,8 @@ class MemoryStore:
         """
         if table not in _CLEANUP_TABLES:
             raise ValueError(
-                f"table 必须为 events/alerts/raw_events 之一,实际值: {table!r}"
+                f"table 必须为 events/alerts/raw_events/session_seq_snapshots 之一,"
+                f"实际值: {table!r}"
             )
         if ttl_days <= 0:
             return 0
@@ -272,6 +281,14 @@ class MemoryStore:
         cutoff = current - ttl_days * 86400
 
         async with self._lock:
+            if table == "session_seq_snapshots":
+                stale = []
+                for sid, snap in self._session_seq_snapshots.items():
+                    if 0 < snap.get("timestamp", 0.0) < cutoff:
+                        stale.append(sid)
+                for sid in stale:
+                    del self._session_seq_snapshots[sid]
+                return len(stale)
             if table == "raw_events":
                 data = self._raw_events
                 ts_of = _raw_event_ts
@@ -287,6 +304,44 @@ class MemoryStore:
             data.extend(remaining)
             return deleted
 
+    async def save_session_seqs(self, session_id: str, seqs: dict[str, int]) -> None:
+        """保存会话序号快照(与 SQLiteStore 语义对齐:每个序号字段取最大值合并)。
+
+        Args:
+            session_id: 会话 ID,不能为空字符串。
+            seqs: 序号快照,键为 interaction_seq / llm_call_seq / tool_call_seq,
+                缺失的键按 -1(未知)合并,不影响已有更大值。
+
+        Raises:
+            ValueError: session_id 为空字符串时。
+        """
+        if not session_id:
+            raise ValueError("session_id 不能为空字符串")
+        async with self._lock:
+            snapshot = self._session_seq_snapshots.setdefault(session_id, {})
+            for field in _SESSION_SEQ_FIELDS:
+                value = seqs.get(field, -1)
+                snapshot[field] = max(snapshot.get(field, -1), value)
+            snapshot["timestamp"] = time.time()
+
+    async def load_session_seqs(self, session_id: str) -> dict[str, int]:
+        """读取会话序号快照,无记录时返回空 dict。
+
+        Args:
+            session_id: 会话 ID。
+
+        Returns:
+            序号快照 dict(键为 interaction_seq / llm_call_seq / tool_call_seq);
+            会话无快照时为空 dict。
+        """
+        if not session_id:
+            return {}
+        async with self._lock:
+            snapshot = self._session_seq_snapshots.get(session_id)
+            if snapshot is None:
+                return {}
+            return {field: snapshot[field] for field in _SESSION_SEQ_FIELDS}
+
     async def close(self) -> None:
         """关闭存储,清空全部内存数据。
 
@@ -299,3 +354,4 @@ class MemoryStore:
             self._events.clear()
             self._alerts.clear()
             self._raw_events.clear()
+            self._session_seq_snapshots.clear()

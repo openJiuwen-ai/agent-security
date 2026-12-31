@@ -5,7 +5,8 @@
 
 暴露 POST /api/v1/events 端点,接收 AgentSSASSecurityRail 通过
 AgentSSASRemoteBackend 转发的事件,调用进程内 AgentSSASBackend
-执行实际分析,返回 RiskAssessment。
+执行实际分析,返回 RiskAssessment;另暴露 POST/GET /api/v1/session_seqs
+端点,持久化/读取会话序号快照(HTTP 模式下 rail 序号池淘汰与恢复用)。
 
 当 AgentSSASConfig.http_token 不为 None 时,启用 Bearer token 认证中间件,
 未携带有效 Authorization 头的请求返回 401。
@@ -87,6 +88,20 @@ class AssessmentResponse(BaseModel):
     assessment: dict[str, Any]
 
 
+class SessionSeqRequest(BaseModel):
+    """会话序号快照写入请求体(rail 序号池 LRU 淘汰会话时调用)。"""
+
+    session_id: str
+    seqs: dict[str, int]
+
+
+class SessionSeqResponse(BaseModel):
+    """会话序号快照响应体(写入回显 / 读取结果,无快照时 seqs 为空 dict)。"""
+
+    session_id: str
+    seqs: dict[str, int]
+
+
 def create_app(config: AgentSSASConfig | None = None) -> FastAPI:
     """创建 FastAPI 应用实例。
 
@@ -154,6 +169,35 @@ def create_app(config: AgentSSASConfig | None = None) -> FastAPI:
         app.add_middleware(TokenAuthMiddleware)
         logger.info("SSAS HTTP 服务端启用 Bearer token 认证")
 
+    async def _get_backend() -> AgentSSASBackend:
+        """获取(懒初始化)进程内后端,各业务端点共用。"""
+        backend: AgentSSASBackend | None = app.state.ssas_backend
+        if backend is not None:
+            return backend
+        async with app.state.ssas_backend_lock:
+            # 双检:持锁期间前一个请求可能已完成初始化
+            if app.state.ssas_backend is None:
+                backend = AgentSSASBackend(app.state.ssas_config)
+                try:
+                    await backend.initialize()
+                except (Exception, asyncio.CancelledError):
+                    # 构造即建立 SQLite 连接(WAL 句柄),initialize 可能已
+                    # 启动周期清理任务;失败不回滚的话,每次重试都泄漏一份。
+                    # close() 对未完成初始化的实例安全(各清理步骤自吞异常)。
+                    # CancelledError 显式列入:请求被取消时同样要回收,
+                    # 再原样上抛。
+                    try:
+                        await backend.close()
+                    except Exception:
+                        logger.warning(
+                            "SSAS HTTP 服务端初始化失败后关闭后端异常,忽略",
+                            exc_info=True,
+                        )
+                    raise
+                app.state.ssas_backend = backend
+                logger.info("SSAS HTTP 服务端后端懒初始化完成")
+            return app.state.ssas_backend
+
     @app.post("/api/v1/events", response_model=AssessmentResponse)
     async def report_event(request: EventRequest) -> AssessmentResponse:
         """上报 raw_event,返回风险评估结果。
@@ -161,34 +205,27 @@ def create_app(config: AgentSSASConfig | None = None) -> FastAPI:
         对应 AgentSSASBackendProtocol.report_event 的 HTTP 映射。
         事件类型由 raw_event.common.event_type + event_class 字段区分。
         """
-        backend: AgentSSASBackend | None = app.state.ssas_backend
-        if backend is None:
-            async with app.state.ssas_backend_lock:
-                # 双检:持锁期间前一个请求可能已完成初始化
-                if app.state.ssas_backend is None:
-                    backend = AgentSSASBackend(app.state.ssas_config)
-                    try:
-                        await backend.initialize()
-                    except (Exception, asyncio.CancelledError):
-                        # 构造即建立 SQLite 连接(WAL 句柄),initialize 可能已
-                        # 启动周期清理任务;失败不回滚的话,每次重试都泄漏一份。
-                        # close() 对未完成初始化的实例安全(各清理步骤自吞异常)。
-                        # CancelledError 显式列入:请求被取消时同样要回收,
-                        # 再原样上抛。
-                        try:
-                            await backend.close()
-                        except Exception:
-                            logger.warning(
-                                "SSAS HTTP 服务端初始化失败后关闭后端异常,忽略",
-                                exc_info=True,
-                            )
-                        raise
-                    app.state.ssas_backend = backend
-                    logger.info("SSAS HTTP 服务端后端懒初始化完成")
-                else:
-                    backend = app.state.ssas_backend
+        backend = await _get_backend()
         assessment = await backend.report_event(request.raw_event)
         return AssessmentResponse(assessment=assessment.to_dict())
+
+    @app.post("/api/v1/session_seqs", response_model=SessionSeqResponse)
+    async def save_session_seqs(request: SessionSeqRequest) -> SessionSeqResponse:
+        """持久化会话序号快照(对应 AgentSSASBackend.save_session_seqs 的 HTTP 映射)。
+
+        HTTP 模式下 rail 的 IDManager 序号池在客户端进程,淘汰会话的序号快照
+        经此端点写入服务端存储,使会话回归时序号可续接而非从 0 重计。
+        """
+        backend = await _get_backend()
+        await backend.save_session_seqs(request.session_id, request.seqs)
+        return SessionSeqResponse(session_id=request.session_id, seqs=request.seqs)
+
+    @app.get("/api/v1/session_seqs", response_model=SessionSeqResponse)
+    async def load_session_seqs(session_id: str) -> SessionSeqResponse:
+        """读取会话序号快照(对应 AgentSSASBackend.load_session_seqs 的 HTTP 映射)。"""
+        backend = await _get_backend()
+        seqs = await backend.load_session_seqs(session_id)
+        return SessionSeqResponse(session_id=session_id, seqs=seqs)
 
     @app.get("/health")
     async def health_check() -> dict[str, str]:

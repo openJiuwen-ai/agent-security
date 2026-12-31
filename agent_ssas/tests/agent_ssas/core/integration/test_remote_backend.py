@@ -54,6 +54,37 @@ async def backend(ssas_config, server_client):
 
 @pytest.mark.integration
 @pytest.mark.level1
+class TestRemoteBackendSessionSeqs:
+    """AgentSSASRemoteBackend 的序号快照转发(HTTP 模式)。"""
+
+    @pytest.mark.asyncio
+    async def test_save_and_load_roundtrip_through_server(self, backend):
+        """save_session_seqs / load_session_seqs 经 HTTP 往返一致。"""
+        assert await backend.load_session_seqs("s1") == {}
+        await backend.save_session_seqs("s1", {"interaction_seq": 4, "tool_call_seq": 2})
+        assert await backend.load_session_seqs("s1") == {
+            "interaction_seq": 4, "llm_call_seq": -1, "tool_call_seq": 2,
+        }
+
+    @pytest.mark.asyncio
+    async def test_network_failures_are_fail_open(self, ssas_config):
+        """服务端错误/网络异常时 save 不抛出、load 返回空 dict。"""
+        def _handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(500, json={"detail": "boom"})
+
+        failing = AgentSSASRemoteBackend(ssas_config)
+        failing._client = httpx.AsyncClient(  # pylint: disable=protected-access
+            transport=httpx.MockTransport(_handler), base_url="http://test",
+        )
+        try:
+            await failing.save_session_seqs("s1", {"interaction_seq": 1})  # 不抛出
+            assert await failing.load_session_seqs("s1") == {}
+        finally:
+            await failing._client.aclose()  # pylint: disable=protected-access
+
+
+@pytest.mark.integration
+@pytest.mark.level1
 class TestAgentSSASRemoteBackend:
     """AgentSSASRemoteBackend 测试。"""
 

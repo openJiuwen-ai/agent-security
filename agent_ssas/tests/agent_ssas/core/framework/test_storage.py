@@ -369,6 +369,12 @@ class TestTimestampTextColumn:
             for row in store._conn.execute("PRAGMA table_info(events)").fetchall()  # pylint: disable=protected-access
         }
         assert "timestamp_text" in columns
+        # 同一迁移入口为旧库补充 end_reason 列(交互级合成结束原因)
+        assert "end_reason" in columns
+        table_names = store._conn.execute(  # pylint: disable=protected-access
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        ).fetchall()
+        assert "session_seq_snapshots" in {row[0] for row in table_names}
         # 有效 timestamp 回填,无效(<=0)保持 NULL
         row1 = store._conn.execute(  # pylint: disable=protected-access
             "SELECT timestamp_text FROM events WHERE event_id = 'old1'"
@@ -379,6 +385,85 @@ class TestTimestampTextColumn:
         assert row1[0] is not None and len(row1[0]) > 0
         assert row2[0] is None
         store._conn.close()  # pylint: disable=protected-access
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    async def test_record_event_persists_end_reason_column(sqlite_store: SQLiteStore) -> None:
+        """验证 end_reason 既存入独立列(可按列查询)也随 data JSON 完整保留。"""
+        await sqlite_store.record_event(
+            _make_event(
+                event_id="evicted-1",
+                event_type="one_interaction_event",
+                end_reason="evicted",
+            )
+        )
+        await sqlite_store.record_event(_make_event(event_id="normal-1"))
+        rows = sqlite_store._conn.execute(  # pylint: disable=protected-access
+            "SELECT event_id, end_reason FROM events ORDER BY event_id"
+        ).fetchall()
+        assert rows == [("evicted-1", "evicted"), ("normal-1", "")]
+        events = await sqlite_store.get_events(limit=10)
+        assert next(e for e in events if e["event_id"] == "evicted-1")["end_reason"] == "evicted"
+        # 未携带 end_reason 的事件 data JSON 中无该键,按列读取为空串
+        assert "end_reason" not in next(e for e in events if e["event_id"] == "normal-1")
+
+
+class TestSessionSeqSnapshots:
+    """会话序号快照表(rail 序号池淘汰/恢复用)。"""
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level0
+    async def test_save_and_load_roundtrip(sqlite_store: SQLiteStore) -> None:
+        """验证快照写入后可按 session_id 读回,无记录返回空 dict。"""
+        assert await sqlite_store.load_session_seqs("s-none") == {}
+        await sqlite_store.save_session_seqs(
+            "s1", {"interaction_seq": 3, "llm_call_seq": 7, "tool_call_seq": 9}
+        )
+        assert await sqlite_store.load_session_seqs("s1") == {
+            "interaction_seq": 3,
+            "llm_call_seq": 7,
+            "tool_call_seq": 9,
+        }
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    async def test_save_merges_per_field_max(sqlite_store: SQLiteStore) -> None:
+        """同一会话分多次淘汰不同序号池条目:按字段取最大值,缺失字段不覆盖已有值。"""
+        await sqlite_store.save_session_seqs("s1", {"interaction_seq": 5})
+        await sqlite_store.save_session_seqs("s1", {"llm_call_seq": 2})
+        await sqlite_store.save_session_seqs("s1", {"interaction_seq": 2, "tool_call_seq": 4})
+        assert await sqlite_store.load_session_seqs("s1") == {
+            "interaction_seq": 5,
+            "llm_call_seq": 2,
+            "tool_call_seq": 4,
+        }
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    async def test_save_empty_session_id_raises(sqlite_store: SQLiteStore) -> None:
+        """空 session_id 不允许写入快照(没有可持久化的会话标识)。"""
+        with pytest.raises(ValueError):
+            await sqlite_store.save_session_seqs("", {"interaction_seq": 1})
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    async def test_cleanup_expired_removes_stale_snapshots(sqlite_store: SQLiteStore) -> None:
+        """快照表纳入 TTL 清理白名单,过期行按 timestamp 删除。"""
+        now = time.time()
+        await sqlite_store.save_session_seqs("s-old", {"interaction_seq": 1})
+        # 手工把快照时间拨到 40 天前
+        sqlite_store._conn.execute(  # pylint: disable=protected-access
+            "UPDATE session_seq_snapshots SET timestamp = ?", (now - 40 * 86400,)
+        )
+        sqlite_store._conn.commit()  # pylint: disable=protected-access
+        removed = await sqlite_store.cleanup_expired("session_seq_snapshots", 30)
+        assert removed == 1
+        assert await sqlite_store.load_session_seqs("s-old") == {}
 
 
 class TestCleanupExpired:
@@ -867,3 +952,48 @@ class TestStoragePluginContract:
                 assert inspect.iscoroutinefunction(method), (
                     f"{type(store).__name__}.{method_name} 应为异步方法"
                 )
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    async def test_session_seq_snapshot_methods_aligned(
+        sqlite_store: SQLiteStore, memory_store: MemoryStore
+    ) -> None:
+        """两个后端均实现序号快照接口,合并 / 读取 / TTL 清理语义一致。"""
+        import inspect
+
+        for store in (sqlite_store, memory_store):
+            for method_name in ("save_session_seqs", "load_session_seqs"):
+                method = getattr(store, method_name, None)
+                assert callable(method), (
+                    f"{type(store).__name__} 缺少序号快照方法 {method_name}"
+                )
+                assert inspect.iscoroutinefunction(method)
+            assert await store.load_session_seqs("s-none") == {}
+            await store.save_session_seqs("s1", {"interaction_seq": 5})
+            await store.save_session_seqs("s1", {"llm_call_seq": 2, "interaction_seq": 1})
+            assert await store.load_session_seqs("s1") == {
+                "interaction_seq": 5, "llm_call_seq": 2, "tool_call_seq": -1,
+            }
+            with pytest.raises(ValueError):
+                await store.save_session_seqs("", {"interaction_seq": 1})
+        # TTL 清理:过期快照被删除,两后端删除条数一致
+        now = time.time()
+        await sqlite_store.save_session_seqs("s-old", {"interaction_seq": 1})
+        await memory_store.save_session_seqs("s-old", {"interaction_seq": 1})
+        sqlite_store._conn.execute(  # pylint: disable=protected-access
+            "UPDATE session_seq_snapshots SET timestamp = ? WHERE session_id = 's-old'",
+            (now - 40 * 86400,),
+        )
+        sqlite_store._conn.commit()  # pylint: disable=protected-access
+        snapshots = memory_store._session_seq_snapshots  # pylint: disable=protected-access
+        snapshots["s-old"]["timestamp"] = now - 40 * 86400
+        removed_sqlite = await sqlite_store.cleanup_expired("session_seq_snapshots", 30)
+        removed_memory = await memory_store.cleanup_expired("session_seq_snapshots", 30)
+        assert removed_sqlite == removed_memory == 1
+        assert await memory_store.load_session_seqs("s-old") == {}
+        # 未过期的快照保留
+        for store in (sqlite_store, memory_store):
+            assert await store.load_session_seqs("s1") == {
+                "interaction_seq": 5, "llm_call_seq": 2, "tool_call_seq": -1,
+            }

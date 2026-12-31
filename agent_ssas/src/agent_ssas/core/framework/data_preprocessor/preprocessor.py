@@ -9,6 +9,8 @@
 聚合事件分发:
 当结束事件到达时(tool_output / llm_output / invoke_end),触发聚合,
 生成对应的聚合事件(one_toolcall_event / one_llmcall_event / one_interaction_event)。
+会话因容量淘汰/空闲超时/session_end 离开聚合器时,其在途交互也会以
+end_reason 非空的 one_interaction_event 形式补发(见 EventAggregator)。
 parse 方法返回事件列表:[基础事件] + [聚合事件(如有)],
 供接入适配模块逐个送入流水线执行检测。
 """
@@ -76,8 +78,11 @@ class DataPreprocessor:
         self._config = config
         # 默认解析器:AgentSSASPreprocessor(处理 AgentSSASSecurityRail 上报的事件)
         self._default_parser = AgentSSASPreprocessor(config)
-        # 聚合事件栈管理器
-        self._aggregator = EventAggregator()
+        # 聚合事件栈管理器:会话上限与空闲超时与解析器共用同一配置
+        self._aggregator = EventAggregator(
+            max_cached_aggregation_sessions=config.max_cached_aggregation_sessions,
+            session_idle_timeout=config.aggregation_session_idle_timeout,
+        )
 
     async def parse(self, raw_event: dict) -> list[UnifiedEvent]:
         """解析 raw_event → UnifiedEvent 列表。
@@ -182,6 +187,7 @@ class DataPreprocessor:
             llm_call_seq=aux_ids.get("llm_call_seq", -1),
             tool_call_seq=aux_ids.get("tool_call_seq", -1),
             tool_call_id=aux_ids.get("tool_call_id", ""),
+            end_reason=agg_dict.get("end_reason", ""),
         )
 
         # 构建 Trace(复用触发事件的 trace_id)
