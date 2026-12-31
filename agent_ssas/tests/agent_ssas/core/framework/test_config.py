@@ -296,11 +296,18 @@ class TestAgentSSASConfig:
         """空闲超时无效值(负数/非数值/bool)按 0 关闭并告警;0 与正数合法。"""
         caplog.set_level(logging.WARNING, logger="agent_ssas.core.framework.config.settings")
         for invalid in (-1, "100", True):
-            assert AgentSSASConfig(aggregation_session_idle_timeout=invalid).aggregation_session_idle_timeout == 0.0
+            config = AgentSSASConfig(aggregation_session_idle_timeout=invalid)
+            assert config.aggregation_session_idle_timeout == 0.0
         assert any("aggregation_session_idle_timeout" in r.message for r in caplog.records)
         caplog.clear()
-        assert AgentSSASConfig(aggregation_session_idle_timeout=0).aggregation_session_idle_timeout == 0.0
-        assert AgentSSASConfig(aggregation_session_idle_timeout=12.5).aggregation_session_idle_timeout == 12.5
+        assert (
+            AgentSSASConfig(aggregation_session_idle_timeout=0).aggregation_session_idle_timeout
+            == 0.0
+        )
+        assert (
+            AgentSSASConfig(aggregation_session_idle_timeout=12.5).aggregation_session_idle_timeout
+            == 12.5
+        )
         assert not caplog.records
 
     @staticmethod

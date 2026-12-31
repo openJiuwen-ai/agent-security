@@ -66,8 +66,34 @@ class IDManager:
         self._session_llm_call_seqs: OrderedDict[str, int] = OrderedDict()
         # session_id → tool_call_seq 的 LRU 池(语义:session 内第几次工具调用)
         self._session_tool_call_seqs: OrderedDict[str, int] = OrderedDict()
-        self._max_cached_aggregation_sessions = max_cached_aggregation_sessions
+        self._max_cached_aggregation_sessions = self._normalize_capacity(
+            max_cached_aggregation_sessions
+        )
         self._lock = Lock()
+
+    @staticmethod
+    def _normalize_capacity(value: object) -> int:
+        """校验池容量:非 int / bool / < 1 均回退默认值并告警。
+
+        容量 < 1 会让空池上的淘汰判断恒成立,首个事件即触发 popitem 抛
+        KeyError;此处与 AgentSSASConfig 的归一化约定保持一致,直接构造路径
+        同样受保护。
+
+        参数:
+            value: 调用方传入的容量值。
+
+        返回:
+            有效的容量(>= 1 的 int)。
+        """
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            logger.warning(
+                "IDManager max_cached_aggregation_sessions=%r 无效(需为 >= 1 的 int),"
+                "回退默认值 %d",
+                value,
+                DEFAULT_MAX_CACHED_AGGREGATION_SESSIONS,
+            )
+            return DEFAULT_MAX_CACHED_AGGREGATION_SESSIONS
+        return value
 
     @staticmethod
     def _pool_key(session_id: str) -> str:
@@ -99,7 +125,8 @@ class IDManager:
             self._session_tool_call_seqs,
         )
 
-    def _evict_oldest(self, pool: OrderedDict[str, int], field: str) -> None:
+    @staticmethod
+    def _evict_oldest(pool: OrderedDict[str, int], field: str) -> None:
         """淘汰池中最久未使用的会话(调用方需持有 self._lock)。"""
         evicted_key, evicted_seq = pool.popitem(last=False)
         logger.info(

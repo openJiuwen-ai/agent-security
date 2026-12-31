@@ -3,6 +3,7 @@
 """AgentSSASSecurityRail 采集逻辑单元测试 (level1)。"""
 
 import asyncio
+import logging
 from unittest.mock import MagicMock
 
 import pytest
@@ -311,6 +312,23 @@ class TestAgentSSASSecurityRailSessionLifecycle:
         assert rail_default._id_manager._max_cached_aggregation_sessions == (  # pylint: disable=protected-access
             DEFAULT_MAX_CACHED_AGGREGATION_SESSIONS
         )
+
+    @staticmethod
+    @pytest.mark.level1
+    def test_invalid_capacity_is_normalized_by_id_manager(caplog):
+        """宿主传入非法容量(0 / 负数 / 非 int)时 rail 正常创建,序号池回退默认值并告警。"""
+        caplog.set_level(logging.WARNING, logger="agent_ssas.backend_client.openjiuwen.id_manager")
+        for invalid in (0, -5, "100"):
+            rail = AgentSSASSecurityRail(backend=MagicMock(), max_cached_aggregation_sessions=invalid)
+            assert rail._id_manager._max_cached_aggregation_sessions == (  # pylint: disable=protected-access
+                DEFAULT_MAX_CACHED_AGGREGATION_SESSIONS
+            )
+            # 首个事件不再因空池淘汰抛 KeyError
+            ctx = _callback_ctx("s")
+            rail._id_manager.ensure_interaction_seq(  # pylint: disable=protected-access
+                ctx, AgentCallbackEvent.BEFORE_INVOKE
+            )
+        assert len(caplog.records) == 3
 
     @staticmethod
     @pytest.mark.asyncio

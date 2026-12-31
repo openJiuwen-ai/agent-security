@@ -75,7 +75,8 @@ class AgentSSASSecurityRail(BaseSecurityRail):
             policy_name: 决策策略模式名。
             max_cached_aggregation_sessions: IDManager 序号池容量,应与服务端
                 AgentSSASConfig.max_cached_aggregation_sessions 一致(三处聚合
-                会话缓存同步淘汰);None 时使用默认值 200。
+                会话缓存同步淘汰);None 时使用默认值 200,非法值(非 int /
+                bool / < 1)由 IDManager 回退默认值并告警,不会中断宿主事件。
         """
         super().__init__()
         self._backend = backend

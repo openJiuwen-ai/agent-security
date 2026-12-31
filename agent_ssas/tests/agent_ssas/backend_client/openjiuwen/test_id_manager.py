@@ -2,6 +2,7 @@
 
 """ID 管理模块单元测试 (level1)。"""
 
+import logging
 from unittest.mock import MagicMock
 
 import pytest
@@ -312,7 +313,26 @@ class TestIDManagerSessionLifecycle:
         assert IDManager()._max_cached_aggregation_sessions == (  # pylint: disable=protected-access
             DEFAULT_MAX_CACHED_AGGREGATION_SESSIONS
         )
-        assert IDManager(max_cached_aggregation_sessions=3)._max_cached_aggregation_sessions == 3  # pylint: disable=protected-access
+        idm = IDManager(max_cached_aggregation_sessions=3)
+        assert idm._max_cached_aggregation_sessions == 3  # pylint: disable=protected-access
+
+    @staticmethod
+    @pytest.mark.level1
+    def test_invalid_capacity_falls_back_to_default(caplog):
+        """非法容量(0 / 负数 / 非 int / bool)回退默认值并告警,首个事件不再触发空池淘汰。"""
+        caplog.set_level(logging.WARNING, logger="agent_ssas.backend_client.openjiuwen.id_manager")
+        ctx = TestIDManagerSessionLifecycle._ctx("s")
+        for invalid in (0, -1, "10", 1.5, True):
+            idm = IDManager(max_cached_aggregation_sessions=invalid)
+            assert idm._max_cached_aggregation_sessions == (  # pylint: disable=protected-access
+                DEFAULT_MAX_CACHED_AGGREGATION_SESSIONS
+            )
+            # 容量 < 1 时首事件会在空池上 popitem 抛 KeyError,回退后正常分配
+            assert idm.ensure_interaction_seq(ctx, AgentCallbackEvent.BEFORE_INVOKE) == 0
+        assert len(caplog.records) == 5
+        caplog.clear()
+        IDManager(max_cached_aggregation_sessions=1)
+        assert not caplog.records
 
     @staticmethod
     @pytest.mark.level1
