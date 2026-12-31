@@ -74,11 +74,40 @@ class IDManager:
         self._session_llm_call_seqs: OrderedDict[str, int] = OrderedDict()
         # session_id → tool_call_seq 的 LRU 池(语义:session 内第几次工具调用)
         self._session_tool_call_seqs: OrderedDict[str, int] = OrderedDict()
-        self._max_cached_aggregation_sessions = max_cached_aggregation_sessions
+        self._max_cached_aggregation_sessions = self._normalize_capacity(
+            max_cached_aggregation_sessions
+        )
         # 被 LRU 淘汰会话的序号快照:session_id → {字段名: 最后序号},
         # 等待宿主 drain_evicted_seqs() 取出持久化(未持久化前仅保留在内存)
         self._evicted_seqs: dict[str, dict[str, int]] = {}
+        # 本进程已为哪些会话判定过快照恢复(避免每个事件重复查库),
+        # 按池容量有界淘汰
+        self._restore_checked: OrderedDict[str, None] = OrderedDict()
         self._lock = Lock()
+
+    @staticmethod
+    def _normalize_capacity(value: object) -> int:
+        """校验池容量:非 int / bool / < 1 均回退默认值并告警。
+
+        容量 < 1 会让空池上的淘汰判断恒成立,首个事件即触发 popitem 抛
+        KeyError;此处与 AgentSSASConfig 的归一化约定保持一致,直接构造路径
+        同样受保护。
+
+        参数:
+            value: 调用方传入的容量值。
+
+        返回:
+            有效的容量(>= 1 的 int)。
+        """
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            logger.warning(
+                "IDManager max_cached_aggregation_sessions=%r 无效(需为 >= 1 的 int),"
+                "回退默认值 %d",
+                value,
+                DEFAULT_MAX_CACHED_AGGREGATION_SESSIONS,
+            )
+            return DEFAULT_MAX_CACHED_AGGREGATION_SESSIONS
+        return value
 
     @staticmethod
     def _pool_key(session_id: str) -> str:
@@ -95,12 +124,37 @@ class IDManager:
         with self._lock:
             for pool in self._seq_pools():
                 pool.pop(key, None)
+            self._restore_checked.pop(key, None)
 
     def has_session(self, session_id: str) -> bool:
-        """会话是否仍在 interaction 序号池中(池中无记录时可能需要从快照恢复)。"""
+        """会话是否仍在 interaction 序号池中(仅看该池;快照恢复判定请用 needs_restore)。"""
         key = self._pool_key(session_id)
         with self._lock:
             return key in self._session_interaction_seqs
+
+    def needs_restore(self, session_id: str) -> bool:
+        """判断宿主是否需要为该会话从存储加载序号快照。
+
+        三个序号池独立按 LRU 淘汰,只要任一池缺失该会话就可能需要恢复
+        (不能只看 interaction 池,否则 llm_call / tool_call 序号会在其池
+        条目被淘汰后从 0 重计)。每个会话在本进程内只判定一次,避免对从未
+        发生过 LLM / 工具调用的新会话每个事件都查库;判定记录按池容量有界淘汰。
+        调用方加载后应调用 restore_session_seqs() 回填。
+
+        参数:
+            session_id: 会话 ID。
+
+        返回:
+            首次判定且任一序号池缺失该会话时为 True,否则为 False。
+        """
+        key = self._pool_key(session_id)
+        with self._lock:
+            if key in self._restore_checked:
+                return False
+            self._restore_checked[key] = None
+            if len(self._restore_checked) > self._max_cached_aggregation_sessions:
+                self._restore_checked.popitem(last=False)
+            return any(key not in pool for pool in self._seq_pools())
 
     def drain_evicted_seqs(self) -> list[tuple[str, dict[str, int]]]:
         """取出并清空自上次调用以来被 LRU 淘汰会话的序号快照。
@@ -116,7 +170,8 @@ class IDManager:
     def restore_session_seqs(self, session_id: str, seqs: dict[str, int]) -> None:
         """用持久化快照回填被淘汰会话的序号基准,后续自增从快照续接。
 
-        只回填池中尚未有记录的字段(已有记录以池为准);非法字段值忽略。
+        只回填池中尚未有记录的字段(已有记录以池为准);非法字段值忽略;
+        回填同样遵守池容量(先淘汰最久未使用的会话),不会使池超出上限。
         """
         key = self._pool_key(session_id)
         with self._lock:
@@ -126,6 +181,8 @@ class IDManager:
                     continue
                 if value < self._SEQ_UNKNOWN:
                     continue
+                if len(pool) >= self._max_cached_aggregation_sessions:
+                    self._evict_oldest(pool, field)
                 pool[key] = value
 
     def _seq_pools(self) -> tuple[OrderedDict[str, int], ...]:

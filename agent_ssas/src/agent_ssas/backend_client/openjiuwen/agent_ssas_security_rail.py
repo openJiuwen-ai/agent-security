@@ -75,7 +75,8 @@ class AgentSSASSecurityRail(BaseSecurityRail):
             policy_name: 决策策略模式名。
             max_cached_aggregation_sessions: IDManager 序号池容量,应与服务端
                 AgentSSASConfig.max_cached_aggregation_sessions 一致(三处聚合
-                会话缓存同步淘汰);None 时使用默认值 200。
+                会话缓存同步淘汰);None 时使用默认值 200,非法值(非 int /
+                bool / < 1)由 IDManager 回退默认值并告警,不会中断宿主事件。
         """
         super().__init__()
         self._backend = backend
@@ -99,9 +100,9 @@ class AgentSSASSecurityRail(BaseSecurityRail):
     ) -> None:
         """覆写基类的 _run_and_apply,构建扩展的 SecurityCheckContext。"""
         session_id = self._id_manager.resolve_session_id(ctx)
-        # 序号池无该会话(新会话或曾被淘汰):尝试从存储恢复序号快照,
-        # 使被淘汰过的会话续接序号而非从 0 重计(后端不支持时静默跳过)
-        if session_id and not self._id_manager.has_session(session_id):
+        # 任一序号池缺失该会话(新会话或曾被淘汰):尝试从存储恢复序号快照,
+        # 使被淘汰过的会话续接序号而非从 0 重计(每会话仅判定一次;后端不支持时静默跳过)
+        if session_id and self._id_manager.needs_restore(session_id):
             await self._restore_session_seqs(session_id)
 
         # ID 管理模块:生成交互标识(int 类型自增序号)

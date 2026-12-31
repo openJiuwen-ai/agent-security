@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from agent_ssas.core.framework.config.settings import (
     DEFAULT_MAX_CACHED_AGGREGATION_SESSIONS,
 )
@@ -481,14 +483,15 @@ def test_normal_interaction_event_has_empty_end_reason() -> None:
 
 def test_evicting_inflight_session_finalizes_with_evicted_end_reason(caplog) -> None:
     """在途交互的会话被容量淘汰:补发 end_reason=evicted 的交互事件并记录日志。"""
-    import logging
-
     aggregator = EventAggregator(max_cached_aggregation_sessions=2)
     _process(aggregator, _event("s-old", "invoke_start", input_content="old query"))
     _process(aggregator, _event("s-old", "llm_input", llm_call_seq=0, input_content="p"))
     _process(aggregator, _event("s-mid", "invoke_start", input_content="mid query"))
 
-    with caplog.at_level(logging.INFO, logger="agent_ssas.core.framework.data_preprocessor.event_aggregator"):
+    with caplog.at_level(
+        logging.INFO,
+        logger="agent_ssas.core.framework.data_preprocessor.event_aggregator",
+    ):
         # 第 3 个新会话到达:s-old 被淘汰
         results = _process(aggregator, _event("s-new", "invoke_start", input_content="new query"))
 
@@ -588,6 +591,6 @@ def test_clear_resets_stack_and_session_table() -> None:
     _process(aggregator, _event("s2", "invoke_start"))  # 淘汰 s
     assert aggregator.evicted_inflight_event_count == 1
     aggregator.clear()
-    assert aggregator._stack == []  # pylint: disable=protected-access
-    assert aggregator._active_session_traces == {}  # pylint: disable=protected-access
+    assert not aggregator._stack  # pylint: disable=protected-access
+    assert not aggregator._active_session_traces  # pylint: disable=protected-access
     assert aggregator.evicted_inflight_event_count == 1
