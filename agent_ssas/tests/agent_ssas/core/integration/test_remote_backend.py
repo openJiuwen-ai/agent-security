@@ -69,7 +69,7 @@ class TestRemoteBackendSessionSeqs:
     @pytest.mark.asyncio
     async def test_network_failures_are_fail_open(self, ssas_config):
         """服务端错误/网络异常时 save 不抛出、load 返回空 dict。"""
-        def _handler(request: httpx.Request) -> httpx.Response:
+        def _handler(_request: httpx.Request) -> httpx.Response:
             return httpx.Response(500, json={"detail": "boom"})
 
         failing = AgentSSASRemoteBackend(ssas_config)
