@@ -154,6 +154,35 @@ def create_app(config: AgentSSASConfig | None = None) -> FastAPI:
         app.add_middleware(TokenAuthMiddleware)
         logger.info("SSAS HTTP 服务端启用 Bearer token 认证")
 
+    async def _get_backend() -> AgentSSASBackend:
+        """获取(懒初始化)进程内后端,各业务端点共用。"""
+        backend: AgentSSASBackend | None = app.state.ssas_backend
+        if backend is not None:
+            return backend
+        async with app.state.ssas_backend_lock:
+            # 双检:持锁期间前一个请求可能已完成初始化
+            if app.state.ssas_backend is None:
+                backend = AgentSSASBackend(app.state.ssas_config)
+                try:
+                    await backend.initialize()
+                except (Exception, asyncio.CancelledError):
+                    # 构造即建立 SQLite 连接(WAL 句柄),initialize 可能已
+                    # 启动周期清理任务;失败不回滚的话,每次重试都泄漏一份。
+                    # close() 对未完成初始化的实例安全(各清理步骤自吞异常)。
+                    # CancelledError 显式列入:请求被取消时同样要回收,
+                    # 再原样上抛。
+                    try:
+                        await backend.close()
+                    except Exception:
+                        logger.warning(
+                            "SSAS HTTP 服务端初始化失败后关闭后端异常,忽略",
+                            exc_info=True,
+                        )
+                    raise
+                app.state.ssas_backend = backend
+                logger.info("SSAS HTTP 服务端后端懒初始化完成")
+            return app.state.ssas_backend
+
     @app.post("/api/v1/events", response_model=AssessmentResponse)
     async def report_event(request: EventRequest) -> AssessmentResponse:
         """上报 raw_event,返回风险评估结果。
@@ -161,32 +190,7 @@ def create_app(config: AgentSSASConfig | None = None) -> FastAPI:
         对应 AgentSSASBackendProtocol.report_event 的 HTTP 映射。
         事件类型由 raw_event.common.event_type + event_class 字段区分。
         """
-        backend: AgentSSASBackend | None = app.state.ssas_backend
-        if backend is None:
-            async with app.state.ssas_backend_lock:
-                # 双检:持锁期间前一个请求可能已完成初始化
-                if app.state.ssas_backend is None:
-                    backend = AgentSSASBackend(app.state.ssas_config)
-                    try:
-                        await backend.initialize()
-                    except (Exception, asyncio.CancelledError):
-                        # 构造即建立 SQLite 连接(WAL 句柄),initialize 可能已
-                        # 启动周期清理任务;失败不回滚的话,每次重试都泄漏一份。
-                        # close() 对未完成初始化的实例安全(各清理步骤自吞异常)。
-                        # CancelledError 显式列入:请求被取消时同样要回收,
-                        # 再原样上抛。
-                        try:
-                            await backend.close()
-                        except Exception:
-                            logger.warning(
-                                "SSAS HTTP 服务端初始化失败后关闭后端异常,忽略",
-                                exc_info=True,
-                            )
-                        raise
-                    app.state.ssas_backend = backend
-                    logger.info("SSAS HTTP 服务端后端懒初始化完成")
-                else:
-                    backend = app.state.ssas_backend
+        backend = await _get_backend()
         assessment = await backend.report_event(request.raw_event)
         return AssessmentResponse(assessment=assessment.to_dict())
 

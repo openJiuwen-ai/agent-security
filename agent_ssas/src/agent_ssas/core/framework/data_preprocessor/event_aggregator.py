@@ -6,16 +6,38 @@
 当遇到结束事件(tool_output / llm_output / invoke_end)时,
 从栈顶弹出相关节点,合并为对应的聚合事件(one_toolcall_event /
 one_llmcall_event / one_interaction_event)。
+
+同时维护有界的活跃会话表:会话因容量淘汰、空闲超时或宿主上报 session_end
+而离开会话表时,若其在途交互(栈中仍有 invoke_start)尚未结束,则合成带
+end_reason 标记的 one_interaction_event,再清理该会话的全部栈事件。
 """
 
 from __future__ import annotations
 
+import logging
 from collections import OrderedDict
+from typing import NamedTuple
 
+from agent_ssas.core.framework.config.settings import (
+    DEFAULT_MAX_CACHED_AGGREGATION_SESSIONS,
+)
 from agent_ssas.core.framework.core_types.event import (
     CURRENT_EVENT_VERSION,
+    END_REASON_EVICTED,
+    END_REASON_IDLE_TIMEOUT,
+    END_REASON_NORMAL,
+    END_REASON_SESSION_END,
     UnifiedEvent,
 )
+
+logger = logging.getLogger(__name__)
+
+
+class _TrackedSession(NamedTuple):
+    """活跃会话表中单个会话的跟踪状态。"""
+
+    trace_id: str  # 最近一次 trace_id(trace 切换时据此清理旧 trace 事件)
+    last_seen: float  # 最近一次事件时间戳(空闲超时判定依据)
 
 
 class EventAggregator:
@@ -23,21 +45,42 @@ class EventAggregator:
 
     维护一个聚合栈,基础事件按到达顺序入栈;
     遇到结束事件时触发聚合,生成对应的聚合事件。
-    聚合事件通过 parse 方法返回(当聚合发生时,parse 返回聚合事件而非基础事件)。
+    聚合事件通过 aggregate 方法返回(当聚合发生时,返回聚合事件 dict 列表)。
 
     聚合事件类型与触发条件(见文档 5.8.3 节):
     - one_toolcall_event: 收到 tool_output 时触发(合并 tool_input + tool_output)
     - one_llmcall_event: 收到 llm_output 时触发(合并 llm_input + llm_output + 其间的工具调用)
     - one_interaction_event: 收到 invoke_end 时触发(合并整个 interaction 的所有事件)
+
+    会话生命周期(不依赖 session_end 事件,session_end 为增强信号):
+    - 活跃会话表容量为 max_cached_aggregation_sessions(与 preprocessor 聚合结构
+      缓存、IDManager 序号池共用同一配置),超出时淘汰最久未活跃的会话;
+    - 可选空闲超时 session_idle_timeout(秒,默认 0 关闭),以事件时间戳懒判定;
+    - 会话离开活跃表(淘汰/空闲超时/session_end)时,若栈中仍有该会话的
+      invoke_start,则为每个在途交互合成一条 one_interaction_event
+      (output_content 为空,end_reason 分别为 evicted / idle_timeout / session_end),
+      完备会话(无在途交互)不产生聚合事件;随后清理该会话全部栈事件。
     """
 
-    _MAX_ACTIVE_SESSIONS = 100
-
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        max_cached_aggregation_sessions: int = DEFAULT_MAX_CACHED_AGGREGATION_SESSIONS,
+        session_idle_timeout: float = 0.0,
+    ) -> None:
         # 聚合栈,存储基础事件的 UnifiedEvent(按到达顺序)
         self._stack: list[UnifiedEvent] = []
-        # 有界活跃会话 LRU: session_id -> 最近一次 trace_id
-        self._active_session_traces: OrderedDict[str, str] = OrderedDict()
+        # 有界活跃会话 LRU: session_id -> 跟踪状态(最近 trace_id / 最近活跃时间)
+        self._active_session_traces: OrderedDict[str, _TrackedSession] = OrderedDict()
+        self._max_cached_aggregation_sessions = max_cached_aggregation_sessions
+        # 聚合会话空闲超时(秒),<= 0 表示关闭
+        self._session_idle_timeout = session_idle_timeout
+        # 累计因会话离开活跃表(淘汰/空闲超时/session_end)而从栈中移除的事件数
+        self._evicted_inflight_event_count = 0
+
+    @property
+    def evicted_inflight_event_count(self) -> int:
+        """累计被移除的在途事件数(用于判断是否需要调大 max_cached_aggregation_sessions)。"""
+        return self._evicted_inflight_event_count
 
     def push(self, unified: UnifiedEvent) -> None:
         """基础事件入栈。
@@ -56,54 +99,156 @@ class EventAggregator:
         从栈中弹出相关节点,合并为聚合事件。
         非结束事件不触发聚合,返回空列表。
 
+        此外,本方法还负责会话跟踪与生命周期处理,其产生的聚合事件
+        (end_reason 非空)排在当前事件自身触发的聚合事件之前返回:
+        - 更新当前会话在活跃会话表中的位置,容量超出时淘汰最旧会话;
+        - 收到 session_end 时结束该会话并从活跃表移除;
+        - 开启空闲超时时,先结束已空闲超时的其他会话。
+
         参数 unified: 当前到达的基础事件。
 
         返回: 生成的聚合事件 dict 列表(可能为空)。
         """
         event_type = unified.event_node.event_type
+        session_results = self._expire_idle_sessions(unified)
+        if event_type == "session_end":
+            return session_results + self._handle_session_end(unified)
 
-        self._track_session(unified)
+        session_results += self._track_session(unified)
         if event_type == "invoke_start":
             self._prune_stale_interactions(unified)
-            return []
+            return session_results
         if event_type == "tool_output":
-            return self._aggregate_toolcall(unified)
+            return session_results + self._aggregate_toolcall(unified)
         if event_type == "llm_output":
-            return self._aggregate_llmcall(unified)
+            return session_results + self._aggregate_llmcall(unified)
         if event_type == "invoke_end":
-            return self._aggregate_interaction(unified)
-        return []
+            return session_results + self._aggregate_interaction(unified)
+        return session_results
 
-    def _track_session(self, current: UnifiedEvent) -> None:
+    def _track_session(self, current: UnifiedEvent) -> list[dict]:
         """维护有界活跃会话 LRU，并在 trace 切换/会话淘汰时清理旧事件。
 
         每次事件不再全量扫描共享栈；只有会话 trace 发生变化或最旧会话
         被淘汰时才扫描对应会话事件，避免中断后不再恢复的会话无限累积。
+        被淘汰会话若仍有在途交互,返回其合成的 end_reason="evicted" 聚合事件。
         """
         session_id = current.event_node.session_id
         trace_id = current.trace.trace_id
         if not session_id:
-            return
-        previous_trace = self._active_session_traces.pop(session_id, None)
-        self._active_session_traces[session_id] = trace_id
-        if previous_trace is not None:
-            if trace_id and previous_trace != trace_id:
-                self._prune_session_events(
+            return []
+        previous = self._active_session_traces.pop(session_id, None)
+        self._active_session_traces[session_id] = _TrackedSession(
+            trace_id, current.event_node.timestamp,
+        )
+        if previous is not None:
+            if trace_id and previous.trace_id != trace_id:
+                removed = self._prune_session_events(
                     session_id,
                     keep_trace_id=trace_id,
                 )
-            return
-        if len(self._active_session_traces) > self._MAX_ACTIVE_SESSIONS:
+                if removed:
+                    logger.debug(
+                        "aggregator session %s trace switched %s -> %s, "
+                        "removed %d stale event(s)",
+                        session_id, previous.trace_id, trace_id, removed,
+                    )
+            return []
+        if len(self._active_session_traces) > self._max_cached_aggregation_sessions:
             evicted_session_id, _ = self._active_session_traces.popitem(last=False)
-            self._prune_session_events(evicted_session_id)
+            return self._finalize_session(evicted_session_id, END_REASON_EVICTED)
+        return []
+
+    def _handle_session_end(self, end_event: UnifiedEvent) -> list[dict]:
+        """宿主上报 session_end:结束该会话的在途交互并释放其活跃表条目。"""
+        session_id = end_event.event_node.session_id
+        self._active_session_traces.pop(session_id, None)
+        if not session_id:
+            return []
+        return self._finalize_session(session_id, END_REASON_SESSION_END)
+
+    def _expire_idle_sessions(self, current: UnifiedEvent) -> list[dict]:
+        """结束空闲超过 session_idle_timeout 的会话(懒触发,以事件时间戳判定)。
+
+        当前事件所属会话刚收到事件,不再视为空闲;未开启空闲超时时直接返回。
+        """
+        if self._session_idle_timeout <= 0:
+            return []
+        current_session_id = current.event_node.session_id
+        now = current.event_node.timestamp
+        results: list[dict] = []
+        for session_id, tracked in list(self._active_session_traces.items()):
+            if session_id == current_session_id:
+                continue
+            if now - tracked.last_seen <= self._session_idle_timeout:
+                continue
+            self._active_session_traces.pop(session_id, None)
+            results.extend(self._finalize_session(session_id, END_REASON_IDLE_TIMEOUT))
+        return results
+
+    def _finalize_session(self, session_id: str, end_reason: str) -> list[dict]:
+        """结束离开活跃表的会话:为在途交互合成聚合事件,并清理其全部栈事件。
+
+        只为栈中仍有 invoke_start 的交互合成 one_interaction_event(output_content
+        为空、end_reason 为传入值);完备会话没有在途交互,不产生聚合事件,
+        仅清理零散残留事件并记录日志,对下游透明。
+
+        参数:
+            session_id: 离开活跃表的会话 ID。
+            end_reason: 合成事件的结束原因(END_REASON_* 常量)。
+
+        返回: 合成的 one_interaction_event dict 列表(可能为空)。
+        """
+        session_events = [
+            (index, event)
+            for index, event in enumerate(self._stack)
+            if event.event_node.session_id == session_id
+        ]
+        if not session_events:
+            return []
+
+        aggregated: list[dict] = []
+        for start_index, start_event in session_events:
+            node = start_event.event_node
+            if node.event_type != "invoke_start":
+                continue
+            trace_id = start_event.trace.trace_id
+            end_time = node.timestamp
+            for _index, other in session_events:
+                other_node = other.event_node
+                if (
+                    other_node.interaction_seq == node.interaction_seq
+                    and other.trace.trace_id == trace_id
+                ):
+                    end_time = max(end_time, other_node.timestamp)
+            aggregated.append(self._build_interaction_event(
+                contents=(node.input_content, ""),
+                time_range=(node.timestamp, end_time),
+                llm_calls=self._collect_llm_calls(
+                    start_index, session_id, node.interaction_seq, trace_id,
+                ),
+                aux_ids=self._build_aux_ids(start_event),
+                end_reason=end_reason,
+            ))
+
+        self._prune_session_events(session_id)
+        removed = len(session_events)
+        self._evicted_inflight_event_count += removed
+        logger.info(
+            "aggregator released session %s (end_reason=%s): "
+            "finalized %d in-flight interaction(s), removed %d stack event(s)",
+            session_id, end_reason, len(aggregated), removed,
+        )
+        return aggregated
 
     def _prune_session_events(
         self,
         session_id: str,
         keep_trace_id: str | None = None,
-    ) -> None:
-        """清理指定会话的事件，可按 trace_id 保留当前 trace 的事件。"""
+    ) -> int:
+        """清理指定会话的事件，可按 trace_id 保留当前 trace 的事件，返回移除数。"""
         retained: list[UnifiedEvent] = []
+        removed = 0
         for event in self._stack:
             if event.event_node.session_id != session_id:
                 retained.append(event)
@@ -111,7 +256,9 @@ class EventAggregator:
             if keep_trace_id is not None and event.trace.trace_id == keep_trace_id:
                 retained.append(event)
                 continue
+            removed += 1
         self._stack = retained
+        return removed
 
     def _prune_stale_interactions(self, start_event: UnifiedEvent) -> None:
         """新交互开始时清理同一会话中更早的未完成交互事件。
@@ -349,28 +496,17 @@ class EventAggregator:
 
         return [aggregated]
 
-    def _aggregate_interaction(self, end_event: UnifiedEvent) -> list[dict]:
-        """聚合一个 interaction,生成 one_interaction_event。
+    def _find_invoke_start(
+        self,
+        session_id: str,
+        interaction_seq: int,
+        trace_id: str,
+    ) -> tuple[int, str, float]:
+        """在栈中查找同一会话/交互/trace 的 invoke_start。
 
-        从栈中查找同一 interaction_seq 的所有事件,
-        合并为 one_interaction_event。
-
-        参数 end_event: invoke_end 结束事件。
-
-        返回: 包含一个 one_interaction_event dict 的列表。
+        返回: (栈下标, 用户输入 input_content, 开始时间戳);未找到时下标为 -1,
+            input_content 为空串,开始时间戳为 0.0。
         """
-        end_node = end_event.event_node
-        interaction_seq = end_node.interaction_seq
-        session_id = end_node.session_id
-
-        # 从栈中查找同一 interaction 的 invoke_start 和其间的事件
-        trace_id = end_event.trace.trace_id
-        start_index = -1
-        llm_calls: list[dict] = []
-        input_content = ""
-        output_content = end_event.event_node.output_content
-        start_time = end_event.event_node.timestamp
-
         for i in range(len(self._stack) - 1, -1, -1):
             event = self._stack[i]
             node = event.event_node
@@ -382,37 +518,74 @@ class EventAggregator:
                 continue
             if event.trace.trace_id != trace_id:
                 continue
-            start_index = i
-            input_content = node.input_content
-            start_time = node.timestamp
-            break
+            return i, node.input_content, node.timestamp
+        return -1, "", 0.0
 
-        # 收集其间同一会话、同一交互的 LLM 调用
+    def _collect_llm_calls(
+        self,
+        start_index: int,
+        session_id: str,
+        interaction_seq: int,
+        trace_id: str,
+    ) -> list[dict]:
+        """收集 start_index 之后同一会话/交互/trace 的 llm_output,构建 LLM 调用序列。"""
+        llm_calls: list[dict] = []
+        for j in range(start_index + 1, len(self._stack)):
+            stack_event = self._stack[j]
+            stack_node = stack_event.event_node
+            if stack_node.event_type != "llm_output":
+                continue
+            if stack_node.session_id != session_id:
+                continue
+            if stack_node.interaction_seq != interaction_seq:
+                continue
+            if stack_event.trace.trace_id != trace_id:
+                continue
+            llm_calls.append(self._build_llmcall_event(
+                node_id=stack_node.node_id,
+                contents=("", stack_node.output_content),
+                time_range=(stack_node.timestamp, stack_node.timestamp),
+                tool_calls=[],
+                aux_ids=self._build_aux_ids(stack_event),
+            ))
+        return llm_calls
+
+    def _aggregate_interaction(
+        self, end_event: UnifiedEvent, end_reason: str = END_REASON_NORMAL,
+    ) -> list[dict]:
+        """聚合一个 interaction,生成 one_interaction_event。
+
+        从栈中查找同一 interaction_seq 的 invoke_start 和其间的事件,
+        合并为 one_interaction_event。
+
+        参数:
+            end_event: invoke_end 结束事件。
+            end_reason: 结束原因标记(真实 invoke_end 聚合时为空串)。
+
+        返回: 包含一个 one_interaction_event dict 的列表。
+        """
+        end_node = end_event.event_node
+        interaction_seq = end_node.interaction_seq
+        session_id = end_node.session_id
+        trace_id = end_event.trace.trace_id
+
+        start_index, input_content, start_time = self._find_invoke_start(
+            session_id, interaction_seq, trace_id,
+        )
+        llm_calls: list[dict] = []
         if start_index >= 0:
-            for j in range(start_index + 1, len(self._stack)):
-                stack_event = self._stack[j]
-                stack_node = stack_event.event_node
-                if stack_node.event_type != "llm_output":
-                    continue
-                if stack_node.session_id != session_id:
-                    continue
-                if stack_node.interaction_seq != interaction_seq:
-                    continue
-                if stack_event.trace.trace_id != trace_id:
-                    continue
-                llm_calls.append(self._build_llmcall_event(
-                    node_id=stack_node.node_id,
-                    contents=("", stack_node.output_content),
-                    time_range=(stack_node.timestamp, stack_node.timestamp),
-                    tool_calls=[],
-                    aux_ids=self._build_aux_ids(stack_event),
-                ))
+            llm_calls = self._collect_llm_calls(
+                start_index, session_id, interaction_seq, trace_id,
+            )
+        else:
+            start_time = end_node.timestamp
 
         aggregated = self._build_interaction_event(
-            contents=(input_content, output_content),
-            time_range=(start_time, end_event.event_node.timestamp),
+            contents=(input_content, end_node.output_content),
+            time_range=(start_time, end_node.timestamp),
             llm_calls=llm_calls,
             aux_ids=self._build_aux_ids(end_event),
+            end_reason=end_reason,
         )
 
         # 只移除本会话本交互已聚合的事件；缺少 invoke_start 的异常结束也定向清理
@@ -518,6 +691,7 @@ class EventAggregator:
         time_range: tuple[float, float],
         llm_calls: list[dict],
         aux_ids: dict,
+        end_reason: str = END_REASON_NORMAL,
     ) -> dict:
         """构建 one_interaction_event 聚合事件 dict。
 
@@ -526,6 +700,8 @@ class EventAggregator:
             time_range: (开始时间戳, 结束时间戳) 二元组。
             llm_calls: LLM 调用序列。
             aux_ids: 辅助 ID 子结构。
+            end_reason: 结束原因标记,空串表示真实 invoke_end 正常聚合,
+                evicted / idle_timeout / session_end 表示系统合成结束。
 
         返回: one_interaction_event dict。
         """
@@ -541,8 +717,10 @@ class EventAggregator:
             "end_time": end_time,
             "duration": end_time - start_time if end_time >= start_time else 0.0,
             "llm_calls": llm_calls,
+            "end_reason": end_reason,
         }
 
     def clear(self) -> None:
-        """清空聚合栈。"""
+        """清空聚合栈与活跃会话表(累计淘汰计数保留,便于持续观测)。"""
         self._stack.clear()
+        self._active_session_traces.clear()
