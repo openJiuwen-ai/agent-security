@@ -80,7 +80,7 @@ def _segment_hits(segment: str, depth: int) -> bool:
     if index >= len(tokens):
         return False
     name = _command_name(tokens[index])
-    args = tokens[index + 1 :]
+    args = tokens[index + 1:]
     if name in _ACCOUNT_COMMANDS:
         return True
     if name == "net" and args and args[0].lower() in {"user", "localgroup"}:
@@ -258,9 +258,12 @@ def _tokenize(segment: str) -> list[str]:
             index += 1
         if index >= length:
             break
-        token, index = _read_token(segment, index)
+        token, end = _read_token(segment, index)
+        if end <= index:
+            end = index + 1
         if token:
             tokens.append(token)
+        index = end
     return tokens
 
 
@@ -272,7 +275,7 @@ def _read_token(command: str, index: int) -> tuple[str, int]:
         end = _skip_quote(command, index)
         quote = command[index]
         closed = end > index + 1 and command[end - 1] == quote
-        inner = command[index + 1 : end - 1] if closed else command[index + 1 : end]
+        inner = command[index + 1:end - 1] if closed else command[index + 1:end]
         return inner, end
     start = index
     while index < length and not command[index].isspace() and command[index] not in _SEGMENT_BREAKS:
@@ -307,7 +310,7 @@ def _backtick_inners(command: str) -> list[str]:
             end = command.find("`", index + 1)
             if end < 0:
                 break
-            inners.append(command[index + 1 : end])
+            inners.append(command[index + 1:end])
             index = end + 1
             continue
         index += 1

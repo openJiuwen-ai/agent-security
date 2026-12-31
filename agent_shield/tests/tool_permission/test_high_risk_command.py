@@ -216,6 +216,8 @@ def test_builtin_account_commands_ask(command: str) -> None:
         "echo remember to cp a /etc/passwd",
         'echo "x > /etc/sudoers"',
         "cat //etc/passwd",
+        'git log --grep="fix(abc)"',
+        'echo $FOO"("',
     ],
 )
 def test_builtin_account_mentions_allow(command: str) -> None:
@@ -235,6 +237,19 @@ def test_disabled_builtins_do_not_ask_useradd() -> None:
     )
     assert result.permission is PermissionLevel.ALLOW
     assert result.risk_level is RiskLevel.NONE
+
+
+def test_master_on_builtin_useradd_marks_high_without_patterns() -> None:
+    result = _check(
+        {
+            "package_builtin_rules": False,
+            "tools": {"bash": "allow"},
+            "high_risk_command": {"enabled": True},
+        },
+        "useradd -m test",
+    )
+    # Allowlist may still DENY useradd; the builtin mark is the risk level.
+    assert result.risk_level is RiskLevel.HIGH
 
 
 def test_master_off_always_on_builtin_useradd_asks() -> None:
