@@ -363,7 +363,7 @@ class TestIDManagerSessionLifecycle:
             "interaction_seq": 2, "llm_call_seq": 1, "tool_call_seq": 3,
         }
         # 取出后缓冲清空
-        assert idm.drain_evicted_seqs() == []
+        assert not idm.drain_evicted_seqs()
         assert not idm.has_session("s-old")
 
         # 会话回归:恢复快照后续接计数

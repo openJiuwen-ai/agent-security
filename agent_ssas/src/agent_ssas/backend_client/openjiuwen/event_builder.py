@@ -73,8 +73,9 @@ class EventBuilder:
 
         return {"common": common, "payload": payload, "metadata": metadata}
 
+    @staticmethod
     def build_session_end_event(
-        self, session_id: str, agent_id: str = "", trace_id: str = "",
+        session_id: str, agent_id: str = "", trace_id: str = "",
     ) -> dict[str, Any]:
         """构建 session_end 生命周期事件(宿主会话结束时由 rail 显式上报)。
 
