@@ -600,3 +600,68 @@ class TestHttpServerLazyInitFailure:
         assert created[0]["closed"] is True
         assert created[1]["closed"] is False, "存活的 backend 不应被关闭"
         assert app.state.ssas_backend is created[1]["backend"]
+
+
+@pytest.mark.integration
+@pytest.mark.level1
+class TestSessionSeqEndpoints:
+    """会话序号快照端点(HTTP 模式下 rail 序号池淘汰/恢复的映射)。"""
+
+    @pytest.mark.asyncio
+    async def test_save_then_load_roundtrip(self, client):
+        """POST /api/v1/session_seqs 写入后 GET 可读回;无快照返回空 seqs。"""
+        unknown = await client.get("/api/v1/session_seqs", params={"session_id": "s-none"})
+        assert unknown.status_code == 200
+        assert unknown.json() == {"session_id": "s-none", "seqs": {}}
+
+        saved = await client.post(
+            "/api/v1/session_seqs",
+            json={"session_id": "s1", "seqs": {"interaction_seq": 3, "llm_call_seq": 1}},
+        )
+        assert saved.status_code == 200
+        assert saved.json()["seqs"] == {"interaction_seq": 3, "llm_call_seq": 1}
+
+        loaded = await client.get("/api/v1/session_seqs", params={"session_id": "s1"})
+        assert loaded.status_code == 200
+        assert loaded.json()["seqs"] == {
+            "interaction_seq": 3, "llm_call_seq": 1, "tool_call_seq": -1,
+        }
+
+    @pytest.mark.asyncio
+    async def test_save_merges_max_per_field(self, client):
+        """多次写入按字段取最大值(对应序号池分批淘汰)。"""
+        for seqs in ({"interaction_seq": 5}, {"llm_call_seq": 2}, {"interaction_seq": 1}):
+            resp = await client.post(
+                "/api/v1/session_seqs", json={"session_id": "s1", "seqs": seqs},
+            )
+            assert resp.status_code == 200
+        loaded = await client.get("/api/v1/session_seqs", params={"session_id": "s1"})
+        assert loaded.json()["seqs"]["interaction_seq"] == 5
+        assert loaded.json()["seqs"]["llm_call_seq"] == 2
+
+    @pytest.mark.asyncio
+    async def test_validation_rejects_missing_fields(self, client):
+        """请求体缺少 session_id 时返回 422,不落库。"""
+        resp = await client.post("/api/v1/session_seqs", json={"seqs": {}})
+        assert resp.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_endpoints_require_token_when_configured(self, tmp_path):
+        """配置 token 后,序号快照端点同样受 Bearer 认证保护。"""
+        token_app = create_app(
+            AgentSSASConfig(ssas_home=str(tmp_path), http_token=TEST_TOKEN, http_host="localhost")
+        )
+        transport = ASGITransport(app=token_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            denied = await c.post(
+                "/api/v1/session_seqs", json={"session_id": "s1", "seqs": {}},
+            )
+            assert denied.status_code == 401
+            denied_get = await c.get("/api/v1/session_seqs", params={"session_id": "s1"})
+            assert denied_get.status_code == 401
+            allowed = await c.post(
+                "/api/v1/session_seqs",
+                json={"session_id": "s1", "seqs": {"interaction_seq": 1}},
+                headers={"Authorization": f"Bearer {TEST_TOKEN}"},
+            )
+            assert allowed.status_code == 200

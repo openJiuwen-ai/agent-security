@@ -98,11 +98,19 @@ class AgentSSASSecurityRail(BaseSecurityRail):
         self, ctx: AgentCallbackContext, event: AgentCallbackEvent
     ) -> None:
         """覆写基类的 _run_and_apply,构建扩展的 SecurityCheckContext。"""
+        session_id = self._id_manager.resolve_session_id(ctx)
+        # 序号池无该会话(新会话或曾被淘汰):尝试从存储恢复序号快照,
+        # 使被淘汰过的会话续接序号而非从 0 重计(后端不支持时静默跳过)
+        if session_id and not self._id_manager.has_session(session_id):
+            await self._restore_session_seqs(session_id)
+
         # ID 管理模块:生成交互标识(int 类型自增序号)
         interaction_seq = self._id_manager.ensure_interaction_seq(ctx, event)
         llm_call_seq = self._id_manager.ensure_llm_call_seq(ctx, event)
         tool_call_seq = self._id_manager.ensure_tool_call_seq(ctx, event)
         subsession_id = self._id_manager.resolve_subsession_id(ctx)
+        # 本次分配触发的序号池淘汰:把被淘汰会话的序号快照写入存储
+        await self._persist_evicted_seqs()
 
         # _resolve_subject_id、_get_user_input、_get_auto_confirm_config 由基类
         # BaseSecurityRail 提供,在此子类中通过 self 调用复用基类实现
@@ -139,7 +147,9 @@ class AgentSSASSecurityRail(BaseSecurityRail):
         await self.apply_security_decision(security_ctx, decision)
 
     # ------------------------------------------------------------------
-    # 会话生命周期:session_end 上报
+    # 会话生命周期:session_end 上报与序号快照持久化/恢复
+    # (后端为可选能力:AgentSSASBackend / AgentSSASRemoteBackend 实现,
+    #  自定义后端缺失时静默跳过,不阻断业务)
     # ------------------------------------------------------------------
 
     async def report_session_end(
@@ -166,6 +176,43 @@ class AgentSSASSecurityRail(BaseSecurityRail):
             trace_id=trace_id,
         )
         await self._event_reporter.safe_report(raw_event)
+
+    async def _restore_session_seqs(self, session_id: str) -> None:
+        """从后端存储取回会话序号快照并回填序号池(后端不支持/失败时跳过)。"""
+        load = getattr(self._backend, "load_session_seqs", None)
+        if not callable(load):
+            return
+        try:
+            seqs = await load(session_id)
+        except Exception:
+            logger.warning(
+                "[AgentSSASSecurityRail] load_session_seqs failed for session %s, "
+                "sequence continues from 0",
+                session_id,
+                exc_info=True,
+            )
+            return
+        if isinstance(seqs, dict) and seqs:
+            self._id_manager.restore_session_seqs(session_id, seqs)
+
+    async def _persist_evicted_seqs(self) -> None:
+        """把本次序号池淘汰产生的会话序号快照写入后端存储(失败时丢弃并记录)。"""
+        evicted = self._id_manager.drain_evicted_seqs()
+        if not evicted:
+            return
+        save = getattr(self._backend, "save_session_seqs", None)
+        if not callable(save):
+            return
+        for session_id, seqs in evicted:
+            try:
+                await save(session_id, seqs)
+            except Exception:
+                logger.warning(
+                    "[AgentSSASSecurityRail] save_session_seqs failed for session %s, "
+                    "its sequence will restart from 0 on return",
+                    session_id,
+                    exc_info=True,
+                )
 
     async def close(self) -> None:
         """释放后端持有的资源(幂等,可重复调用)。

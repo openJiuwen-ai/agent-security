@@ -19,8 +19,11 @@ from agent_ssas.core.framework.config.settings import (
 
 logger = logging.getLogger(__name__)
 
-# session_id 为空时三个序号池共用的占位 key
+# session_id 为空时三个序号池共用的占位 key(该条目不参与序号快照持久化)
 _NO_SESSION_KEY = "__no_session__"
+
+# 序号池字段名 → 池内快照字段名(三者同名,集中声明供淘汰/恢复复用)
+_SEQ_FIELDS = ("interaction_seq", "llm_call_seq", "tool_call_seq")
 
 
 class IDManager:
@@ -49,8 +52,13 @@ class IDManager:
     池容量为 max_cached_aggregation_sessions(与聚合器会话表、preprocessor
     聚合结构缓存共用同一配置),防止 session 无限增长导致内存泄漏。
 
-    会话生命周期:宿主上报 session_end 时调用 release_session() 主动释放三个
-    池中的条目,把容量让给活跃会话。
+    序号生命周期(避免会话内序号复用):
+    - 淘汰:池条目被 LRU 淘汰时,该会话的序号快照暂存到待持久化缓冲,
+      由宿主(rail)经 drain_evicted_seqs() 取出并写入 AgentSSAS 存储;
+    - 恢复:会话再次出现且池中无记录时,宿主可先从存储取回快照并经
+      restore_session_seqs() 回填,后续自增从快照续接而非从 0 重计;
+    - 释放:宿主上报 session_end 时调用 release_session() 主动释放三个
+      池中的条目,把容量让给活跃会话(此时不产生快照,会话已结束)。
     """
 
     # session 无记录时的未知序号哨兵值
@@ -67,6 +75,9 @@ class IDManager:
         # session_id → tool_call_seq 的 LRU 池(语义:session 内第几次工具调用)
         self._session_tool_call_seqs: OrderedDict[str, int] = OrderedDict()
         self._max_cached_aggregation_sessions = max_cached_aggregation_sessions
+        # 被 LRU 淘汰会话的序号快照:session_id → {字段名: 最后序号},
+        # 等待宿主 drain_evicted_seqs() 取出持久化(未持久化前仅保留在内存)
+        self._evicted_seqs: dict[str, dict[str, int]] = {}
         self._lock = Lock()
 
     @staticmethod
@@ -75,7 +86,7 @@ class IDManager:
         return session_id if session_id else _NO_SESSION_KEY
 
     # ------------------------------------------------------------------
-    # 会话级生命周期:释放序号池条目
+    # 会话级生命周期:释放 / 序号快照的淘汰暂存、取出与恢复
     # ------------------------------------------------------------------
 
     def release_session(self, session_id: str) -> None:
@@ -86,13 +97,39 @@ class IDManager:
                 pool.pop(key, None)
 
     def has_session(self, session_id: str) -> bool:
-        """会话是否仍在 interaction 序号池中。"""
+        """会话是否仍在 interaction 序号池中(池中无记录时可能需要从快照恢复)。"""
         key = self._pool_key(session_id)
         with self._lock:
             return key in self._session_interaction_seqs
 
+    def drain_evicted_seqs(self) -> list[tuple[str, dict[str, int]]]:
+        """取出并清空自上次调用以来被 LRU 淘汰会话的序号快照。
+
+        返回: (session_id, {序号字段名: 最后序号}) 列表;空 session_id 的占位
+            条目不返回(没有可持久化的会话标识)。
+        """
+        with self._lock:
+            items = list(self._evicted_seqs.items())
+            self._evicted_seqs.clear()
+        return [(key, seqs) for key, seqs in items if key != _NO_SESSION_KEY]
+
+    def restore_session_seqs(self, session_id: str, seqs: dict[str, int]) -> None:
+        """用持久化快照回填被淘汰会话的序号基准,后续自增从快照续接。
+
+        只回填池中尚未有记录的字段(已有记录以池为准);非法字段值忽略。
+        """
+        key = self._pool_key(session_id)
+        with self._lock:
+            for field, pool in zip(_SEQ_FIELDS, self._seq_pools()):
+                value = seqs.get(field)
+                if key in pool or isinstance(value, bool) or not isinstance(value, int):
+                    continue
+                if value < self._SEQ_UNKNOWN:
+                    continue
+                pool[key] = value
+
     def _seq_pools(self) -> tuple[OrderedDict[str, int], ...]:
-        """按 interaction / llm_call / tool_call 顺序返回三个序号池(调用方需持有 self._lock)。"""
+        """按 _SEQ_FIELDS 顺序返回三个序号池(调用方需持有 self._lock)。"""
         return (
             self._session_interaction_seqs,
             self._session_llm_call_seqs,
@@ -100,8 +137,11 @@ class IDManager:
         )
 
     def _evict_oldest(self, pool: OrderedDict[str, int], field: str) -> None:
-        """淘汰池中最久未使用的会话(调用方需持有 self._lock)。"""
+        """淘汰池中最久未使用的会话,并暂存其序号快照(调用方需持有 self._lock)。"""
         evicted_key, evicted_seq = pool.popitem(last=False)
+        if evicted_key != _NO_SESSION_KEY:
+            snapshot = self._evicted_seqs.setdefault(evicted_key, {})
+            snapshot[field] = max(snapshot.get(field, self._SEQ_UNKNOWN), evicted_seq)
         logger.info(
             "LRU 淘汰 session 序号池条目: session=%s %s=%d",
             evicted_key, field, evicted_seq,

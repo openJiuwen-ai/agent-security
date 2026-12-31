@@ -21,7 +21,9 @@ from pathlib import Path
 from agent_ssas.core.framework.utils.id_utils import new_uuid
 
 # 允许执行 TTL 清理的表名白名单(防 SQL 注入)
-_CLEANUP_TABLES: frozenset[str] = frozenset({"events", "alerts", "raw_events"})
+_CLEANUP_TABLES: frozenset[str] = frozenset(
+    {"events", "alerts", "raw_events", "session_seq_snapshots"}
+)
 
 
 def _format_local_timestamp(ts: float) -> str:
@@ -140,6 +142,19 @@ class SQLiteStore:
         )
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_raw_events_trace_id ON raw_events (trace_id)"
+        )
+        # 会话序号快照表:序号池 LRU 淘汰时写入,会话回归时读取以续接序号
+        # (interaction_seq / llm_call_seq / tool_call_seq 取历史最大值)
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS session_seq_snapshots (
+                session_id TEXT PRIMARY KEY,
+                interaction_seq INTEGER NOT NULL DEFAULT -1,
+                llm_call_seq INTEGER NOT NULL DEFAULT -1,
+                tool_call_seq INTEGER NOT NULL DEFAULT -1,
+                timestamp REAL NOT NULL
+            )
+            """
         )
         self._conn.commit()
         # 旧库迁移:补充 timestamp_text 列并回填历史数据
@@ -558,6 +573,78 @@ class SQLiteStore:
                 continue
         return results
 
+    async def save_session_seqs(self, session_id: str, seqs: dict[str, int]) -> None:
+        """持久化会话序号快照(每个序号字段取与库中已有值的最大值)。
+
+        由 rail 在 IDManager 序号池 LRU 淘汰会话时调用;同一会话可能分多次
+        淘汰不同序号池的条目,因此按字段 MAX 合并而非整体覆盖。
+
+        Args:
+            session_id: 会话 ID,不能为空字符串。
+            seqs: 序号快照,键为 interaction_seq / llm_call_seq / tool_call_seq,
+                缺失的键按 -1(未知)写入,不影响库中已有更大值。
+        """
+        if not session_id:
+            raise ValueError("session_id 不能为空字符串")
+        async with self._lock:
+            await asyncio.to_thread(self._upsert_session_seqs, session_id, seqs)
+
+    def _upsert_session_seqs(self, session_id: str, seqs: dict[str, int]) -> None:
+        """同步写入会话序号快照(在锁保护下执行)。"""
+        self._conn.execute(
+            """
+            INSERT INTO session_seq_snapshots
+                (session_id, interaction_seq, llm_call_seq, tool_call_seq, timestamp)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(session_id) DO UPDATE SET
+                interaction_seq = MAX(interaction_seq, excluded.interaction_seq),
+                llm_call_seq = MAX(llm_call_seq, excluded.llm_call_seq),
+                tool_call_seq = MAX(tool_call_seq, excluded.tool_call_seq),
+                timestamp = excluded.timestamp
+            """,
+            (
+                session_id,
+                seqs.get("interaction_seq", -1),
+                seqs.get("llm_call_seq", -1),
+                seqs.get("tool_call_seq", -1),
+                time.time(),
+            ),
+        )
+        self._conn.commit()
+
+    async def load_session_seqs(self, session_id: str) -> dict[str, int]:
+        """读取会话序号快照,无记录时返回空 dict。
+
+        Args:
+            session_id: 会话 ID。
+
+        Returns:
+            序号快照 dict(键为 interaction_seq / llm_call_seq / tool_call_seq);
+            会话无快照时为空 dict。
+        """
+        if not session_id:
+            return {}
+        async with self._lock:
+            return await asyncio.to_thread(self._select_session_seqs, session_id)
+
+    def _select_session_seqs(self, session_id: str) -> dict[str, int]:
+        """同步读取会话序号快照(在锁保护下执行)。"""
+        cursor = self._conn.execute(
+            """
+            SELECT interaction_seq, llm_call_seq, tool_call_seq
+            FROM session_seq_snapshots WHERE session_id = ?
+            """,
+            (session_id,),
+        )
+        row = cursor.fetchone()
+        if row is None:
+            return {}
+        return {
+            "interaction_seq": row[0],
+            "llm_call_seq": row[1],
+            "tool_call_seq": row[2],
+        }
+
     async def cleanup_expired(
         self, table: str, ttl_days: int, now: float | None = None
     ) -> int:
@@ -567,11 +654,11 @@ class SQLiteStore:
         仅删除 timestamp 有效(> 0)且小于 cutoff 的行。timestamp 为 0/NULL/
         缺失的行不删(P1 防御层:历史遗留的无效时间戳行保留待人工处置,
         避免被静默清除)。table 限定白名单
-        (events/alerts/raw_events)防注入;ttl_days <= 0
+        (events/alerts/raw_events/session_seq_snapshots)防注入;ttl_days <= 0
         视为禁用清理。
 
         Args:
-            table: 表名,必须为 events / alerts / raw_events 之一。
+            table: 表名,必须为 events / alerts / raw_events / session_seq_snapshots 之一。
             ttl_days: 保留天数。<= 0 时不执行清理(禁用语义)。
             now: 当前时间戳(Unix 秒)。None 时取 time.time()。
 
@@ -583,7 +670,8 @@ class SQLiteStore:
         """
         if table not in _CLEANUP_TABLES:
             raise ValueError(
-                f"table 必须为 events/alerts/raw_events 之一,实际值: {table!r}"
+                f"table 必须为 events/alerts/raw_events/session_seq_snapshots 之一,"
+                f"实际值: {table!r}"
             )
         if ttl_days <= 0:
             return 0

@@ -87,6 +87,54 @@ class AgentSSASRemoteBackend:
             )
             return RiskAssessment(risk_level=RiskLevel.SAFE)
 
+    async def save_session_seqs(self, session_id: str, seqs: dict[str, int]) -> None:
+        """通过 HTTP 持久化会话序号快照(POST /api/v1/session_seqs)。
+
+        序号池 LRU 淘汰会话时由 rail 调用。网络异常或服务端错误时
+        fail-open:仅记录告警,该会话回归时序号将从 0 重计(与无快照一致)。
+
+        Args:
+            session_id: 会话 ID。
+            seqs: 序号快照,键为 interaction_seq / llm_call_seq / tool_call_seq。
+        """
+        try:
+            resp = await self._client.post(
+                "/api/v1/session_seqs",
+                json={"session_id": session_id, "seqs": seqs},
+            )
+            resp.raise_for_status()
+        except Exception:
+            logger.warning(
+                "HTTP save_session_seqs 失败,session=%s,fail-open 忽略",
+                session_id,
+                exc_info=True,
+            )
+
+    async def load_session_seqs(self, session_id: str) -> dict[str, int]:
+        """通过 HTTP 读取会话序号快照(GET /api/v1/session_seqs)。
+
+        Args:
+            session_id: 会话 ID。
+
+        Returns:
+            序号快照 dict;网络异常、服务端错误或无快照时返回空 dict(fail-open)。
+        """
+        try:
+            resp = await self._client.get(
+                "/api/v1/session_seqs",
+                params={"session_id": session_id},
+            )
+            resp.raise_for_status()
+            seqs = resp.json().get("seqs")
+            return seqs if isinstance(seqs, dict) else {}
+        except Exception:
+            logger.warning(
+                "HTTP load_session_seqs 失败,session=%s,fail-open 返回空快照",
+                session_id,
+                exc_info=True,
+            )
+            return {}
+
     async def close(self) -> None:
         """关闭 HTTP 客户端连接。"""
         await self._client.aclose()

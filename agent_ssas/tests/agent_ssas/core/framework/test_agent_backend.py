@@ -531,3 +531,20 @@ class TestPeriodicTTLCleanup:
             assert len(finalized) == 1 and finalized[0]["event_type"] == "one_interaction_event"
         finally:
             await backend.close()
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level0
+    async def test_save_and_load_session_seqs_roundtrip(ssas_home: Path) -> None:
+        """backend 的序号快照接口委托存储:写入后可读回,无记录返回空 dict。"""
+        config = AgentSSASConfig(ssas_home=str(ssas_home))
+        backend = AgentSSASBackend(config)
+        await backend.initialize()
+        try:
+            assert await backend.load_session_seqs("s1") == {}
+            await backend.save_session_seqs("s1", {"interaction_seq": 7, "llm_call_seq": 1})
+            assert await backend.load_session_seqs("s1") == {
+                "interaction_seq": 7, "llm_call_seq": 1, "tool_call_seq": -1,
+            }
+        finally:
+            await backend.close()

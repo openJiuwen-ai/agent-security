@@ -371,6 +371,12 @@ class TestTimestampTextColumn:
         assert "timestamp_text" in columns
         # 同一迁移入口为旧库补充 end_reason 列(交互级合成结束原因)
         assert "end_reason" in columns
+        assert "session_seq_snapshots" in {
+            row[0]
+            for row in store._conn.execute(  # pylint: disable=protected-access
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
         # 有效 timestamp 回填,无效(<=0)保持 NULL
         row1 = store._conn.execute(  # pylint: disable=protected-access
             "SELECT timestamp_text FROM events WHERE event_id = 'old1'"
@@ -404,6 +410,62 @@ class TestTimestampTextColumn:
         # 未携带 end_reason 的事件 data JSON 中无该键,按列读取为空串
         assert "end_reason" not in next(e for e in events if e["event_id"] == "normal-1")
 
+
+class TestSessionSeqSnapshots:
+    """会话序号快照表(rail 序号池淘汰/恢复用)。"""
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level0
+    async def test_save_and_load_roundtrip(sqlite_store: SQLiteStore) -> None:
+        """验证快照写入后可按 session_id 读回,无记录返回空 dict。"""
+        assert await sqlite_store.load_session_seqs("s-none") == {}
+        await sqlite_store.save_session_seqs(
+            "s1", {"interaction_seq": 3, "llm_call_seq": 7, "tool_call_seq": 9}
+        )
+        assert await sqlite_store.load_session_seqs("s1") == {
+            "interaction_seq": 3,
+            "llm_call_seq": 7,
+            "tool_call_seq": 9,
+        }
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    async def test_save_merges_per_field_max(sqlite_store: SQLiteStore) -> None:
+        """同一会话分多次淘汰不同序号池条目:按字段取最大值,缺失字段不覆盖已有值。"""
+        await sqlite_store.save_session_seqs("s1", {"interaction_seq": 5})
+        await sqlite_store.save_session_seqs("s1", {"llm_call_seq": 2})
+        await sqlite_store.save_session_seqs("s1", {"interaction_seq": 2, "tool_call_seq": 4})
+        assert await sqlite_store.load_session_seqs("s1") == {
+            "interaction_seq": 5,
+            "llm_call_seq": 2,
+            "tool_call_seq": 4,
+        }
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    async def test_save_empty_session_id_raises(sqlite_store: SQLiteStore) -> None:
+        """空 session_id 不允许写入快照(没有可持久化的会话标识)。"""
+        with pytest.raises(ValueError):
+            await sqlite_store.save_session_seqs("", {"interaction_seq": 1})
+
+    @staticmethod
+    @pytest.mark.unit
+    @pytest.mark.level1
+    async def test_cleanup_expired_removes_stale_snapshots(sqlite_store: SQLiteStore) -> None:
+        """快照表纳入 TTL 清理白名单,过期行按 timestamp 删除。"""
+        now = time.time()
+        await sqlite_store.save_session_seqs("s-old", {"interaction_seq": 1})
+        # 手工把快照时间拨到 40 天前
+        sqlite_store._conn.execute(  # pylint: disable=protected-access
+            "UPDATE session_seq_snapshots SET timestamp = ?", (now - 40 * 86400,)
+        )
+        sqlite_store._conn.commit()  # pylint: disable=protected-access
+        removed = await sqlite_store.cleanup_expired("session_seq_snapshots", 30)
+        assert removed == 1
+        assert await sqlite_store.load_session_seqs("s-old") == {}
 
 
 class TestCleanupExpired:

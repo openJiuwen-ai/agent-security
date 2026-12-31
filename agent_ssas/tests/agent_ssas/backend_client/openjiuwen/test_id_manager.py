@@ -295,7 +295,7 @@ class TestIDManager:
 
 
 class TestIDManagerSessionLifecycle:
-    """序号池容量参数与主动释放。"""
+    """序号池容量参数、主动释放、淘汰快照暂存与恢复。"""
 
     @staticmethod
     def _ctx(session_id: str) -> MagicMock:
@@ -316,6 +316,58 @@ class TestIDManagerSessionLifecycle:
 
     @staticmethod
     @pytest.mark.level1
+    def test_evicted_session_snapshot_is_drained_once_and_restorable():
+        """淘汰会话的序号快照可被取出一次(空 session 除外),恢复后续接计数而非从 0。"""
+        idm = IDManager(max_cached_aggregation_sessions=2)
+        # s-old:interaction 到 2,llm_call 到 1,tool_call 到 3
+        ctx = TestIDManagerSessionLifecycle._ctx("s-old")
+        for _ in range(3):
+            idm.ensure_interaction_seq(ctx, AgentCallbackEvent.BEFORE_INVOKE)
+        idm.ensure_llm_call_seq(ctx, AgentCallbackEvent.BEFORE_MODEL_CALL)
+        idm.ensure_llm_call_seq(ctx, AgentCallbackEvent.BEFORE_MODEL_CALL)
+        for _ in range(4):
+            idm.ensure_tool_call_seq(ctx, AgentCallbackEvent.BEFORE_TOOL_CALL)
+        idm.ensure_interaction_seq(ctx, AgentCallbackEvent.AFTER_INVOKE)  # 刷新 interaction 池 LRU
+        # 空 session 占位条目也会被淘汰,但不应进入快照
+        idm.ensure_interaction_seq(TestIDManagerSessionLifecycle._ctx(""), AgentCallbackEvent.BEFORE_INVOKE)
+        # 两个新会话把 s-old 从三个池中挤出(各池淘汰时机不同)
+        for sid in ("s-a", "s-b"):
+            new_ctx = TestIDManagerSessionLifecycle._ctx(sid)
+            idm.ensure_interaction_seq(new_ctx, AgentCallbackEvent.BEFORE_INVOKE)
+            idm.ensure_llm_call_seq(new_ctx, AgentCallbackEvent.BEFORE_MODEL_CALL)
+            idm.ensure_tool_call_seq(new_ctx, AgentCallbackEvent.BEFORE_TOOL_CALL)
+
+        snapshots = dict(idm.drain_evicted_seqs())
+        assert "__no_session__" not in snapshots
+        assert snapshots["s-old"] == {
+            "interaction_seq": 2, "llm_call_seq": 1, "tool_call_seq": 3,
+        }
+        # 取出后缓冲清空
+        assert idm.drain_evicted_seqs() == []
+        assert not idm.has_session("s-old")
+
+        # 会话回归:恢复快照后续接计数
+        idm.restore_session_seqs("s-old", snapshots["s-old"])
+        assert idm.has_session("s-old")
+        assert idm.ensure_interaction_seq(ctx, AgentCallbackEvent.BEFORE_INVOKE) == 3
+        assert idm.ensure_llm_call_seq(ctx, AgentCallbackEvent.BEFORE_MODEL_CALL) == 2
+        assert idm.ensure_tool_call_seq(ctx, AgentCallbackEvent.BEFORE_TOOL_CALL) == 4
+
+    @staticmethod
+    @pytest.mark.level1
+    def test_restore_only_fills_missing_pools_and_ignores_invalid_values():
+        """恢复只回填池中缺失的字段;非法快照值忽略。"""
+        idm = IDManager()
+        ctx = TestIDManagerSessionLifecycle._ctx("s")
+        idm.ensure_interaction_seq(ctx, AgentCallbackEvent.BEFORE_INVOKE)  # interaction 池有 0
+        idm.restore_session_seqs("s", {"interaction_seq": 9, "llm_call_seq": 4, "tool_call_seq": "x", "other": 1})
+        # interaction 已有记录以池为准;llm_call 回填;tool_call 非法忽略
+        assert idm.ensure_interaction_seq(ctx, AgentCallbackEvent.BEFORE_INVOKE) == 1
+        assert idm.ensure_llm_call_seq(ctx, AgentCallbackEvent.BEFORE_MODEL_CALL) == 5
+        assert idm.ensure_tool_call_seq(ctx, AgentCallbackEvent.BEFORE_TOOL_CALL) == 0
+
+    @staticmethod
+    @pytest.mark.level1
     def test_release_session_removes_entries_from_all_pools():
         """release_session 释放三个池中的条目且不产生快照;之后按新会话从 0 计。"""
         idm = IDManager()
@@ -329,4 +381,5 @@ class TestIDManagerSessionLifecycle:
         assert not idm.has_session("s")
         assert "s" not in idm._session_llm_call_seqs  # pylint: disable=protected-access
         assert "s" not in idm._session_tool_call_seqs  # pylint: disable=protected-access
+        assert idm.drain_evicted_seqs() == []
         assert idm.ensure_interaction_seq(ctx, AgentCallbackEvent.BEFORE_INVOKE) == 0

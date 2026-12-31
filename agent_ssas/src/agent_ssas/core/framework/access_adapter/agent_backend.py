@@ -236,6 +236,26 @@ class AgentSSASBackend:
         except Exception:
             logger.exception("后台 TTL 清理失败,忽略")
 
+    async def save_session_seqs(self, session_id: str, seqs: dict[str, int]) -> None:
+        """持久化会话序号快照(rail 序号池 LRU 淘汰时调用,按字段取最大值合并)。
+
+        Args:
+            session_id: 会话 ID。
+            seqs: 序号快照,键为 interaction_seq / llm_call_seq / tool_call_seq。
+        """
+        await self._storage.save_session_seqs(session_id, seqs)
+
+    async def load_session_seqs(self, session_id: str) -> dict[str, int]:
+        """读取会话序号快照(rail 在序号池无该会话记录时调用以续接序号)。
+
+        Args:
+            session_id: 会话 ID。
+
+        Returns:
+            序号快照 dict;会话无快照时为空 dict。
+        """
+        return await self._storage.load_session_seqs(session_id)
+
     def _start_cleanup_task(self) -> None:
         """启动周期性 TTL 清理后台任务(幂等)。
 
@@ -282,8 +302,8 @@ class AgentSSASBackend:
         """按 TTL 配置清理主库、模块库与威胁报告文件的过期数据。
 
         清理映射(按配置项语义):
-        - 主库 ssas_core.db:events/raw_events 表按 event_ttl_days,
-          alerts 表按 alert_ttl_days。
+        - 主库 ssas_core.db:events/raw_events/session_seq_snapshots 表按
+          event_ttl_days,alerts 表按 alert_ttl_days。
         - 模块库:process.db 按 event_ttl_days,result.db 按 alert_ttl_days。
         - 威胁报告文件:reports/threat_log/*.json 按 report_file_ttl_days。
         TTL 天数 <= 0 时视为禁用对应目标的清理。
@@ -295,6 +315,7 @@ class AgentSSASBackend:
         if event_ttl > 0:
             await self._storage.cleanup_expired("events", event_ttl)
             await self._storage.cleanup_expired("raw_events", event_ttl)
+            await self._storage.cleanup_expired("session_seq_snapshots", event_ttl)
         if alert_ttl > 0:
             await self._storage.cleanup_expired("alerts", alert_ttl)
         if report_file_ttl > 0:

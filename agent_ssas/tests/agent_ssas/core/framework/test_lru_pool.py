@@ -276,8 +276,9 @@ class TestLRUPoolConcurrency:
         池大小始终不超过上限,每个 session 连续自增期间序号单调递增。
 
         注意:LRU 淘汰意味着池内不再保留被淘汰 session 的计数,重新访问时
-        序号会从 0 重计,这是 LRU 池的预期行为(旧 session 被遗忘)。本测试
-        验证的是连续自增(不被淘汰打断)时序号正确递增、池大小不超限。
+        若宿主未通过 restore_session_seqs 回填快照,序号会从 0 重计,这是 LRU
+        池的预期行为。本测试验证的是连续自增(不被淘汰打断)时序号正确递增、
+        池大小不超限,以及淘汰快照进入待持久化缓冲。
         """
         idm = id_manager_cls(max_cached_aggregation_sessions=20)
 
@@ -315,6 +316,9 @@ class TestLRUPoolConcurrency:
 
         assert len(idm._session_interaction_seqs) <= 20  # pylint: disable=protected-access
         assert len(errors) == 0, f"发现数据不一致: {errors}"
+        # 被淘汰会话的序号快照已暂存,等待宿主持久化(不再静默丢失)
+        assert len(idm.drain_evicted_seqs()) > 0
+        assert idm.drain_evicted_seqs() == []
 
     @staticmethod
     @pytest.mark.unit
