@@ -1,5 +1,6 @@
 import platform
 import sys
+import time
 import tracemalloc
 
 import pytest
@@ -8,11 +9,28 @@ if platform.system() != "Linux":
     pytest.skip("Linux-only tests", allow_module_level=True)
 
 from jiuwenbox.supervisor import sandbox_daemon as daemon
+from jiuwenbox.supervisor.sandbox_daemon import (
+    _handle_exec,
+    _load_deferred_modules,
+)
 
 
 @pytest.fixture(scope="module", autouse=True)
 def _load_deferred():
-    daemon._load_deferred_modules()
+    _saved = (
+        daemon.shutil,
+        daemon.subprocess,
+        daemon._DEFERRED_MODULES_LOADED,
+    )
+    _load_deferred_modules()
+    try:
+        yield
+    finally:
+        (
+            daemon.shutil,
+            daemon.subprocess,
+            daemon._DEFERRED_MODULES_LOADED,
+        ) = _saved
 
 
 @pytest.fixture(autouse=True)
@@ -38,7 +56,7 @@ def _run(monkeypatch, header, stdin_data=b""):
     monkeypatch.setattr(daemon, "_recv_exact", lambda _c, n: stdin_data[:n])
     captured = {}
     monkeypatch.setattr(daemon, "_send_response", lambda _c, resp: captured.update(resp))
-    daemon._handle_exec(None, header, None)
+    _handle_exec(None, header, None)
     return captured
 
 
@@ -162,3 +180,60 @@ def test_timeout_with_tail(monkeypatch):
 
     assert captured["exit_code"] == 124
     assert "Command timed out" in captured["stderr"]
+
+
+def test_daemon_os_write_retries_blocking_io(monkeypatch):
+    payload = b"tail-echo-payload"
+    real_os = daemon.os
+
+    class Proxy:
+        def __init__(self, real):
+            self._real = real
+            self.write_calls = 0
+            self.blocking = []
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+        def write(self, fd, data):
+            self.write_calls += 1
+            if self.write_calls == 1:
+                self.blocking.append(self._real.get_blocking(fd))
+                raise BlockingIOError
+            return self._real.write(fd, data)
+
+    proxy = Proxy(real_os)
+    monkeypatch.setattr(daemon, "os", proxy)
+    cmd = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"]
+    header = _header(cmd, timeout=10, stdin_size=len(payload), output_tail_bytes=64)
+    result = _run(monkeypatch, header, payload)
+    assert result["exit_code"] == 0
+    assert result["stderr"] == ""
+    assert result["stdout"] == payload.decode()
+    assert proxy.write_calls >= 2
+    assert proxy.blocking == [False]
+
+
+def test_partial_stdin_timeout(monkeypatch):
+    stdin_data = b"x" * (1024 * 1024)
+    header = _header(
+        [sys.executable, "-c", "import os, time; os.read(0, 1000); time.sleep(10)"],
+        timeout=0.5, stdin_size=len(stdin_data), output_tail_bytes=64,
+    )
+    real_communicate_tail = daemon._communicate_tail
+    seen = []
+
+    def _communicate_tail(proc, data, timeout, budget):
+        seen.append(proc)
+        result = real_communicate_tail(proc, data, timeout, budget)
+        assert proc.returncode is not None
+        assert all(stream.closed for stream in (proc.stdin, proc.stdout, proc.stderr))
+        return result
+
+    monkeypatch.setattr(daemon, "_communicate_tail", _communicate_tail)
+    start = time.monotonic()
+    captured = _run(monkeypatch, header, stdin_data)
+    elapsed = time.monotonic() - start
+    assert len(seen) == 1
+    assert captured["exit_code"] == 124
+    assert elapsed < 3

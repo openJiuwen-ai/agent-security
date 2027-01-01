@@ -347,6 +347,7 @@ def _communicate_tail(proc, data: bytes, timeout: float | None, budget: int) -> 
             sel.register(proc.stderr, selectors.EVENT_READ, 1)
             if proc.stdin is not None:
                 if data:
+                    os.set_blocking(proc.stdin.fileno(), False)
                     sel.register(proc.stdin, selectors.EVENT_WRITE, -1)
                 else:
                     proc.stdin.close()
@@ -368,10 +369,13 @@ def _communicate_tail(proc, data: bytes, timeout: float | None, budget: int) -> 
                 for key, _ in events:
                     if key.data == -1:
                         try:
+                            end = sent + 4096
                             sent += os.write(
                                 key.fd,
-                                memoryview(data)[sent : sent + 4096],
+                                memoryview(data)[sent:end],
                             )
+                        except BlockingIOError:
+                            continue
                         except BrokenPipeError:
                             sent = len(data)
 
