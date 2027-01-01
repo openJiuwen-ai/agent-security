@@ -94,6 +94,7 @@ MAX_HEADER_BYTES = 1 * 1024 * 1024          # 1 MiB JSON header upper bound
 MAX_STDIN_BYTES = 64 * 1024 * 1024          # 64 MiB stdin upper bound
 MAX_STDOUT_BYTES = 64 * 1024 * 1024         # 64 MiB stdout upper bound
 MAX_STDERR_BYTES = 64 * 1024 * 1024         # 64 MiB stderr upper bound
+MAX_EXEC_TAIL_BYTES = 4 * 1024 * 1024       # Combined; 6x JSON escaping fits the frame.
 MAX_FILE_BYTES = 256 * 1024 * 1024          # 256 MiB read/write upper bound
 WINDOWS_SEARCH_TIMEOUT_SECONDS = 30.0
 MAX_SEARCH_RESPONSE_BYTES = 4 * 1024 * 1024

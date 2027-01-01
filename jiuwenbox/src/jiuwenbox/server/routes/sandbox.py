@@ -26,7 +26,7 @@ from jiuwenbox.models.sandbox import (
 )
 from jiuwenbox.server.runtime.errors import LimitExceededError
 from jiuwenbox.server.sandbox_manager import SandboxBackgroundExecRequest, SandboxExecRequest, SandboxListRequest
-from jiuwenbox.supervisor.daemon_ipc import MAX_FILE_BYTES, SANDBOX_IP_ENV
+from jiuwenbox.supervisor.daemon_ipc import MAX_FILE_BYTES, MAX_EXEC_TAIL_BYTES, SANDBOX_IP_ENV
 
 router = APIRouter(tags=["sandboxes"])
 configure_logging()
@@ -85,6 +85,13 @@ class ExecRequest(BaseModel):
     env: dict[str, str | None] | None = None
     stdin: str | None = None
     timeout_seconds: int | None = None
+    output_tail_bytes: int | None = Field(
+        default=None,
+        strict=True,
+        ge=1,
+        le=MAX_EXEC_TAIL_BYTES,
+        description="保留输出尾部字节数",
+    )
 
     @field_validator("env")
     @classmethod
@@ -156,7 +163,11 @@ async def restart_sandbox(sandbox_id: str):
     return await _mgr().restart_sandbox(sandbox_id)
 
 
-@router.post("/sandboxes/{sandbox_id}/exec", response_model=ExecResult)
+@router.post(
+    "/sandboxes/{sandbox_id}/exec",
+    response_model=ExecResult,
+    response_model_exclude_none=True,
+)
 async def exec_in_sandbox(sandbox_id: str, request: ExecRequest):
     stdin_data = request.stdin.encode() if request.stdin else None
     return await _mgr().exec_in_sandbox(
@@ -167,6 +178,7 @@ async def exec_in_sandbox(sandbox_id: str, request: ExecRequest):
             env=request.env,
             stdin_data=stdin_data,
             timeout=request.timeout_seconds,
+            output_tail_bytes=request.output_tail_bytes,
         ),
     )
 

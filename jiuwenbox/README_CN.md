@@ -807,6 +807,25 @@ jiuwenbox sandbox exec "<id>" -- /bin/pwd
 用例矩阵（lite 适配层、HTTP 层、容器三拓扑）见源码树中的
 `tests/manual/lite_e2e_matrix.py`。
 
+## 限制前台命令返回的输出
+
+在 Linux 进程模式下，如果只关心脚本的退出码和末尾日志，向
+`POST /api/v1/sandboxes/{id}/exec` 发送请求时可以指定保留的总字节数。例如，
+下面的请求最多保留 128 KiB 的命令输出。
+
+```json
+{"command": ["python3", "report.py"], "output_tail_bytes": 131072}
+```
+
+`output_tail_bytes` 为 1 至 4,194,304 的整数，且不能超过服务端配置的输出上限。
+标准输出和标准错误共享预算，各可使用一半，空余额度留给另一路。超出预算后，
+命令继续执行，服务只保留末尾内容。若截断点落在 UTF-8 字符中间，跳过该字符的残余字节。
+响应中的 `stdout_dropped_bytes` 和 `stderr_dropped_bytes` 分别报告丢弃的原始字节数。
+两者都为 0 表示两路都未截断。
+
+启用后使用普通进程执行，跳过 Python 快速路径。省略该字段时，原有执行方式和
+HTTP 响应保持不变。后台作业不使用此选项。
+
 ## 文件快照
 
 `POST /api/v1/sandboxes/{id}/file-snapshot` 无需 exec 即可读取或按期望状态替换沙箱内的文件，避免覆盖其它写入方。
