@@ -1,5 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+import re
+
 from security_mask.stream_mask import StreamSensitiveMask, mask_complete
 
 _KEY = r"(?:sk|rk|pk|ak)-[A-Za-z0-9]{8,}"
@@ -61,3 +63,21 @@ def test_markdown_bold_keeps_mask_stars() -> None:
 
 def test_switch_off_is_empty_pattern_list() -> None:
     assert mask_complete("sk-abcdef999", []) == "sk-abcdef999"
+
+
+def test_partial_overlap_masks_uncovered_remainder() -> None:
+    """交叠命中并入同一区间展示：先前命中的完整原文不得露回（回归守卫）。"""
+    text = "abcdefghij:ABCDEFGH"
+    patterns = [re.escape("abcdefghij:A"), re.escape("ABCDEFGH")]
+    masked = mask_complete(text, patterns)
+    assert "＊＊＊＊" in masked  # 长命中按展示规则打码
+    assert "ABCDEFGH" not in masked  # 短命中的完整原文不得恢复
+
+
+def test_fully_contained_hit_stays_discarded() -> None:
+    """完全包含与部分交叠统一并入一个区间展示，完整短命中不得恢复。"""
+    text = "xxABCDEFGHyy"
+    patterns = [re.escape("xxABCDEFGHyy"), re.escape("ABCDEFGH")]
+    masked = mask_complete(text, patterns)
+    assert masked == "xxA＊＊＊＊GHyy"
+    assert "ABCDEFGH" not in masked
